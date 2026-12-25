@@ -31,6 +31,74 @@ export type ProjectDefaultMode = 'plan' | 'accept-edits' | 'turbo';
 export type ProjectDefaultTier = 'auto' | 'fast' | 'low' | 'medium' | 'high';
 export type ProjectIsolationMode = 'none' | 'worktree';
 export type ProjectHarness = 'auto' | 'agy' | 'claude' | 'codex';
+export type ProjectSplitStrategy = 'auto' | 'single' | 'phased';
+export type ProjectUsagePeriod = 'all' | '7d' | '24h';
+export interface RecordProjectUsageMeta {
+  taskId?: string | null;
+  runId?: string | null;
+  tier?: string | null;
+  model?: string | null;
+  harness?: string | null;
+  phasedSplit?: boolean;
+  durationMs?: number | null;
+  recordedAt?: string;
+}
+export interface ProjectUsageBucketDetail {
+  projectId: string;
+  projectName: string;
+  bucket: string;
+  usedPercentTotal: number;
+  shareOfBucketPercent: number;
+  runCount: number;
+  avgPerRunPercent: number;
+  maxRunPercent: number | null;
+  last24hPercent: number | null;
+  last7dPercent: number | null;
+  lastUpdatedAt: string;
+}
+export interface ProjectUsageRankingRow {
+  projectId: string;
+  projectName: string;
+  usedPercentTotal: number;
+  sharePercent: number;
+  runCount: number;
+  avgPerRunPercent: number;
+  last24hPercent: number | null;
+  last7dPercent: number | null;
+  lastUpdatedAt: string;
+}
+export interface ProjectUsageTierRow {
+  tier: string;
+  usedPercentTotal: number;
+  sharePercent: number;
+  runCount: number;
+  avgPerRunPercent: number;
+}
+export interface ProjectUsageModelRow {
+  model: string;
+  harness: string | null;
+  usedPercentTotal: number;
+  sharePercent: number;
+  runCount: number;
+}
+export interface ProjectUsageAnalytics {
+  period: ProjectUsagePeriod;
+  focusedProjectId: string | null;
+  focusedProjectName: string | null;
+  focusedProjectRank: number | null;
+  totalProjects: number;
+  totalRuns: number;
+  totalUsedPercent: number;
+  primaryBucketBasis: '5h_primary' | 'all_buckets';
+  phasedSplitRuns: number;
+  rankings: ProjectUsageRankingRow[];
+  bucketDetails: ProjectUsageBucketDetail[];
+  tierBreakdown: ProjectUsageTierRow[];
+  modelBreakdown: ProjectUsageModelRow[];
+  lastUpdatedAt: string | null;
+}
+export type PinnedModelPolicy = 'flexible' | 'strict';
+export type RoutingCapabilityMode = 'tier_first' | 'capability_first';
 export type WorktreeStatus = 'active' | 'cleaned' | 'orphaned' | 'failed';
 export type ProposalKind = 'user_habit' | 'skill_candidate' | 'hot_repo';
 export type ProposalStatus = 'pending' | 'approved' | 'rejected';
@@ -73,6 +141,8 @@ export interface ProjectRecord {
   defaultTier: ProjectDefaultTier;
   isolationMode: ProjectIsolationMode;
   defaultHarness: ProjectHarness;
+  preferredModel: string | null;
+  splitStrategy: ProjectSplitStrategy;
   createdAt: string;
   updatedAt: string;
 }
@@ -87,6 +157,8 @@ export interface UpsertProjectInput {
   defaultTier?: ProjectDefaultTier;
   isolationMode?: ProjectIsolationMode;
   defaultHarness?: ProjectHarness;
+  preferredModel?: string | null;
+  splitStrategy?: ProjectSplitStrategy;
 }
 
 export interface WorktreeRecord {
@@ -198,6 +270,9 @@ export interface TaskQueueRecord {
   worktreePath: string | null;
   harness: ProjectHarness | null;
   perHarnessWorktree: boolean;
+  requestedTier: ProjectDefaultTier | null;
+  preferredModel: string | null;
+  splitStrategy: ProjectSplitStrategy | null;
   createdAt: string;
   startedAt: string | null;
   finishedAt: string | null;
@@ -221,6 +296,9 @@ export interface EnqueueTaskInput {
   worktreePath?: string | null;
   harness?: ProjectHarness | null;
   perHarnessWorktree?: boolean;
+  requestedTier?: ProjectDefaultTier | null;
+  preferredModel?: string | null;
+  splitStrategy?: ProjectSplitStrategy | null;
 }
 
 export interface AutoLearningState {
@@ -235,6 +313,8 @@ const AUTO_LEARNING_RECENT_HASHES_KEY = 'auto_learning:recent_hashes';
 const AUTO_LEARNING_SKILL_FORUM_ID_KEY = 'auto_learning:skill_forum_channel_id';
 const RADAR_FORUM_ID_KEY = 'radar.forum_channel_id';
 const RADAR_LAST_SCAN_MS_KEY = 'radar.last_scan_ms';
+const ROUTING_PINNED_MODEL_POLICY_KEY = 'routing.pinned_model_policy';
+const ROUTING_CAPABILITY_MODE_KEY = 'routing.capability_mode';
 const DEFAULT_MAX_RECENT_LESSON_HASHES = 200;
 
 export interface GroupCooldownRecord {
@@ -433,6 +513,9 @@ interface TaskQueueRow {
   worktree_path?: string | null;
   harness?: ProjectHarness | null;
   per_harness_worktree?: number | null;
+  requested_tier?: ProjectDefaultTier | null;
+  preferred_model?: string | null;
+  split_strategy?: ProjectSplitStrategy | null;
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
@@ -449,6 +532,8 @@ interface ProjectRow {
   default_tier?: ProjectDefaultTier;
   isolation_mode?: ProjectIsolationMode;
   default_harness?: ProjectHarness;
+  preferred_model?: string | null;
+  split_strategy?: ProjectSplitStrategy | null;
   created_at: string;
   updated_at: string;
 }
@@ -520,6 +605,9 @@ const VALID_PROJECT_DEFAULT_MODES = new Set<ProjectDefaultMode>(['plan', 'accept
 const VALID_PROJECT_DEFAULT_TIERS = new Set<ProjectDefaultTier>(['auto', 'fast', 'low', 'medium', 'high']);
 const VALID_PROJECT_ISOLATION_MODES = new Set<ProjectIsolationMode>(['none', 'worktree']);
 export const VALID_PROJECT_HARNESSES = new Set<ProjectHarness>(['auto', 'agy', 'claude', 'codex']);
+export const VALID_PROJECT_SPLIT_STRATEGIES = new Set<ProjectSplitStrategy>(['auto', 'single', 'phased']);
+export const VALID_PINNED_MODEL_POLICIES = new Set<PinnedModelPolicy>(['flexible', 'strict']);
+export const VALID_ROUTING_CAPABILITY_MODES = new Set<RoutingCapabilityMode>(['tier_first', 'capability_first']);
 const VALID_WORKTREE_STATUSES = new Set<WorktreeStatus>(['active', 'cleaned', 'orphaned', 'failed']);
 const VALID_PROPOSAL_KINDS = new Set<ProposalKind>(['user_habit', 'skill_candidate', 'hot_repo']);
 const VALID_THREAD_STATUSES = new Set<ThreadStatus>(['active', 'archived']);
@@ -630,6 +718,9 @@ function mapTask(row: TaskQueueRow): TaskQueueRecord {
     worktreePath: row.worktree_path ?? null,
     harness: row.harness ?? null,
     perHarnessWorktree: Boolean(row.per_harness_worktree),
+    requestedTier: row.requested_tier ?? null,
+    preferredModel: row.preferred_model ?? null,
+    splitStrategy: row.split_strategy ?? null,
     createdAt: row.created_at,
     startedAt: row.started_at,
     finishedAt: row.finished_at,
@@ -648,6 +739,8 @@ function mapProject(row: ProjectRow): ProjectRecord {
     defaultTier: row.default_tier ?? 'medium',
     isolationMode: row.isolation_mode ?? 'none',
     defaultHarness: row.default_harness ?? 'auto',
+    preferredModel: row.preferred_model ?? null,
+    splitStrategy: row.split_strategy ?? 'auto',
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -930,6 +1023,9 @@ export class AssistantStore {
       'worktree_branch',
       'worktree_path',
       'harness',
+      'requested_tier',
+      'preferred_model',
+      'split_strategy',
     ] as const;
     for (const columnName of requiredNullableColumns) {
       if (!existing.has(columnName)) {
@@ -991,6 +1087,8 @@ export class AssistantStore {
         `);
         this.db.exec('DROP TABLE projects;');
         this.db.exec('ALTER TABLE projects_v2 RENAME TO projects;');
+        this.db.exec('ALTER TABLE projects ADD COLUMN preferred_model TEXT;');
+        this.db.exec("ALTER TABLE projects ADD COLUMN split_strategy TEXT NOT NULL DEFAULT 'auto';");
         this.db.exec('CREATE INDEX IF NOT EXISTS idx_projects_channel_id ON projects(discord_channel_id);');
         this.db.exec('COMMIT;');
       } catch (err) {
@@ -1020,6 +1118,12 @@ export class AssistantStore {
       this.db.exec(
         "ALTER TABLE projects ADD COLUMN default_harness TEXT NOT NULL DEFAULT 'auto' CHECK (default_harness IN ('auto', 'agy', 'claude', 'codex'));",
       );
+    }
+    if (!existing.has('preferred_model')) {
+      this.db.exec('ALTER TABLE projects ADD COLUMN preferred_model TEXT;');
+    }
+    if (!existing.has('split_strategy')) {
+      this.db.exec("ALTER TABLE projects ADD COLUMN split_strategy TEXT NOT NULL DEFAULT 'auto';");
     }
   }
 
@@ -1259,6 +1363,40 @@ export class AssistantStore {
     this.setDaemonState(RADAR_LAST_SCAN_MS_KEY, String(safe));
   }
 
+  getPinnedModelPolicyOverride(): PinnedModelPolicy | null {
+    const raw = this.getDaemonState(ROUTING_PINNED_MODEL_POLICY_KEY)?.trim().toLowerCase() ?? '';
+    return VALID_PINNED_MODEL_POLICIES.has(raw as PinnedModelPolicy) ? (raw as PinnedModelPolicy) : null;
+  }
+
+  setPinnedModelPolicyOverride(policy: PinnedModelPolicy | null): void {
+    if (policy === null) {
+      this.deleteDaemonState(ROUTING_PINNED_MODEL_POLICY_KEY);
+      return;
+    }
+    if (!VALID_PINNED_MODEL_POLICIES.has(policy)) {
+      throw new Error(`Invalid pinnedModelPolicy: ${String(policy)}`);
+    }
+    this.setDaemonState(ROUTING_PINNED_MODEL_POLICY_KEY, policy);
+  }
+
+  getRoutingCapabilityModeOverride(): RoutingCapabilityMode | null {
+    const raw = this.getDaemonState(ROUTING_CAPABILITY_MODE_KEY)?.trim().toLowerCase() ?? '';
+    return VALID_ROUTING_CAPABILITY_MODES.has(raw as RoutingCapabilityMode)
+      ? (raw as RoutingCapabilityMode)
+      : null;
+  }
+
+  setRoutingCapabilityModeOverride(mode: RoutingCapabilityMode | null): void {
+    if (mode === null) {
+      this.deleteDaemonState(ROUTING_CAPABILITY_MODE_KEY);
+      return;
+    }
+    if (!VALID_ROUTING_CAPABILITY_MODES.has(mode)) {
+      throw new Error(`Invalid routing capabilityMode: ${String(mode)}`);
+    }
+    this.setDaemonState(ROUTING_CAPABILITY_MODE_KEY, mode);
+  }
+
   enqueueTask(input: EnqueueTaskInput): TaskQueueRecord {
     const mode = input.mode ?? 'plan';
     if (!VALID_PROJECT_DEFAULT_MODES.has(mode)) {
@@ -1296,6 +1434,15 @@ export class AssistantStore {
       throw new Error(`Invalid harness: ${String(harness)}`);
     }
     const perHarnessWorktree = input.perHarnessWorktree ? 1 : 0;
+    const requestedTier = input.requestedTier ?? null;
+    if (requestedTier !== null && !VALID_PROJECT_DEFAULT_TIERS.has(requestedTier)) {
+      throw new Error(`Invalid requestedTier: ${String(requestedTier)}`);
+    }
+    const preferredModel = input.preferredModel?.trim() || null;
+    const splitStrategy = input.splitStrategy ?? null;
+    if (splitStrategy !== null && !VALID_PROJECT_SPLIT_STRATEGIES.has(splitStrategy)) {
+      throw new Error(`Invalid splitStrategy: ${String(splitStrategy)}`);
+    }
 
     // Intentionally keep validated workdir unredacted so the worker receives a usable cwd.
     this.db
@@ -1304,8 +1451,9 @@ export class AssistantStore {
            id, run_id, prompt, workdir, mode, source, requested_by, status,
            result_summary, last_error, thread_id, channel_id, conversation_id, progress_message_id,
            isolation_mode, worktree_id, worktree_branch, worktree_path, harness, per_harness_worktree,
+           requested_tier, preferred_model, split_strategy,
            created_at, started_at, finished_at, updated_at
-         ) VALUES (?, NULL, ?, ?, ?, ?, ?, 'queued', NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)`,
+         ) VALUES (?, NULL, ?, ?, ?, ?, ?, 'queued', NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)`,
       )
       .run(
         id,
@@ -1324,6 +1472,9 @@ export class AssistantStore {
         worktreePath,
         harness,
         perHarnessWorktree,
+        requestedTier,
+        preferredModel,
+        splitStrategy,
         ts,
         ts,
       );
@@ -1474,6 +1625,9 @@ export class AssistantStore {
       worktreePath?: string | null;
       harness?: ProjectHarness | null;
       perHarnessWorktree?: boolean;
+      requestedTier?: ProjectDefaultTier | null;
+      preferredModel?: string | null;
+      splitStrategy?: ProjectSplitStrategy | null;
     },
   ): TaskQueueRecord | null {
     const ts = nowIso();
@@ -1526,6 +1680,24 @@ export class AssistantStore {
       sets.push('per_harness_worktree = ?');
       params.push(patch.perHarnessWorktree ? 1 : 0);
     }
+    if (patch.requestedTier !== undefined) {
+      if (patch.requestedTier !== null && !VALID_PROJECT_DEFAULT_TIERS.has(patch.requestedTier)) {
+        throw new Error(`Invalid requestedTier: ${String(patch.requestedTier)}`);
+      }
+      sets.push('requested_tier = ?');
+      params.push(patch.requestedTier);
+    }
+    if (patch.preferredModel !== undefined) {
+      sets.push('preferred_model = ?');
+      params.push(patch.preferredModel === null ? null : patch.preferredModel.trim() || null);
+    }
+    if (patch.splitStrategy !== undefined) {
+      if (patch.splitStrategy !== null && !VALID_PROJECT_SPLIT_STRATEGIES.has(patch.splitStrategy)) {
+        throw new Error(`Invalid splitStrategy: ${String(patch.splitStrategy)}`);
+      }
+      sets.push('split_strategy = ?');
+      params.push(patch.splitStrategy);
+    }
     if (sets.length === 1) {
       return this.getTask(taskId);
     }
@@ -1571,15 +1743,30 @@ export class AssistantStore {
     if (!VALID_PROJECT_HARNESSES.has(defaultHarness)) {
       throw new Error(`Invalid defaultHarness: ${String(defaultHarness)}`);
     }
+    const hasExplicitPreferredModel = input.preferredModel !== undefined;
+    const preferredModel = hasExplicitPreferredModel
+      ? (input.preferredModel?.trim() || null)
+      : null;
+    const hasExplicitSplitStrategy = input.splitStrategy !== undefined;
+    const splitStrategy = input.splitStrategy ?? 'auto';
+    if (!VALID_PROJECT_SPLIT_STRATEGIES.has(splitStrategy)) {
+      throw new Error(`Invalid splitStrategy: ${String(splitStrategy)}`);
+    }
 
     const id = input.id ?? `proj_${crypto.randomUUID().replaceAll('-', '').slice(0, 12)}`;
     const ts = nowIso();
-    // Preserve existing project id when re-binding the same channel so thread/kanban FKs stay intact.
+    // Preserve existing project id and unset preferred_model/split_strategy when re-binding the same channel.
+    const preferredModelUpdateExpr = hasExplicitPreferredModel
+      ? 'excluded.preferred_model'
+      : 'projects.preferred_model';
+    const splitStrategyUpdateExpr = hasExplicitSplitStrategy
+      ? 'excluded.split_strategy'
+      : 'projects.split_strategy';
     this.db
       .prepare(
         `INSERT INTO projects (
-           id, name, discord_channel_id, workdir, busy_input_mode, default_mode, default_tier, isolation_mode, default_harness, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           id, name, discord_channel_id, workdir, busy_input_mode, default_mode, default_tier, isolation_mode, default_harness, preferred_model, split_strategy, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(discord_channel_id) DO UPDATE SET
            name = excluded.name,
            workdir = excluded.workdir,
@@ -1588,9 +1775,11 @@ export class AssistantStore {
            default_tier = excluded.default_tier,
            isolation_mode = excluded.isolation_mode,
            default_harness = excluded.default_harness,
+           preferred_model = ${preferredModelUpdateExpr},
+           split_strategy = ${splitStrategyUpdateExpr},
            updated_at = excluded.updated_at`,
       )
-      .run(id, name, discordChannelId, workdir, busyInputMode, defaultMode, defaultTier, isolationMode, defaultHarness, ts, ts);
+      .run(id, name, discordChannelId, workdir, busyInputMode, defaultMode, defaultTier, isolationMode, defaultHarness, preferredModel, splitStrategy, ts, ts);
     return this.getProjectByChannelId(discordChannelId)!;
   }
 
@@ -1626,11 +1815,13 @@ export class AssistantStore {
       defaultTier?: ProjectDefaultTier;
       isolationMode?: ProjectIsolationMode;
       defaultHarness?: ProjectHarness;
+      preferredModel?: string | null;
+      splitStrategy?: ProjectSplitStrategy;
     },
   ): ProjectRecord | null {
     const ts = nowIso();
     const sets: string[] = ['updated_at = ?'];
-    const params: Array<string> = [ts];
+    const params: Array<string | null> = [ts];
 
     if (patch.name !== undefined) {
       const safeName = redactSecrets(patch.name.trim());
@@ -1679,6 +1870,17 @@ export class AssistantStore {
       sets.push('default_harness = ?');
       params.push(patch.defaultHarness);
     }
+    if (patch.preferredModel !== undefined) {
+      sets.push('preferred_model = ?');
+      params.push(patch.preferredModel === null ? null : patch.preferredModel.trim() || null);
+    }
+    if (patch.splitStrategy !== undefined) {
+      if (!VALID_PROJECT_SPLIT_STRATEGIES.has(patch.splitStrategy)) {
+        throw new Error(`Invalid splitStrategy: ${String(patch.splitStrategy)}`);
+      }
+      sets.push('split_strategy = ?');
+      params.push(patch.splitStrategy);
+    }
 
     if (sets.length === 1) return this.getProject(projectId);
     params.push(projectId);
@@ -1697,6 +1899,8 @@ export class AssistantStore {
       defaultTier?: ProjectDefaultTier;
       isolationMode?: ProjectIsolationMode;
       defaultHarness?: ProjectHarness;
+      preferredModel?: string | null;
+      splitStrategy?: ProjectSplitStrategy;
     },
   ): ProjectRecord | null {
     return this.updateProject(projectId, patch);
@@ -3203,9 +3407,14 @@ export class AssistantStore {
     return rows.map(mapLog);
   }
 
-  recordProjectUsageDelta(projectId: string, bucket: string, usedPercentDelta: number): void {
+  recordProjectUsageDelta(
+    projectId: string,
+    bucket: string,
+    usedPercentDelta: number,
+    meta?: RecordProjectUsageMeta,
+  ): void {
     const safeDelta = Number.isFinite(usedPercentDelta) && usedPercentDelta > 0 ? usedPercentDelta : 0;
-    const ts = nowIso();
+    const ts = meta?.recordedAt?.trim() || nowIso();
     this.db
       .prepare(
         `INSERT INTO project_usage (project_id, bucket, used_percent_total, run_count, last_updated_at)
@@ -3216,6 +3425,425 @@ export class AssistantStore {
            last_updated_at = excluded.last_updated_at`,
       )
       .run(projectId, bucket, safeDelta, ts);
+
+    const taskId = meta?.taskId?.trim() || null;
+    const runId = meta?.runId?.trim() || null;
+    const tier = meta?.tier?.trim() || null;
+    const model = meta?.model?.trim() || null;
+    const harness = meta?.harness?.trim() || null;
+    const phasedSplit = meta?.phasedSplit ? 1 : 0;
+    const durationMs =
+      meta?.durationMs !== undefined && meta.durationMs !== null && Number.isFinite(meta.durationMs)
+        ? Math.max(0, Math.floor(meta.durationMs))
+        : null;
+    this.db
+      .prepare(
+        `INSERT INTO project_usage_events (
+           project_id, task_id, run_id, bucket, used_percent_delta, tier, model, harness, phased_split, duration_ms, recorded_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(projectId, taskId, runId, bucket, safeDelta, tier, model, harness, phasedSplit, durationMs, ts);
+  }
+
+  private selectPrimaryUsageBuckets(buckets: Iterable<string>): {
+    primary: Set<string>;
+    basis: '5h_primary' | 'all_buckets';
+  } {
+    const primary = new Set<string>(buckets);
+    let hasPair = false;
+    if (primary.has('gemini-5h') && primary.has('gemini-weekly')) {
+      primary.delete('gemini-weekly');
+      hasPair = true;
+    }
+    if (primary.has('3p-5h') && primary.has('3p-weekly')) {
+      primary.delete('3p-weekly');
+      hasPair = true;
+    }
+    return { primary, basis: hasPair ? '5h_primary' : 'all_buckets' };
+  }
+
+  getProjectUsageAnalytics(options?: {
+    projectId?: string;
+    period?: ProjectUsagePeriod;
+    nowMs?: number;
+  }): ProjectUsageAnalytics {
+    const period: ProjectUsagePeriod = options?.period ?? 'all';
+    const nowMs = options?.nowMs !== undefined && Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+    const focusedProjectId = options?.projectId?.trim() || null;
+    const since24hIso = new Date(nowMs - 24 * 60 * 60_000).toISOString();
+    const since7dIso = new Date(nowMs - 7 * 24 * 60 * 60_000).toISOString();
+    const periodSinceIso = period === '24h' ? since24hIso : period === '7d' ? since7dIso : null;
+
+    interface BaseBucketRow {
+      projectId: string;
+      projectName: string;
+      bucket: string;
+      usedPercentTotal: number;
+      runCount: number;
+      maxRunPercent: number | null;
+      last24hPercent: number | null;
+      last7dPercent: number | null;
+      lastUpdatedAt: string;
+      hasEvents: boolean;
+    }
+
+    const baseRows: BaseBucketRow[] = [];
+    if (period === 'all') {
+      const summaryRows = this.db
+        .prepare(
+          `SELECT pu.project_id, COALESCE(p.name, pu.project_id) AS project_name,
+                  pu.bucket, pu.used_percent_total, pu.run_count, pu.last_updated_at
+           FROM project_usage pu
+           LEFT JOIN projects p ON p.id = pu.project_id`,
+        )
+        .all() as Array<{
+        project_id: string;
+        project_name: string;
+        bucket: string;
+        used_percent_total: number;
+        run_count: number;
+        last_updated_at: string;
+      }>;
+
+      const eventAggRows = this.db
+        .prepare(
+          `SELECT project_id, bucket,
+                  COUNT(*) AS event_count,
+                  MAX(used_percent_delta) AS max_delta,
+                  SUM(CASE WHEN recorded_at >= ? THEN used_percent_delta ELSE 0 END) AS sum_24h,
+                  SUM(CASE WHEN recorded_at >= ? THEN used_percent_delta ELSE 0 END) AS sum_7d,
+                  MAX(recorded_at) AS max_recorded_at
+           FROM project_usage_events
+           GROUP BY project_id, bucket`,
+        )
+        .all(since24hIso, since7dIso) as Array<{
+        project_id: string;
+        bucket: string;
+        event_count: number;
+        max_delta: number;
+        sum_24h: number;
+        sum_7d: number;
+        max_recorded_at: string;
+      }>;
+
+      const eventAggMap = new Map<string, (typeof eventAggRows)[number]>();
+      for (const agg of eventAggRows) {
+        eventAggMap.set(`${agg.project_id}\0${agg.bucket}`, agg);
+      }
+
+      for (const row of summaryRows) {
+        const agg = eventAggMap.get(`${row.project_id}\0${row.bucket}`);
+        baseRows.push({
+          projectId: row.project_id,
+          projectName: row.project_name,
+          bucket: row.bucket,
+          usedPercentTotal: row.used_percent_total,
+          runCount: row.run_count,
+          maxRunPercent: agg ? agg.max_delta : null,
+          last24hPercent: agg ? agg.sum_24h : null,
+          last7dPercent: agg ? agg.sum_7d : null,
+          lastUpdatedAt: agg && agg.max_recorded_at > row.last_updated_at ? agg.max_recorded_at : row.last_updated_at,
+          hasEvents: Boolean(agg),
+        });
+      }
+    } else {
+      const rows = this.db
+        .prepare(
+          `SELECT e.project_id, COALESCE(p.name, e.project_id) AS project_name,
+                  e.bucket,
+                  SUM(e.used_percent_delta) AS used_percent_total,
+                  COUNT(*) AS run_count,
+                  MAX(e.used_percent_delta) AS max_delta,
+                  SUM(CASE WHEN e.recorded_at >= ? THEN e.used_percent_delta ELSE 0 END) AS sum_24h,
+                  SUM(CASE WHEN e.recorded_at >= ? THEN e.used_percent_delta ELSE 0 END) AS sum_7d,
+                  MAX(e.recorded_at) AS last_updated_at
+           FROM project_usage_events e
+           LEFT JOIN projects p ON p.id = e.project_id
+           WHERE e.recorded_at >= ?
+           GROUP BY e.project_id, e.bucket`,
+        )
+        .all(since24hIso, since7dIso, periodSinceIso) as Array<{
+        project_id: string;
+        project_name: string;
+        bucket: string;
+        used_percent_total: number;
+        run_count: number;
+        max_delta: number;
+        sum_24h: number;
+        sum_7d: number;
+        last_updated_at: string;
+      }>;
+
+      for (const row of rows) {
+        baseRows.push({
+          projectId: row.project_id,
+          projectName: row.project_name,
+          bucket: row.bucket,
+          usedPercentTotal: row.used_percent_total,
+          runCount: row.run_count,
+          maxRunPercent: row.max_delta,
+          last24hPercent: row.sum_24h,
+          last7dPercent: row.sum_7d,
+          lastUpdatedAt: row.last_updated_at,
+          hasEvents: true,
+        });
+      }
+    }
+
+    const bucketGlobalTotal = new Map<string, number>();
+    for (const row of baseRows) {
+      bucketGlobalTotal.set(row.bucket, (bucketGlobalTotal.get(row.bucket) ?? 0) + row.usedPercentTotal);
+    }
+
+    const { primary, basis: primaryBucketBasis } = this.selectPrimaryUsageBuckets(bucketGlobalTotal.keys());
+    const primaryList = [...primary];
+
+    const bucketDetails: ProjectUsageBucketDetail[] = baseRows
+      .filter((row) => !focusedProjectId || row.projectId === focusedProjectId)
+      .map((row) => {
+        const bucketTotal = bucketGlobalTotal.get(row.bucket) ?? 0;
+        return {
+          projectId: row.projectId,
+          projectName: row.projectName,
+          bucket: row.bucket,
+          usedPercentTotal: row.usedPercentTotal,
+          shareOfBucketPercent: bucketTotal > 0 ? (row.usedPercentTotal / bucketTotal) * 100 : 0,
+          runCount: row.runCount,
+          avgPerRunPercent: row.runCount > 0 ? row.usedPercentTotal / row.runCount : 0,
+          maxRunPercent: row.maxRunPercent,
+          last24hPercent: row.last24hPercent,
+          last7dPercent: row.last7dPercent,
+          lastUpdatedAt: row.lastUpdatedAt,
+        };
+      })
+      .sort((a, b) =>
+        b.usedPercentTotal - a.usedPercentTotal
+        || a.projectName.localeCompare(b.projectName)
+        || a.bucket.localeCompare(b.bucket),
+      );
+
+    // Distinct run counts per project across primary buckets (prevents double-counting multi-bucket runs).
+    const distinctRunsByProject = new Map<string, number>();
+    if (primaryList.length > 0) {
+      const placeholders = primaryList.map(() => '?').join(', ');
+      const whereParts = [`bucket IN (${placeholders})`];
+      const params: Array<string> = [...primaryList];
+      if (periodSinceIso) {
+        whereParts.push('recorded_at >= ?');
+        params.push(periodSinceIso);
+      }
+      const distRows = this.db
+        .prepare(
+          `SELECT project_id, COUNT(DISTINCT COALESCE(NULLIF(TRIM(task_id), ''), 'evt_' || id)) AS distinct_runs
+           FROM project_usage_events
+           WHERE ${whereParts.join(' AND ')}
+           GROUP BY project_id`,
+        )
+        .all(...params) as Array<{ project_id: string; distinct_runs: number }>;
+      for (const dr of distRows) {
+        distinctRunsByProject.set(dr.project_id, dr.distinct_runs);
+      }
+    }
+
+    const rankingAccum = new Map<
+      string,
+      {
+        projectId: string;
+        projectName: string;
+        usedPercentTotal: number;
+        legacyRunCount: number;
+        hasPrimaryEvents: boolean;
+        last24hPercent: number | null;
+        last7dPercent: number | null;
+        lastUpdatedAt: string;
+      }
+    >();
+
+    for (const row of baseRows) {
+      if (!primary.has(row.bucket)) continue;
+      let acc = rankingAccum.get(row.projectId);
+      if (!acc) {
+        acc = {
+          projectId: row.projectId,
+          projectName: row.projectName,
+          usedPercentTotal: 0,
+          legacyRunCount: 0,
+          hasPrimaryEvents: false,
+          last24hPercent: null,
+          last7dPercent: null,
+          lastUpdatedAt: row.lastUpdatedAt,
+        };
+        rankingAccum.set(row.projectId, acc);
+      }
+      acc.usedPercentTotal += row.usedPercentTotal;
+      if (row.hasEvents) {
+        acc.hasPrimaryEvents = true;
+        acc.last24hPercent = (acc.last24hPercent ?? 0) + (row.last24hPercent ?? 0);
+        acc.last7dPercent = (acc.last7dPercent ?? 0) + (row.last7dPercent ?? 0);
+      } else {
+        acc.legacyRunCount += row.runCount;
+      }
+      if (row.lastUpdatedAt > acc.lastUpdatedAt) {
+        acc.lastUpdatedAt = row.lastUpdatedAt;
+      }
+    }
+
+    const grandTotalUsed = [...rankingAccum.values()].reduce((sum, item) => sum + item.usedPercentTotal, 0);
+    const rankings: ProjectUsageRankingRow[] = [...rankingAccum.values()]
+      .map((acc) => {
+        const eventRuns = acc.hasPrimaryEvents ? (distinctRunsByProject.get(acc.projectId) ?? 0) : 0;
+        const runCount = period === 'all' ? eventRuns + acc.legacyRunCount : eventRuns;
+        return {
+          projectId: acc.projectId,
+          projectName: acc.projectName,
+          usedPercentTotal: acc.usedPercentTotal,
+          sharePercent: grandTotalUsed > 0 ? (acc.usedPercentTotal / grandTotalUsed) * 100 : 0,
+          runCount,
+          avgPerRunPercent: runCount > 0 ? acc.usedPercentTotal / runCount : 0,
+          last24hPercent: acc.last24hPercent,
+          last7dPercent: acc.last7dPercent,
+          lastUpdatedAt: acc.lastUpdatedAt,
+        };
+      })
+      .sort((a, b) =>
+        b.usedPercentTotal - a.usedPercentTotal
+        || b.runCount - a.runCount
+        || a.projectName.localeCompare(b.projectName),
+      );
+
+    const totalRuns = rankings.reduce((sum, item) => sum + item.runCount, 0);
+    let focusedProjectName: string | null = null;
+    let focusedProjectRank: number | null = null;
+    if (focusedProjectId) {
+      const idx = rankings.findIndex((r) => r.projectId === focusedProjectId);
+      if (idx >= 0) {
+        focusedProjectRank = idx + 1;
+        focusedProjectName = rankings[idx].projectName;
+      } else {
+        const projRow = this.db
+          .prepare('SELECT name FROM projects WHERE id = ?')
+          .get(focusedProjectId) as unknown as { name?: string } | undefined;
+        focusedProjectName = projRow?.name ?? focusedProjectId;
+      }
+    }
+
+    let tierBreakdown: ProjectUsageTierRow[] = [];
+    let modelBreakdown: ProjectUsageModelRow[] = [];
+    let phasedSplitRuns = 0;
+
+    if (primaryList.length > 0) {
+      const placeholders = primaryList.map(() => '?').join(', ');
+      const whereParts = [`bucket IN (${placeholders})`];
+      const params: Array<string> = [...primaryList];
+      if (focusedProjectId) {
+        whereParts.push('project_id = ?');
+        params.push(focusedProjectId);
+      }
+      if (periodSinceIso) {
+        whereParts.push('recorded_at >= ?');
+        params.push(periodSinceIso);
+      }
+      const whereSql = whereParts.join(' AND ');
+
+      const tierMetaRow = this.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM project_usage_events
+           WHERE ${whereSql} AND tier IS NOT NULL AND TRIM(tier) <> ''`,
+        )
+        .get(...params) as unknown as { cnt: number };
+
+      if (tierMetaRow.cnt > 0) {
+        const tierRows = this.db
+          .prepare(
+            `SELECT COALESCE(NULLIF(TRIM(tier), ''), 'unknown') AS tier_key,
+                    SUM(used_percent_delta) AS used_total,
+                    COUNT(DISTINCT COALESCE(NULLIF(TRIM(task_id), ''), 'evt_' || id)) AS run_count
+             FROM project_usage_events
+             WHERE ${whereSql}
+             GROUP BY tier_key`,
+          )
+          .all(...params) as Array<{ tier_key: string; used_total: number; run_count: number }>;
+        const tierSum = tierRows.reduce((s, r) => s + r.used_total, 0);
+        tierBreakdown = tierRows
+          .map((r) => ({
+            tier: r.tier_key,
+            usedPercentTotal: r.used_total,
+            sharePercent: tierSum > 0 ? (r.used_total / tierSum) * 100 : 0,
+            runCount: r.run_count,
+            avgPerRunPercent: r.run_count > 0 ? r.used_total / r.run_count : 0,
+          }))
+          .sort((a, b) => b.usedPercentTotal - a.usedPercentTotal || b.runCount - a.runCount || a.tier.localeCompare(b.tier));
+      }
+
+      const modelMetaRow = this.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM project_usage_events
+           WHERE ${whereSql} AND model IS NOT NULL AND TRIM(model) <> ''`,
+        )
+        .get(...params) as unknown as { cnt: number };
+
+      if (modelMetaRow.cnt > 0) {
+        const modelRows = this.db
+          .prepare(
+            `SELECT COALESCE(NULLIF(TRIM(model), ''), 'unknown') AS model_key,
+                    NULLIF(TRIM(harness), '') AS harness_key,
+                    SUM(used_percent_delta) AS used_total,
+                    COUNT(DISTINCT COALESCE(NULLIF(TRIM(task_id), ''), 'evt_' || id)) AS run_count
+             FROM project_usage_events
+             WHERE ${whereSql}
+             GROUP BY model_key, harness_key`,
+          )
+          .all(...params) as Array<{
+          model_key: string;
+          harness_key: string | null;
+          used_total: number;
+          run_count: number;
+        }>;
+        const modelSum = modelRows.reduce((s, r) => s + r.used_total, 0);
+        modelBreakdown = modelRows
+          .map((r) => ({
+            model: r.model_key,
+            harness: r.harness_key,
+            usedPercentTotal: r.used_total,
+            sharePercent: modelSum > 0 ? (r.used_total / modelSum) * 100 : 0,
+            runCount: r.run_count,
+          }))
+          .sort((a, b) => b.usedPercentTotal - a.usedPercentTotal || b.runCount - a.runCount || a.model.localeCompare(b.model));
+      }
+
+      const splitRow = this.db
+        .prepare(
+          `SELECT COUNT(DISTINCT COALESCE(NULLIF(TRIM(task_id), ''), 'evt_' || id)) AS split_runs
+           FROM project_usage_events
+           WHERE ${whereSql} AND phased_split = 1`,
+        )
+        .get(...params) as unknown as { split_runs: number };
+      phasedSplitRuns = splitRow.split_runs;
+    }
+
+    let lastUpdatedAt: string | null = null;
+    for (const row of bucketDetails) {
+      if (!lastUpdatedAt || row.lastUpdatedAt > lastUpdatedAt) {
+        lastUpdatedAt = row.lastUpdatedAt;
+      }
+    }
+
+    return {
+      period,
+      focusedProjectId,
+      focusedProjectName,
+      focusedProjectRank,
+      totalProjects: rankings.length,
+      totalRuns,
+      totalUsedPercent: grandTotalUsed,
+      primaryBucketBasis,
+      phasedSplitRuns,
+      rankings,
+      bucketDetails,
+      tierBreakdown,
+      modelBreakdown,
+      lastUpdatedAt,
+    };
   }
 
   listProjectUsageSummary(projectId?: string): Array<{

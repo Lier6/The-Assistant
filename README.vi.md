@@ -7,6 +7,18 @@
 - CLI entrypoint: `bin/the-assistant.ts` (package: `the-assistant`)
 - Lõi tri thức & định tuyến đi kèm: **the Core** (`bin/the-core.ts`, package: `the-core`)
 
+## Cài đặt nhanh & Lệnh `/setting` (Cấu hình định tuyến)
+
+Hai quyết định định tuyến quan trọng có thể chọn **lúc cài đặt trong `.env`** hoặc **đổi nóng ngay trên Discord bằng `/setting`** (không cần restart, lưu trong SQLite `daemon_state`):
+
+| Cài đặt | Biến `.env` (mặc định khi cài) | Lệnh Discord `/setting` | Ý nghĩa |
+| --- | --- | --- | --- |
+| **Pinned Model Policy** | `THE_ASSISTANT_PINNED_MODEL_POLICY=flexible` | `/setting pinned_policy:flexible\|strict` | `flexible` *(mặc định)*: vẫn cho failover, leo thang & chia pha 2 bước bỏ qua model ghim khi cần.<br>`strict`: khóa cứng model ghim (tắt chia pha, failover & leo thang khi project đang ghim model). |
+| **Capability Mode** | `THE_ASSISTANT_CAPABILITY_MODE=tier_first` | `/setting capability_mode:tier_first\|capability_first` | `tier_first` *(mặc định)*: ưu tiên thứ tự bậc tải (`tIdx`) trước; chỉ lọc capability khi truyền `--capabilities` tường minh.<br>`capability_first`: ưu tiên nhóm khớp capability trước bậc tải và tự suy luận `reasoning`/`code` ở `route auto`. |
+| **Reset về `.env`** | — | `/setting reset:defaults` | Xóa ghi đè runtime, quay lại đúng giá trị mặc định trong `.env`. |
+
+> Gõ `/setting` (không kèm tham số) để xem cấu hình đang chạy kèm nguồn (`runtime /setting`, `.env`, hoặc `default`). Xem thêm `/help` và `/help topic:routing`.
+
 ## Thế mạnh tự học & cải tiến liên tục
 
 Thay vì chỉ là công cụ chạy lệnh không trạng thái, bộ đôi **the Core + the Assistant** tạo thành vòng lặp học tập khép kín có người kiểm duyệt:
@@ -15,6 +27,7 @@ Thay vì chỉ là công cụ chạy lệnh không trạng thái, bộ đôi **t
 - **Dynamic Skills Hub:** Các bài học lặp lại đã xác thực được đề xuất thành skill nháp (`/skills propose`), hiển thị xem trước trong Discord Forum riêng và chỉ cài thành `SKILL.md` tái sử dụng sau khi người dùng duyệt thủ công.
 - **Dual-Sandbox Hot-Repo Radar:** Chế độ quét opt-in định kỳ phát hiện repo mã nguồn mở hữu ích, khảo sát chỉ-đọc trong bản clone cô lập trước, rồi mới thử nghiệm ý tưởng được duyệt trên git worktree riêng.
 - **Thực thi đa CLI trên worktree cô lập:** Mặc định chạy `agy`, hỗ trợ bật thêm `claude` và `codex` (dùng gói đăng ký hoặc API key sẵn có của bạn). Mỗi CLI tách riêng session ID trong `threads.conversations_json` và có thể chạy chung worktree hoặc tách song song (`/run harness:all isolation:worktree`).
+- **Quy trình 3 bước Phân bậc tải, Chọn model & Chia bậc tải:** Kết hợp bộ phân loại tải 16 chiều EN/VI (`NHE` / `VUA` / `NANG`) của **the Core** với chuẩn hóa danh mục model CLI không phụ thuộc tên thế hệ, dự phòng chéo họ quota, và tự tách 2 pha `Architect -> Worker` (`high/plan` khảo sát chỉ-đọc bàn giao cho `low`/`medium` thi công, tự leo thang 1 bậc khi gặp lỗi).
 
 ## Ưu điểm & Khuyết điểm của combo `the Core` + `the Assistant`
 
@@ -55,8 +68,8 @@ flowchart LR
   - `CoreCliAdapter`: gọi **the Core** qua CLI `--json`.
   - `AgyCliAdapter`: wrapper cho `agy` CLI headless (`stream-json` NDJSON hoặc `acp` JSON-RPC).
   - Opt-in `ClaudeCodeCliAdapter` (`claude -p --output-format stream-json --verbose`) và `CodexCliAdapter` (`codex exec --json ... -`) hỗ trợ BYO subscription/API key; mặc định fail-closed (`NOT_IMPLEMENTED`) khi chưa bật `CLAUDE_CLI_ENABLED=true` / `CODEX_CLI_ENABLED=true`.
-- **`src/discord/`** — Discord Gateway WebSocket outbound-only (`WebSocket` native, không mở port public), tự defer interaction quá hạn, thẻ HITL (`Approve` / `Reject` / `Pause`) và khóa cứng allowlist `DISCORD_ALLOWED_USER_IDS`.
-- **`src/orchestrator/`** — Hàng đợi single-flight, quản lý worktree (dùng chung theo thread hoặc tách riêng theo từng CLI), luồng đề xuất skill non-blocking, điều phối Hot-Repo Radar và vòng lặp `Worker -> Reviewer -> Policy Gate -> HITL / Auto-Approve`.
+- **`src/discord/`** — Discord Gateway WebSocket outbound-only (`WebSocket` native, không mở port public), lệnh Slash song ngữ EN/VI, phản hồi riêng tư (ephemeral ACK) cho lệnh tra cứu chỉ-đọc, thẻ Embed trực quan (`/help`, `/model`, `/usage`, `/kanban`, tiến độ live kèm `Load Tier`, `Model / CLI`, `Load Split Phases`), thẻ HITL (`Approve` / `Reject` / `Pause`) và khóa cứng allowlist `DISCORD_ALLOWED_USER_IDS`.
+- **`src/orchestrator/`** — Hàng đợi single-flight, điều phối phân bậc tải + dự phòng họ quota + chia 2 pha `Architect -> Worker`, quản lý worktree (dùng chung theo thread hoặc tách riêng theo từng CLI), luồng đề xuất skill non-blocking, điều phối Hot-Repo Radar và vòng lặp `Worker -> Reviewer -> Policy Gate -> HITL / Auto-Approve`.
 
 ## Lệnh CLI & Discord Slash Commands
 
@@ -69,17 +82,22 @@ node bin/the-assistant.ts register-commands --dry-run --json
 node bin/the-assistant.ts smoke-hitl --timeout 60
 ```
 
-- `/run prompt [workdir] [isolation] [harness]` — xếp hàng task vào hàng đợi SQLite single-flight (hỗ trợ `harness:all` kèm `isolation:worktree` để chạy song song nhiều CLI).
-- `/status` — xem trạng thái daemon (`RUNNING`/`PAUSED`), task đang chạy, hàng chờ, HITL đang mở, cooldown và mode/tier của project.
+- `/help [topic]` — bảng hướng dẫn nhanh dạng Embed phân nhóm (`quickstart`, `routing`, `projects`, `skills`, `ops`), hiển thị riêng tư (ephemeral).
+- `/setting [pinned_policy] [capability_mode] [reset]` — xem hoặc đổi nóng chính sách model ghim (`flexible|strict`) và ưu tiên capability (`tier_first|capability_first`); dùng `reset:defaults` để quay lại `.env`.
+- `/model [action] [model] [prompt]` — xem trạng thái model (`status`), danh mục model CLI thực tế (`catalog`), diễn tập 0-token phân bậc tải + chọn model + chia pha (`test`), ghim model (`set`), hoặc trả về tự động (`clear`).
+- `/tier [tier] [split]` — xem hoặc đổi bậc tải định tuyến (`auto|fast|low|medium|high`) và chiến lược chia bậc tải (`auto|single|phased`).
+- `/run prompt [workdir] [isolation] [harness] [tier] [split]` — xếp hàng task plan vào hàng đợi SQLite single-flight (hỗ trợ `harness:all` kèm `isolation:worktree`, tùy chọn bậc tải & chia pha).
+- `/status` — xem trạng thái daemon (`RUNNING`/`PAUSED`), task đang chạy, hàng chờ, HITL đang mở, cooldown và mode/tier/model của project (ephemeral).
+- `/usage [scope:limit|project] [period:all|7d|24h] [target:current|all]` — xem thanh quota trực quan kèm đếm ngược `<t:unix:R>`, hoặc phân tích chi tiết tỷ trọng `%` theo từng project, bucket, tier, model và chia pha trong cửa sổ 24h/7d/toàn thời gian (ephemeral).
 - `/pause` / `/resume` — tạm dừng hoặc tiếp tục lấy task mới từ hàng đợi.
-- `/bind name workdir [busy_mode] [mode] [harness]` — gắn kênh Discord với workspace (`default_mode=turbo`, vẫn giữ Policy Gate + HITL).
-- `/mode <turbo|accept-edits|plan> [isolation] [harness]` — đổi chế độ thực thi, cô lập mặc định hoặc CLI ưu tiên của kênh/thread.
+- `/bind name workdir [busy_mode] [mode] [harness] [tier]` — gắn kênh Discord với workspace (`default_mode=turbo`, vẫn giữ Policy Gate + HITL).
+- `/mode <turbo|accept-edits|plan> [isolation] [harness] [split]` — đổi chế độ thực thi, cô lập mặc định, CLI ưu tiên hoặc chiến lược chia bậc tải của kênh/thread.
 - `/busy <queue|steer>` — chọn cách xử lý tin nhắn mới khi thread đang bận.
-- `/tier <fast|low|medium|high>` — đổi tầng model định tuyến qua **the Core**.
 - `/skills [action] [target]` — quản lý Dynamic Skills (`list`, `propose`, `candidates`, `preview`, `approve`, `reject`) qua hàng đợi non-blocking.
-- `/kanban` — xem bảng kanban của project hiện tại.
+- `/kanban` — xem bảng kanban Embed 5 cột của project hiện tại (ephemeral).
 - `/memory <view|add|patch|remove> [text] [match]` — quản lý ghi chú cá nhân `MEMORY.md` (trần 2200 ký tự, tách riêng với bài học code của **the Core**).
-- `/recall query [scope] [limit]` — tìm lại hội thoại và tóm tắt task cũ qua SQLite FTS5 cục bộ.
+- `/recall query [scope] [limit]` — tìm lại hội thoại và tóm tắt task cũ qua SQLite FTS5 cục bộ (ephemeral).
+- `/fleet [action]` — kiểm tra sức khỏe cụm node Tailscale chỉ-đọc (ephemeral).
 - `/new` — reset phiên hội thoại trong thread hiện tại.
 - `/stop` — dừng task đang chạy.
 

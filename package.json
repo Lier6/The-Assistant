@@ -1,6 +1,6 @@
 {
   "name": "the-assistant",
-  "description": "the Assistant — zero-dependency Node.js 24 self-hosted Discord HITL & multi-CLI worktree orchestrator paired with the Core",
+  "description": "the Assistant — zero-dependency Node.js 24 self-hosted Discord HITL, localized slash UX, and multi-CLI load-tiered worktree orchestrator paired with the Core",
   "version": "1.0.0",
   "license": "MIT",
   "type": "module",

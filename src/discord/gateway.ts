@@ -224,6 +224,14 @@ const DEFAULT_MAX_RECONNECT_DELAY_MS = 30_000;
 const DEFAULT_RECONNECT_JITTER_RATIO = 0.2;
 const DISCORD_UNKNOWN_MESSAGE_CODE = 10008;
 const VALID_SLASH_COMMANDS = new Set<string>(SLASH_COMMAND_NAMES);
+const EPHEMERAL_DEFER_SLASH_COMMANDS = new Set<string>([
+  'help',
+  'status',
+  'usage',
+  'fleet',
+  'kanban',
+  'recall',
+]);
 export const DEFAULT_DISCORD_GATEWAY_INTENTS = 33281; // GUILDS (1) | GUILD_MESSAGES (512) | MESSAGE_CONTENT (32768)
 const DEFAULT_CHANNEL_CACHE_TTL_MS = 5 * 60_000;
 const CHANNEL_CACHE_MAX_SIZE = 500;
@@ -1789,7 +1797,7 @@ export class DiscordGatewayClient implements HitlNotifier {
     const rawName = typeof data?.name === 'string' ? data.name.trim().toLowerCase() : '';
 
     const channelId = typeof interaction.channel_id === 'string' ? interaction.channel_id : '';
-    const channelAllowed = rawName === 'bind' || rawName === 'forum'
+    const channelAllowed = rawName === 'bind' || rawName === 'forum' || rawName === 'help'
       ? Boolean(channelId)
       : await this.checkChannelAllowed(channelId);
     if (!channelAllowed) {
@@ -1832,9 +1840,6 @@ export class DiscordGatewayClient implements HitlNotifier {
       ? interaction.application_id
       : this.config.applicationId;
 
-    // Immediately send deferred ACK (type 5) well within Discord's 3-second deadline.
-    await this.respondInteraction(interactionId, interactionToken, { type: 5 });
-
     const parsedOptions: Record<string, string> = {};
     if (Array.isArray(data?.options)) {
       for (const opt of data.options) {
@@ -1845,6 +1850,20 @@ export class DiscordGatewayClient implements HitlNotifier {
         }
       }
     }
+
+    const shouldDeferEphemeral =
+      EPHEMERAL_DEFER_SLASH_COMMANDS.has(rawName) ||
+      (rawName === 'model' &&
+        parsedOptions.action !== 'set' &&
+        parsedOptions.action !== 'clear') ||
+      (rawName === 'tier' && !parsedOptions.tier && !parsedOptions.split);
+
+    // Immediately send deferred ACK (type 5) well within Discord's 3-second deadline.
+    await this.respondInteraction(
+      interactionId,
+      interactionToken,
+      shouldDeferEphemeral ? { type: 5, data: { flags: 64 } } : { type: 5 },
+    );
 
     const event: SlashCommandEvent = {
       commandName: rawName as SlashCommandName,

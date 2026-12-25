@@ -27,6 +27,13 @@ export interface CoreRouteOptions {
   configPath?: string;
   breakerDbPath?: string;
   excludeGroups?: readonly string[];
+  excludeModels?: readonly string[];
+  capabilities?: readonly string[];
+  capabilityMode?: 'tier_first' | 'capability_first';
+  dryRun?: boolean;
+  provider?: string;
+  preferredModel?: string;
+  profile?: string;
   nowMs?: number;
 }
 
@@ -283,10 +290,27 @@ export class CoreCliAdapter implements WorkerAdapter {
     const args = [this.coreEntryPath, 'route', tier];
     if (opts.configPath) args.push('--config', opts.configPath);
     if (opts.breakerDbPath) args.push('--breaker-db', opts.breakerDbPath);
+    if (opts.provider?.trim()) args.push('--provider', opts.provider.trim());
+    if (opts.preferredModel?.trim()) args.push('--model', opts.preferredModel.trim());
+    if (opts.profile?.trim()) args.push('--profile', opts.profile.trim());
 
     const excluded = this.collectExcludedGroups(opts);
     if (excluded.length > 0) {
       args.push('--exclude-groups', excluded.join(','));
+    }
+    const excludedModels = (opts.excludeModels ?? []).map((m) => m.trim()).filter(Boolean);
+    if (excludedModels.length > 0) {
+      args.push('--exclude-models', excludedModels.join(','));
+    }
+    const capabilities = (opts.capabilities ?? []).map((c) => c.trim()).filter(Boolean);
+    if (capabilities.length > 0) {
+      args.push('--capabilities', capabilities.join(','));
+    }
+    if (opts.capabilityMode) {
+      args.push('--capability-mode', opts.capabilityMode);
+    }
+    if (opts.dryRun === true) {
+      args.push('--dry-run');
     }
 
     args.push('--json');
@@ -307,13 +331,38 @@ export class CoreCliAdapter implements WorkerAdapter {
     const args = [this.coreEntryPath, 'route', 'auto', '--stdin'];
     if (opts.configPath) args.push('--config', opts.configPath);
     if (opts.breakerDbPath) args.push('--breaker-db', opts.breakerDbPath);
+    if (opts.provider?.trim()) args.push('--provider', opts.provider.trim());
+    if (opts.preferredModel?.trim()) args.push('--model', opts.preferredModel.trim());
+    if (opts.profile?.trim()) args.push('--profile', opts.profile.trim());
 
     const excluded = this.collectExcludedGroups(opts);
     if (excluded.length > 0) {
       args.push('--exclude-groups', excluded.join(','));
     }
+    const excludedModels = (opts.excludeModels ?? []).map((m) => m.trim()).filter(Boolean);
+    if (excludedModels.length > 0) {
+      args.push('--exclude-models', excludedModels.join(','));
+    }
+    const capabilities = (opts.capabilities ?? []).map((c) => c.trim()).filter(Boolean);
+    if (capabilities.length > 0) {
+      args.push('--capabilities', capabilities.join(','));
+    }
+    if (opts.capabilityMode) {
+      args.push('--capability-mode', opts.capabilityMode);
+    }
+    if (opts.dryRun === true) {
+      args.push('--dry-run');
+    }
 
     args.push('--json');
+    return this.runJsonObject(args, prompt);
+  }
+
+  async routeDecompose(prompt: string): Promise<Record<string, unknown>> {
+    if (!prompt || !prompt.trim()) {
+      throw new AdapterError('INVALID_INPUT', 'CoreCliAdapter.routeDecompose requires a non-empty prompt.');
+    }
+    const args = [this.coreEntryPath, 'route', 'decompose', '--stdin', '--json'];
     return this.runJsonObject(args, prompt);
   }
 
