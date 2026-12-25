@@ -23,6 +23,21 @@ export {
   type UserProfileSnapshot,
 } from './user-profile.ts';
 export {
+  MAX_PERSONAL_MEMORY_CHARS,
+  PersonalMemoryError,
+  addPersonalMemoryEntry,
+  loadPersonalMemory,
+  patchPersonalMemoryEntry,
+  removePersonalMemoryEntry,
+  resolvePersonalMemoryPath,
+  validatePersonalMemoryText,
+  type AddPersonalMemoryEntryResult,
+  type MutatePersonalMemoryEntryResult,
+  type PersonalMemoryErrorCode,
+  type PersonalMemoryPathOptions,
+  type PersonalMemorySnapshot,
+} from './personal-memory.ts';
+export {
   MAX_INSTALLED_SKILL_CHARS,
   SkillInstallError,
   VALID_SKILL_SLUG_RE,

@@ -40,6 +40,7 @@ export interface SessionLearningResult {
 export interface RecordSessionLessonsOptions {
   verifyStatus?: WorkerHandoff['verifyStatus'];
   hitlApproved?: boolean;
+  projectScope?: string;
 }
 
 export interface OrchestratorOptions {
@@ -66,6 +67,7 @@ export type StepOutcome =
       summary?: string;
       reply?: string;
       habitProposals?: string[];
+      memoryProposals?: string[];
       learning?: {
         newlySavedCount: number;
         verifiedSavedCount: number;
@@ -316,9 +318,17 @@ export class TheAssistantOrchestrator {
         | { newlySavedCount: number; verifiedSavedCount: number; recordedIds: string[] }
         | undefined;
       if (this.coreAdapter && handoffLessons.length > 0) {
+        const inferredScope = input.cwd
+          ? (() => {
+              const base = input.cwd.replace(/[\\/]+$/, '').split(/[\\/]/).pop()?.toLowerCase() ?? '';
+              const slug = base.replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64);
+              return slug ? `project:${slug}` : undefined;
+            })()
+          : undefined;
         try {
           const learningRes = await this.recordSessionLessons(run.id, handoffLessons, {
             verifyStatus: handoff.verifyStatus,
+            ...(inferredScope ? { projectScope: inferredScope } : {}),
           });
           learningSummary = {
             newlySavedCount: learningRes.newlySavedCount,
@@ -340,6 +350,9 @@ export class TheAssistantOrchestrator {
         ...(handoff.reply ? { reply: handoff.reply } : {}),
         ...(handoff.habitProposals && handoff.habitProposals.length > 0
           ? { habitProposals: handoff.habitProposals }
+          : {}),
+        ...(handoff.memoryProposals && handoff.memoryProposals.length > 0
+          ? { memoryProposals: handoff.memoryProposals }
           : {}),
         ...(learningSummary ? { learning: learningSummary } : {}),
         ...(executionResult.conversationId ? { conversationId: executionResult.conversationId } : {}),
@@ -541,12 +554,17 @@ export class TheAssistantOrchestrator {
       }
 
       const source = opts.hitlApproved ? 'the-assistant:hitl' : 'the-assistant';
+      const resolvedScope =
+        typeof (rawLesson as { scope?: unknown }).scope === 'string' && (rawLesson as { scope?: string }).scope!.trim()
+          ? (rawLesson as { scope?: string }).scope!.trim()
+          : (opts.projectScope?.trim() || undefined);
       try {
         const res = await this.coreAdapter.recordLearning({
           title: validated.title,
           content: validated.content,
           tags: validated.tags,
           verified: effectiveVerified,
+          ...(resolvedScope ? { scope: resolvedScope } : {}),
           source,
         });
         const isDuplicate = res.status === 'duplicate';

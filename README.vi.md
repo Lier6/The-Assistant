@@ -11,7 +11,7 @@
 
 Thay vì chỉ là công cụ chạy lệnh không trạng thái, bộ đôi **the Core + the Assistant** tạo thành vòng lặp học tập khép kín có người kiểm duyệt:
 
-- **Bài học đã kiểm chứng (Markdown SSOT + FTS5):** **the Core** lưu bài học kỹ thuật bằng Markdown dễ đọc và lập chỉ mục `node:sqlite` FTS5 (BM25) có thể rebuild 100%, kèm fallback an toàn.
+- **Tách riêng Dual-Memory:** **the Assistant** giữ hồ sơ cá nhân (`USER.md`), ghi chú cá nhân/vận hành (`MEMORY.md`, `/memory`, trần 2200 ký tự) và tìm kiếm hội thoại cũ (`session_recall_fts`, `/recall`) cục bộ ở `~/.the-assistant/` và SQLite. **the Core** chỉ giữ bài học kỹ thuật/code đã kiểm chứng kèm `scope` theo project, temporal decay và reinforcement.
 - **Dynamic Skills Hub:** Các bài học lặp lại đã xác thực được đề xuất thành skill nháp (`/skills propose`), hiển thị xem trước trong Discord Forum riêng và chỉ cài thành `SKILL.md` tái sử dụng sau khi người dùng duyệt thủ công.
 - **Dual-Sandbox Hot-Repo Radar:** Chế độ quét opt-in định kỳ phát hiện repo mã nguồn mở hữu ích, khảo sát chỉ-đọc trong bản clone cô lập trước, rồi mới thử nghiệm ý tưởng được duyệt trên git worktree riêng.
 - **Thực thi đa CLI trên worktree cô lập:** Mặc định chạy `agy`, hỗ trợ bật thêm `claude` và `codex` (dùng gói đăng ký hoặc API key sẵn có của bạn). Mỗi CLI tách riêng session ID trong `threads.conversations_json` và có thể chạy chung worktree hoặc tách song song (`/run harness:all isolation:worktree`).
@@ -78,6 +78,8 @@ node bin/the-assistant.ts smoke-hitl --timeout 60
 - `/tier <fast|low|medium|high>` — đổi tầng model định tuyến qua **the Core**.
 - `/skills [action] [target]` — quản lý Dynamic Skills (`list`, `propose`, `candidates`, `preview`, `approve`, `reject`) qua hàng đợi non-blocking.
 - `/kanban` — xem bảng kanban của project hiện tại.
+- `/memory <view|add|patch|remove> [text] [match]` — quản lý ghi chú cá nhân `MEMORY.md` (trần 2200 ký tự, tách riêng với bài học code của **the Core**).
+- `/recall query [scope] [limit]` — tìm lại hội thoại và tóm tắt task cũ qua SQLite FTS5 cục bộ.
 - `/new` — reset phiên hội thoại trong thread hiện tại.
 - `/stop` — dừng task đang chạy.
 

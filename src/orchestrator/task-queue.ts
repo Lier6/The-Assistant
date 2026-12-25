@@ -43,7 +43,9 @@ import type {
   TaskStopOutcome,
 } from '../discord/gateway.ts';
 import {
+  MAX_PERSONAL_MEMORY_CHARS,
   MAX_USER_PROFILE_CHARS,
+  addPersonalMemoryEntry,
   addUserProfileEntry,
   assessStaticSkillImpact,
   buildProjectMergePlanPrompt,
@@ -51,10 +53,13 @@ import {
   discoverDynamicSkills,
   formatAssistantContextBlock,
   installApprovedSkill,
+  loadPersonalMemory,
   loadSoulDocument,
   loadUserProfile,
   parseSkillImpactReviewOutput,
+  patchPersonalMemoryEntry,
   patchUserProfileEntry,
+  removePersonalMemoryEntry,
   removeUserProfileEntry,
   validateSkillCandidatePayload,
   validateUserProfileText,
@@ -1336,17 +1341,29 @@ export class SingleFlightTaskQueue {
   }): Promise<string | undefined> {
     const soul = loadSoulDocument(this.contextOptions?.soulPath);
     const userProfile = loadUserProfile(this.contextOptions?.userProfilePath);
+    const personalMemory = loadPersonalMemory(this.contextOptions?.personalMemoryPath);
     const skills = discoverDynamicSkills({
       extraRoots: this.contextOptions?.extraSkillRoots,
       dynamicSkillsDir: this.contextOptions?.dynamicSkillsDir,
       geminiConfigDir: this.contextOptions?.geminiConfigDir,
     });
+    const projectScope = input.project
+      ? (() => {
+          const slug = input.project.name
+            .toLowerCase()
+            .replace(/[^a-z0-9._-]+/g, '-')
+            .replace(/^-+|-+$/g, '')
+            .slice(0, 64);
+          return slug ? `project:${slug}` : undefined;
+        })()
+      : undefined;
     let coreHandoffText: string | null = null;
     if (this.coreAdapter) {
       try {
         const handoff = await this.coreAdapter.fetchHandoff({
           rootDir: input.task.workdir,
           query: input.task.prompt.slice(0, 300),
+          ...(projectScope ? { scope: projectScope } : {}),
           tier: input.tier === 'auto' ? 'medium' : input.tier,
           limit: 5,
         });
@@ -1359,6 +1376,7 @@ export class SingleFlightTaskQueue {
     const block = formatAssistantContextBlock({
       soul: soul?.content ?? null,
       userProfile: userProfile?.content ?? null,
+      personalMemory: personalMemory?.content ?? null,
       skills,
       coreHandoffText,
       projectName: input.project?.name,
@@ -2275,6 +2293,108 @@ export class SingleFlightTaskQueue {
       }
     }
 
+    if (event.commandName === 'memory') {
+      const action = (event.options.action ?? '').trim().toLowerCase();
+      const match = (event.options.match ?? '').trim();
+      const text = event.options.text ?? '';
+      const memoryPath = this.contextOptions?.personalMemoryPath;
+
+      try {
+        if (action === 'view') {
+          const snapshot = loadPersonalMemory(memoryPath);
+          if (!snapshot || snapshot.entries.length === 0) {
+            return {
+              content: `MEMORY.md is empty (0/${MAX_PERSONAL_MEMORY_CHARS} chars). Use \`/memory action:add text:<note>\` to save personal/operational notes.`,
+              ephemeral: true,
+            };
+          }
+          const body = snapshot.entries.map((e) => `- ${e}`).join('\n');
+          return {
+            content: redactSecrets(
+              `**Personal MEMORY.md** (${snapshot.charCount}/${snapshot.maxChars} chars)\n${body}`,
+            ),
+            ephemeral: true,
+          };
+        }
+        if (action === 'add') {
+          if (!text.trim()) {
+            return { content: 'Usage: `/memory action:add text:<personal or operational note>`', ephemeral: true };
+          }
+          const added = addPersonalMemoryEntry(text, memoryPath);
+          if (added.duplicate) {
+            return {
+              content: redactSecrets(`Already in MEMORY.md (${added.charCount}/${added.maxChars} chars): \`${added.entry}\``),
+              ephemeral: true,
+            };
+          }
+          this.onLog('info', 'personal_memory_added', `Added MEMORY.md entry (${added.charCount}/${added.maxChars}) by ${event.userId}.`);
+          return {
+            content: redactSecrets(`Saved to personal MEMORY.md (${added.charCount}/${added.maxChars} chars): \`${added.entry}\``),
+          };
+        }
+        if (action === 'patch') {
+          if (!match || !text.trim()) {
+            return { content: 'Usage: `/memory action:patch match:<substring> text:<new note>`', ephemeral: true };
+          }
+          const patched = patchPersonalMemoryEntry(match, text, memoryPath);
+          this.onLog('info', 'personal_memory_patched', `Patched MEMORY.md entry (${patched.charCount}/${patched.maxChars}) by ${event.userId}.`);
+          return {
+            content: redactSecrets(`Updated MEMORY.md (${patched.charCount}/${patched.maxChars} chars): \`${patched.entry}\``),
+          };
+        }
+        if (action === 'remove') {
+          if (!match) {
+            return { content: 'Usage: `/memory action:remove match:<substring>`', ephemeral: true };
+          }
+          const removed = removePersonalMemoryEntry(match, memoryPath);
+          this.onLog('info', 'personal_memory_removed', `Removed MEMORY.md entry (${removed.charCount}/${removed.maxChars}) by ${event.userId}.`);
+          return {
+            content: redactSecrets(`Removed from MEMORY.md (${removed.charCount}/${removed.maxChars} chars): \`${removed.removedEntry}\``),
+          };
+        }
+        return {
+          content: `Invalid /memory action "${action}". Allowed: view, add, patch, remove.`,
+          ephemeral: true,
+        };
+      } catch (err) {
+        const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+        return {
+          content: `Rejected /memory ${action || '<unknown>'}: ${safeMsg}`,
+          ephemeral: true,
+        };
+      }
+    }
+
+    if (event.commandName === 'recall') {
+      const query = (event.options.query ?? '').trim();
+      const scope = (event.options.scope ?? 'all').trim().toLowerCase();
+      const rawLimit = Number(event.options.limit ?? 5);
+      const limit = Number.isInteger(rawLimit) && rawLimit >= 1 && rawLimit <= 10 ? rawLimit : 5;
+      const boundProject = scope === 'project'
+        ? (await this.resolveProjectForChannelAsync(event.channelId)).project
+        : null;
+      const recall = this.store.searchSessionRecall(query, {
+        ...(boundProject ? { projectId: boundProject.id } : {}),
+        limit,
+      });
+      if (recall.hits.length === 0) {
+        return {
+          content: `No past sessions matched \`${redactSecrets(query || '<recent>')}\` (strategy=${recall.strategy}).`,
+          ephemeral: true,
+        };
+      }
+      const lines = recall.hits.map((h, i) => {
+        const date = h.entry.createdAt.slice(0, 10);
+        const promptPreview = h.entry.prompt.replace(/\s+/g, ' ').slice(0, 120);
+        const summaryPreview = (h.entry.replyExcerpt || h.entry.summary).replace(/\s+/g, ' ').slice(0, 180);
+        return `${i + 1}. **[${date}]** \`${h.entry.taskId ?? h.entry.id}\` — ${redactSecrets(promptPreview)}\n   ↳ ${redactSecrets(summaryPreview)}`;
+      });
+      return {
+        content: redactSecrets(`**Session Recall** (\`${query}\`, strategy=${recall.strategy}, hits=${recall.hits.length})\n${lines.join('\n')}`),
+        ephemeral: true,
+      };
+    }
+
     if (event.commandName === 'radar') {
       const action = (event.options.action ?? '').trim().toLowerCase();
       try {
@@ -2965,6 +3085,41 @@ export class SingleFlightTaskQueue {
                 );
               }
             }
+          }
+          if (outcome.memoryProposals && outcome.memoryProposals.length > 0) {
+            for (const candidate of outcome.memoryProposals) {
+              try {
+                const added = addPersonalMemoryEntry(candidate, this.contextOptions?.personalMemoryPath);
+                if (added.added) {
+                  this.onLog(
+                    'info',
+                    'personal_memory_recorded',
+                    `Recorded personal MEMORY.md entry (${added.charCount}/${added.maxChars}) from task ${task.id}.`,
+                  );
+                }
+              } catch (err) {
+                const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+                this.onLog(
+                  'warn',
+                  'personal_memory_rejected',
+                  `Blocked invalid memory proposal from task ${task.id}: ${safeMsg}`,
+                );
+              }
+            }
+          }
+          try {
+            this.store.indexSessionRecall({
+              taskId: task.id,
+              runId: result.runId,
+              projectId: projectRecord?.id ?? null,
+              threadId: task.threadId ?? null,
+              prompt: task.prompt,
+              summary: outcome.summary ?? summary,
+              replyExcerpt: outcome.reply ?? '',
+            });
+          } catch (err) {
+            const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+            this.onLog('warn', 'session_recall_index_failed', `Failed to index recall for ${task.id}: ${safeMsg}`);
           }
           if (outcome.learning && outcome.learning.verifiedSavedCount > 0) {
             this.scheduleAutoSkillProposeIfEligible({

@@ -35,6 +35,7 @@ export interface CoreLearningRecordInput {
   content: string;
   tags?: readonly string[];
   verified?: boolean;
+  scope?: string;
   id?: string;
   source?: string;
   rootDir?: string;
@@ -62,6 +63,7 @@ export interface CoreHandoffRequest {
   rootDir?: string;
   tier?: 'fast' | 'low' | 'medium' | 'high';
   query?: string;
+  scope?: string;
   limit?: number;
   configPath?: string;
 }
@@ -349,6 +351,7 @@ export class CoreCliAdapter implements WorkerAdapter {
     const tags = (input.tags ?? []).map((t) => t.trim()).filter(Boolean);
     if (tags.length > 0) args.push('--tags', tags.join(','));
     if (input.verified) args.push('--verified');
+    if (input.scope?.trim()) args.push('--scope', input.scope.trim());
     if (input.id?.trim()) args.push('--id', input.id.trim());
     if (input.source?.trim()) args.push('--source', input.source.trim());
     const rootDir = input.rootDir ?? this.coreRootDir;
@@ -473,6 +476,7 @@ export class CoreCliAdapter implements WorkerAdapter {
     if (req.configPath) args.push('--config', req.configPath);
     if (req.tier) args.push('--tier', req.tier);
     if (req.query) args.push('--query', req.query);
+    if (req.scope?.trim()) args.push('--scope', req.scope.trim());
     if (req.limit !== undefined) args.push('--limit', String(req.limit));
     args.push('--json');
 

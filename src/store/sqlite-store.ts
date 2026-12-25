@@ -722,6 +722,95 @@ function mapProposal(row: ProposalRow): ProposalRecord {
   };
 }
 
+export interface SessionRecallInput {
+  id?: string;
+  taskId?: string | null;
+  runId?: string | null;
+  projectId?: string | null;
+  threadId?: string | null;
+  prompt: string;
+  summary: string;
+  replyExcerpt?: string;
+  createdAt?: string;
+}
+
+export interface SessionRecallRecord {
+  id: string;
+  taskId: string | null;
+  runId: string | null;
+  projectId: string | null;
+  threadId: string | null;
+  prompt: string;
+  summary: string;
+  replyExcerpt: string;
+  createdAt: string;
+}
+
+export interface SessionRecallHit {
+  entry: SessionRecallRecord;
+  score: number;
+}
+
+export type SessionRecallStrategy = 'fts5' | 'fts5_or' | 'like_fallback' | 'recent';
+
+export interface SessionRecallResult {
+  query: string;
+  strategy: SessionRecallStrategy;
+  hits: SessionRecallHit[];
+}
+
+interface SessionRecallRow {
+  id: string;
+  task_id: string | null;
+  run_id: string | null;
+  project_id: string | null;
+  thread_id: string | null;
+  prompt: string;
+  summary: string;
+  reply_excerpt: string;
+  created_at: string;
+  rank?: number;
+}
+
+function extractRecallTokens(rawQuery: string): string[] {
+  const matches = rawQuery.match(/[\p{L}\p{N}_]+/gu);
+  if (!matches) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const tok of matches) {
+    const lower = tok.toLowerCase();
+    if (!seen.has(lower)) {
+      seen.add(lower);
+      out.push(tok);
+    }
+  }
+  return out;
+}
+
+function buildSafeRecallFtsQuery(rawQuery: string, operator: 'AND' | 'OR' = 'AND'): string | null {
+  const tokens = extractRecallTokens(rawQuery);
+  if (tokens.length === 0) return null;
+  return tokens.map((t) => `"${t.replace(/"/g, '""')}"`).join(` ${operator} `);
+}
+
+function escapeRecallLikePattern(term: string): string {
+  return term.replace(/[\\%_]/g, '\\$&');
+}
+
+function mapSessionRecallRow(row: SessionRecallRow): SessionRecallRecord {
+  return {
+    id: row.id,
+    taskId: row.task_id,
+    runId: row.run_id,
+    projectId: row.project_id,
+    threadId: row.thread_id,
+    prompt: row.prompt,
+    summary: row.summary,
+    replyExcerpt: row.reply_excerpt,
+    createdAt: row.created_at,
+  };
+}
+
 export class AssistantStore {
   readonly dbPath: string;
   readonly busyTimeoutMs: number;
@@ -750,6 +839,47 @@ export class AssistantStore {
     this.migrateThreadsColumns();
     this.migrateWorktreesColumns();
     this.migrateProposalsColumns();
+    this.ensureSessionRecallBackfill();
+  }
+
+  private ensureSessionRecallBackfill(): void {
+    const existingRow = this.db
+      .prepare('SELECT COUNT(*) AS cnt FROM session_recall_entries')
+      .get() as { cnt: number } | undefined;
+    if ((existingRow?.cnt ?? 0) > 0) return;
+
+    const tasks = this.db
+      .prepare(`
+        SELECT t.id AS task_id, t.run_id, t.prompt, t.result_summary, t.thread_id, t.created_at,
+               th.project_id
+        FROM task_queue t
+        LEFT JOIN threads th ON th.thread_id = t.thread_id
+        WHERE t.status = 'completed' AND COALESCE(t.result_summary, '') <> ''
+        ORDER BY t.created_at DESC
+        LIMIT 200
+      `)
+      .all() as unknown as Array<{
+      task_id: string;
+      run_id: string | null;
+      prompt: string;
+      result_summary: string;
+      thread_id: string | null;
+      created_at: string;
+      project_id: string | null;
+    }>;
+
+    for (const row of tasks) {
+      this.indexSessionRecall({
+        id: `recall_${row.task_id}`,
+        taskId: row.task_id,
+        runId: row.run_id,
+        projectId: row.project_id,
+        threadId: row.thread_id,
+        prompt: row.prompt,
+        summary: row.result_summary,
+        createdAt: row.created_at,
+      });
+    }
   }
 
   private migrateThreadsColumns(): void {
@@ -3292,6 +3422,195 @@ export class AssistantStore {
       )
       .run(status, offlineAlerted, lastAlertMs, ts, existing.nodeId);
     return this.getFleetNode(existing.nodeId);
+  }
+
+  indexSessionRecall(input: SessionRecallInput): SessionRecallRecord {
+    const id = input.id?.trim()
+      || (input.taskId?.trim() ? `recall_${input.taskId.trim()}` : makeId('recall'));
+    const taskId = input.taskId?.trim() || null;
+    const runId = input.runId?.trim() || null;
+    const projectId = input.projectId?.trim() || null;
+    const threadId = input.threadId?.trim() || null;
+    const prompt = redactSecrets(String(input.prompt ?? '').trim()).slice(0, 1500);
+    const summary = redactSecrets(String(input.summary ?? '').trim()).slice(0, 800);
+    const replyExcerpt = redactSecrets(String(input.replyExcerpt ?? '').trim()).slice(0, 1200);
+    const createdAt = input.createdAt?.trim() || nowIso();
+
+    this.db
+      .prepare(
+        `INSERT INTO session_recall_entries
+          (id, task_id, run_id, project_id, thread_id, prompt, summary, reply_excerpt, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+          task_id = excluded.task_id,
+          run_id = excluded.run_id,
+          project_id = excluded.project_id,
+          thread_id = excluded.thread_id,
+          prompt = excluded.prompt,
+          summary = excluded.summary,
+          reply_excerpt = excluded.reply_excerpt,
+          created_at = excluded.created_at`,
+      )
+      .run(id, taskId, runId, projectId, threadId, prompt, summary, replyExcerpt, createdAt);
+
+    this.db.prepare('DELETE FROM session_recall_fts WHERE id = ?').run(id);
+    this.db
+      .prepare(
+        'INSERT INTO session_recall_fts (id, prompt, summary, reply_excerpt) VALUES (?, ?, ?, ?)',
+      )
+      .run(id, prompt, summary, replyExcerpt);
+
+    return {
+      id,
+      taskId,
+      runId,
+      projectId,
+      threadId,
+      prompt,
+      summary,
+      replyExcerpt,
+      createdAt,
+    };
+  }
+
+  private runSessionRecallFts(
+    ftsQuery: string,
+    opts: { projectId?: string; threadId?: string; limit: number },
+  ): SessionRecallHit[] {
+    const clauses: string[] = ['session_recall_fts MATCH ?'];
+    const params: Array<string | number> = [ftsQuery];
+    if (opts.projectId) {
+      clauses.push('e.project_id = ?');
+      params.push(opts.projectId);
+    }
+    if (opts.threadId) {
+      clauses.push('e.thread_id = ?');
+      params.push(opts.threadId);
+    }
+    const rows = this.db
+      .prepare(`
+        SELECT e.id, e.task_id, e.run_id, e.project_id, e.thread_id,
+               e.prompt, e.summary, e.reply_excerpt, e.created_at,
+               bm25(session_recall_fts) AS rank
+        FROM session_recall_fts
+        JOIN session_recall_entries e ON e.id = session_recall_fts.id
+        WHERE ${clauses.join(' AND ')}
+        ORDER BY rank ASC, e.created_at DESC
+        LIMIT ?
+      `)
+      .all(...params, opts.limit) as unknown as SessionRecallRow[];
+    return rows.map((row) => ({
+      entry: mapSessionRecallRow(row),
+      score: typeof row.rank === 'number' ? row.rank : 0,
+    }));
+  }
+
+  private runSessionRecallLike(
+    rawQuery: string,
+    opts: { projectId?: string; threadId?: string; limit: number },
+  ): SessionRecallHit[] {
+    const trimmed = rawQuery.trim();
+    if (!trimmed) return [];
+    const pattern = `%${escapeRecallLikePattern(trimmed)}%`;
+    const clauses: string[] = [
+      "(prompt LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\' OR reply_excerpt LIKE ? ESCAPE '\\')",
+    ];
+    const params: Array<string | number> = [pattern, pattern, pattern];
+    if (opts.projectId) {
+      clauses.push('project_id = ?');
+      params.push(opts.projectId);
+    }
+    if (opts.threadId) {
+      clauses.push('thread_id = ?');
+      params.push(opts.threadId);
+    }
+    const rows = this.db
+      .prepare(`
+        SELECT id, task_id, run_id, project_id, thread_id,
+               prompt, summary, reply_excerpt, created_at
+        FROM session_recall_entries
+        WHERE ${clauses.join(' AND ')}
+        ORDER BY created_at DESC
+        LIMIT ?
+      `)
+      .all(...params, opts.limit) as unknown as SessionRecallRow[];
+    return rows.map((row) => ({
+      entry: mapSessionRecallRow(row),
+      score: 0,
+    }));
+  }
+
+  searchSessionRecall(
+    rawQuery: string,
+    opts: { projectId?: string; threadId?: string; limit?: number } = {},
+  ): SessionRecallResult {
+    const limit = Math.max(1, Math.min(20, Math.floor(opts.limit ?? 5)));
+    const trimmed = rawQuery.trim();
+    const filter = {
+      ...(opts.projectId?.trim() ? { projectId: opts.projectId.trim() } : {}),
+      ...(opts.threadId?.trim() ? { threadId: opts.threadId.trim() } : {}),
+      limit,
+    };
+
+    if (!trimmed) {
+      const clauses: string[] = [];
+      const params: Array<string | number> = [];
+      if (filter.projectId) {
+        clauses.push('project_id = ?');
+        params.push(filter.projectId);
+      }
+      if (filter.threadId) {
+        clauses.push('thread_id = ?');
+        params.push(filter.threadId);
+      }
+      const whereClause = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+      const rows = this.db
+        .prepare(`
+          SELECT id, task_id, run_id, project_id, thread_id,
+                 prompt, summary, reply_excerpt, created_at
+          FROM session_recall_entries
+          ${whereClause}
+          ORDER BY created_at DESC
+          LIMIT ?
+        `)
+        .all(...params, limit) as unknown as SessionRecallRow[];
+      return {
+        query: rawQuery,
+        strategy: 'recent',
+        hits: rows.map((row) => ({ entry: mapSessionRecallRow(row), score: 0 })),
+      };
+    }
+
+    const andQuery = buildSafeRecallFtsQuery(trimmed, 'AND');
+    if (andQuery) {
+      try {
+        const andHits = this.runSessionRecallFts(andQuery, filter);
+        if (andHits.length > 0) {
+          return { query: rawQuery, strategy: 'fts5', hits: andHits };
+        }
+        if (extractRecallTokens(trimmed).length > 1) {
+          const orQuery = buildSafeRecallFtsQuery(trimmed, 'OR');
+          if (orQuery) {
+            const orHits = this.runSessionRecallFts(orQuery, filter);
+            if (orHits.length > 0) {
+              return { query: rawQuery, strategy: 'fts5_or', hits: orHits };
+            }
+          }
+        }
+      } catch {
+        return {
+          query: rawQuery,
+          strategy: 'like_fallback',
+          hits: this.runSessionRecallLike(trimmed, filter),
+        };
+      }
+    }
+
+    return {
+      query: rawQuery,
+      strategy: 'like_fallback',
+      hits: this.runSessionRecallLike(trimmed, filter),
+    };
   }
 
   close(): void {

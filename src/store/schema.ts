@@ -189,6 +189,26 @@ CREATE TABLE IF NOT EXISTS fleet_nodes (
   updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS session_recall_entries (
+  id TEXT PRIMARY KEY,
+  task_id TEXT,
+  run_id TEXT,
+  project_id TEXT,
+  thread_id TEXT,
+  prompt TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  reply_excerpt TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS session_recall_fts USING fts5(
+  id UNINDEXED,
+  prompt,
+  summary,
+  reply_excerpt,
+  tokenize = 'unicode61'
+);
+
 CREATE INDEX IF NOT EXISTS idx_handoffs_run_id ON handoffs(run_id, step_index);
 CREATE INDEX IF NOT EXISTS idx_hitl_status ON hitl_queue(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_event_logs_run_id ON event_logs(run_id, id);
@@ -202,4 +222,6 @@ CREATE INDEX IF NOT EXISTS idx_worktrees_status_used ON worktrees(status, last_u
 CREATE INDEX IF NOT EXISTS idx_worktrees_thread_status ON worktrees(thread_id, status);
 CREATE INDEX IF NOT EXISTS idx_worktrees_project_status ON worktrees(project_id, status);
 CREATE INDEX IF NOT EXISTS idx_fleet_nodes_status_seen ON fleet_nodes(status, last_seen_ms);
+CREATE INDEX IF NOT EXISTS idx_session_recall_project_created ON session_recall_entries(project_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_session_recall_task_id ON session_recall_entries(task_id);
 `;

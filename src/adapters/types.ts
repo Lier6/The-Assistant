@@ -60,6 +60,7 @@ export interface WorkerLessonCandidate {
   content: string;
   tags?: string[];
   verified?: boolean;
+  scope?: string;
 }
 
 export interface WorkerHandoff {
@@ -74,6 +75,7 @@ export interface WorkerHandoff {
   lessons?: WorkerLessonCandidate[];
   lessonProposals?: WorkerLessonCandidate[];
   habitProposals?: string[];
+  memoryProposals?: string[];
   targetBranch?: string;
   verifyStatus: 'PASS' | 'FAIL' | 'SKIPPED' | 'UNKNOWN';
   verifySummary?: string;
@@ -499,6 +501,7 @@ function asLessons(...sources: unknown[]): WorkerLessonCandidate[] {
         content: content.slice(0, 2000),
         ...(tags.length > 0 ? { tags } : {}),
         ...(typeof rec.verified === 'boolean' ? { verified: rec.verified } : {}),
+        ...(typeof rec.scope === 'string' && rec.scope.trim() ? { scope: rec.scope.trim() } : {}),
       });
       if (out.length >= 2) return out;
     }
@@ -506,17 +509,31 @@ function asLessons(...sources: unknown[]): WorkerLessonCandidate[] {
   return out;
 }
 
-function asHabitProposals(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
+function asProposalStrings(values: unknown[]): string[] {
   const out: string[] = [];
-  for (const item of value) {
-    if (typeof item !== 'string') continue;
-    const cleaned = item.replace(/\s+/g, ' ').trim();
-    if (!cleaned) continue;
-    out.push(cleaned.slice(0, 240));
-    if (out.length >= 3) break;
+  const seen = new Set<string>();
+  for (const value of values) {
+    if (!Array.isArray(value)) continue;
+    for (const item of value) {
+      if (typeof item !== 'string') continue;
+      const cleaned = item.replace(/\s+/g, ' ').trim();
+      if (!cleaned) continue;
+      const key = cleaned.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(cleaned.slice(0, 240));
+      if (out.length >= 3) return out;
+    }
   }
   return out;
+}
+
+function asHabitProposals(value: unknown): string[] {
+  return asProposalStrings([value]);
+}
+
+function asMemoryProposals(...values: unknown[]): string[] {
+  return asProposalStrings(values);
 }
 
 export function normalizeHandoffObject(obj: unknown, defaultSource: string): WorkerHandoff {
@@ -536,6 +553,7 @@ export function normalizeHandoffObject(obj: unknown, defaultSource: string): Wor
 
   const lessons = asLessons(rec.lessons, rec.lessonProposals);
   const habitProposals = asHabitProposals(rec.habitProposals);
+  const memoryProposals = asMemoryProposals(rec.memoryProposals, rec.memoryUpdates, rec.personalNotes);
   const reply = typeof rec.reply === 'string' && rec.reply.trim() ? rec.reply.trim() : undefined;
 
   return {
@@ -551,6 +569,7 @@ export function normalizeHandoffObject(obj: unknown, defaultSource: string): Wor
     actions: asActions(rec.actions),
     ...(lessons.length > 0 ? { lessons } : {}),
     ...(habitProposals.length > 0 ? { habitProposals } : {}),
+    ...(memoryProposals.length > 0 ? { memoryProposals } : {}),
     ...(typeof rec.targetBranch === 'string' && rec.targetBranch.trim()
       ? { targetBranch: rec.targetBranch.trim() }
       : {}),
