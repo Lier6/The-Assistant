@@ -1,0 +1,20 @@
+{
+  "name": "the-assistant",
+  "description": "the Assistant — zero-dependency Node.js 24 self-hosted Discord HITL & multi-CLI worktree orchestrator paired with the Core",
+  "version": "1.0.0",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "the-assistant": "./bin/the-assistant.ts"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "start": "node bin/the-assistant.ts start",
+    "check:env": "node bin/the-assistant.ts check-env --json",
+    "status": "node bin/the-assistant.ts status --json",
+    "smoke:hitl": "node bin/the-assistant.ts smoke-hitl",
+    "test": "node --test tests/*.test.ts"
+  }
+}
