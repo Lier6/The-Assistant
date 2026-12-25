@@ -1,0 +1,1127 @@
+import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { buildSanitizedSubprocessEnv } from '../adapters/types.ts';
+import { redactSecrets } from '../policy/redact.ts';
+import {
+  WorkdirError,
+  isPathInsideRoot,
+  resolveContainedWorkdir,
+  type WorkdirPolicy,
+} from '../policy/workdir.ts';
+import {
+  WorktreeError,
+  buildWorktreeBranchName,
+  ensureContainedWorktreeRoot,
+  sanitizeWorktreeSegment,
+  type WorktreePolicy,
+} from '../policy/worktree.ts';
+import type { AssistantStore, WorktreeRecord } from '../store/sqlite-store.ts';
+
+export interface ValidatedGitRepo {
+  repoWorkdir: string;
+  repoTopLevel: string;
+  gitCommonDir: string;
+  baseRef: string | null;
+  baseSha: string;
+  relSubdir: string;
+}
+
+export interface PreparedWorktree {
+  worktreeId: string;
+  repoTopLevel: string;
+  worktreePath: string;
+  effectiveCwd: string;
+  branch: string;
+  baseRef: string | null;
+  baseSha: string;
+  reused: boolean;
+}
+
+export interface WorktreeSummary {
+  worktreeId: string;
+  branch: string;
+  worktreePath: string;
+  effectiveCwd: string;
+  repoTopLevel: string;
+  baseSha: string;
+  baseRef: string | null;
+  headSha: string;
+  aheadCommits: number;
+  dirty: boolean;
+  stagedCount: number;
+  modifiedCount: number;
+  untrackedCount: number;
+  diffStat: string;
+  reused: boolean;
+}
+
+export interface WorktreeRemoveOptions {
+  target: string;
+  force?: boolean;
+  deleteBranch?: boolean;
+}
+
+export interface WorktreeRemoveResult {
+  id: string;
+  branch: string;
+  worktreePath: string;
+  branchDeleted: boolean;
+}
+
+export interface WorktreeCleanupOptions {
+  allClean?: boolean;
+  ttlHours?: number;
+  force?: boolean;
+  deleteBranch?: boolean;
+}
+
+export interface WorktreeCleanupResult {
+  removed: WorktreeRemoveResult[];
+  skippedInUse: Array<{ id: string; branch: string; reason: string }>;
+  skippedDirtyOrUnmerged: Array<{
+    id: string;
+    branch: string;
+    dirty: boolean;
+    aheadCommits: number;
+    reason: string;
+  }>;
+  skippedNotExpired: Array<{ id: string; branch: string; lastUsedAt: string }>;
+  prunedRepos: string[];
+  errors: Array<{ id?: string; repo?: string; error: string }>;
+}
+
+export interface WorktreePruneResult {
+  prunedRepos: string[];
+  orphanedMarked: number;
+  errors: Array<{ repo: string; error: string }>;
+}
+
+export interface WorktreeManagerOptions {
+  store: AssistantStore;
+  workdirPolicy: WorkdirPolicy;
+  worktreePolicy: WorktreePolicy;
+  gitBin?: string;
+  nowFn?: () => number;
+  onLog?: (level: 'info' | 'warn' | 'error', eventType: string, message: string) => void;
+}
+
+interface GitExecResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+}
+
+const DEFAULT_GIT_TIMEOUT_MS = 30_000;
+const DEFAULT_GIT_MAX_BUFFER = 4 * 1024 * 1024;
+const MAX_UNTRACKED_PREVIEW = 5;
+const MAX_DIFF_STAT_CHARS = 1200;
+const WINDOWS_REMOVE_RETRIES = 2;
+const WINDOWS_REMOVE_BACKOFF_MS = 250;
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, ms);
+    t.unref?.();
+  });
+}
+
+function normalizePathKey(p: string): string {
+  const resolved = path.resolve(p);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function isInsideAnyAllowedRoot(realPath: string, workdirPolicy: WorkdirPolicy): boolean {
+  for (const entry of workdirPolicy.allowedRoots) {
+    try {
+      const rootReal = fs.realpathSync(path.resolve(entry));
+      if (isPathInsideRoot(realPath, rootReal)) {
+        return true;
+      }
+    } catch {
+      // Skip unresolvable root entry here (fail-closed if none match).
+    }
+  }
+  return false;
+}
+
+function parsePorcelainStatus(output: string): {
+  stagedCount: number;
+  modifiedCount: number;
+  untrackedCount: number;
+  untrackedFiles: string[];
+  dirty: boolean;
+} {
+  let stagedCount = 0;
+  let modifiedCount = 0;
+  let untrackedCount = 0;
+  const untrackedFiles: string[] = [];
+
+  for (const rawLine of output.split(/\r?\n/)) {
+    if (!rawLine || rawLine.length < 3) continue;
+    const x = rawLine[0];
+    const y = rawLine[1];
+    const filePart = rawLine.slice(3).trim();
+    if (x === '?' && y === '?') {
+      untrackedCount += 1;
+      if (untrackedFiles.length < MAX_UNTRACKED_PREVIEW && filePart) {
+        untrackedFiles.push(filePart);
+      }
+      continue;
+    }
+    if (x !== ' ' && x !== '?') {
+      stagedCount += 1;
+    }
+    if (y !== ' ' && y !== '?') {
+      modifiedCount += 1;
+    }
+  }
+
+  return {
+    stagedCount,
+    modifiedCount,
+    untrackedCount,
+    untrackedFiles,
+    dirty: stagedCount > 0 || modifiedCount > 0 || untrackedCount > 0,
+  };
+}
+
+function truncateDiffStat(text: string): string {
+  const redacted = redactSecrets(text.trim());
+  if (redacted.length <= MAX_DIFF_STAT_CHARS) return redacted;
+  return `${redacted.slice(0, MAX_DIFF_STAT_CHARS - 3)}...`;
+}
+
+function formatCombinedDiffStat(parts: {
+  uncommittedDiffStat: string;
+  committedDiffStat: string;
+  aheadCommits: number;
+  untrackedFiles: string[];
+  untrackedCount: number;
+}): string {
+  const sections: string[] = [];
+  if (parts.committedDiffStat.trim()) {
+    sections.push(`Committed vs base (${parts.aheadCommits}):\n${parts.committedDiffStat.trim()}`);
+  }
+  if (parts.uncommittedDiffStat.trim()) {
+    sections.push(`Uncommitted:\n${parts.uncommittedDiffStat.trim()}`);
+  }
+  if (parts.untrackedCount > 0) {
+    const extra = parts.untrackedCount > parts.untrackedFiles.length
+      ? `\n... (+${parts.untrackedCount - parts.untrackedFiles.length} more)`
+      : '';
+    sections.push(
+      `Untracked (${parts.untrackedCount}):\n${parts.untrackedFiles.map((f) => `?? ${f}`).join('\n')}${extra}`,
+    );
+  }
+  if (sections.length === 0) {
+    return 'No local diff.';
+  }
+  return truncateDiffStat(sections.join('\n\n'));
+}
+
+export class WorktreeManager {
+  private readonly store: AssistantStore;
+  private readonly workdirPolicy: WorkdirPolicy;
+  readonly policy: WorktreePolicy;
+  private readonly gitBin: string;
+  private readonly nowFn: () => number;
+  private readonly onLog: NonNullable<WorktreeManagerOptions['onLog']>;
+
+  constructor(options: WorktreeManagerOptions) {
+    this.store = options.store;
+    this.workdirPolicy = options.workdirPolicy;
+    this.policy = options.worktreePolicy;
+    this.gitBin = options.gitBin?.trim() || 'git';
+    this.nowFn = options.nowFn ?? (() => Date.now());
+    this.onLog = options.onLog ?? (() => {});
+  }
+
+  private buildGitEnv(): NodeJS.ProcessEnv {
+    return {
+      ...buildSanitizedSubprocessEnv(process.env),
+      GIT_TERMINAL_PROMPT: '0',
+      LC_ALL: 'C',
+    };
+  }
+
+  private runGit(args: readonly string[], cwd?: string): Promise<GitExecResult> {
+    const finalArgs = process.platform === 'win32'
+      ? ['-c', 'core.longpaths=true', ...args]
+      : [...args];
+    return new Promise((resolve) => {
+      execFile(
+        this.gitBin,
+        finalArgs,
+        {
+          cwd,
+          shell: false,
+          timeout: DEFAULT_GIT_TIMEOUT_MS,
+          maxBuffer: DEFAULT_GIT_MAX_BUFFER,
+          env: this.buildGitEnv(),
+          windowsHide: true,
+        },
+        (err, stdout, stderr) => {
+          const outText = typeof stdout === 'string' ? stdout : String(stdout ?? '');
+          const errText = typeof stderr === 'string' ? stderr : String(stderr ?? '');
+          if (!err) {
+            resolve({ exitCode: 0, stdout: outText, stderr: errText });
+            return;
+          }
+          const execErr = err as NodeJS.ErrnoException & { code?: number | string };
+          const exitCode = typeof execErr.code === 'number' ? execErr.code : 1;
+          const fallbackErr = errText || err.message || 'git command failed';
+          resolve({ exitCode, stdout: outText, stderr: fallbackErr });
+        },
+      );
+    });
+  }
+
+  async validateRepo(repoWorkdir: string): Promise<ValidatedGitRepo> {
+    let realWorkdir: string;
+    try {
+      realWorkdir = resolveContainedWorkdir(repoWorkdir, this.workdirPolicy);
+    } catch (err) {
+      if (err instanceof WorkdirError) {
+        throw new WorktreeError('REPO_CONTAINMENT_VIOLATION', err.message);
+      }
+      throw err;
+    }
+
+    const probe = await this.runGit([
+      '-C',
+      realWorkdir,
+      'rev-parse',
+      '--is-inside-work-tree',
+      '--is-bare-repository',
+      '--show-toplevel',
+      '--git-common-dir',
+    ]);
+
+    if (probe.exitCode !== 0) {
+      const detail = redactSecrets((probe.stderr || probe.stdout).trim().slice(0, 300));
+      if (/dubious ownership/i.test(detail)) {
+        throw new WorktreeError(
+          'NOT_A_GIT_REPO',
+          `Git rejected repository ownership for "${realWorkdir}" (configure git safe.directory or align owner): ${detail}`,
+        );
+      }
+      throw new WorktreeError(
+        'NOT_A_GIT_REPO',
+        `Directory is not a valid git repository: ${realWorkdir}${detail ? ` (${detail})` : ''}`,
+      );
+    }
+
+    const lines = probe.stdout
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0);
+    if (lines.length < 4) {
+      throw new WorktreeError(
+        'NOT_A_GIT_REPO',
+        `Unexpected git rev-parse output for directory: ${realWorkdir}`,
+      );
+    }
+
+    const [isInsideWorkTree, isBare, rawTopLevel, rawCommonDir] = lines;
+    if (isInsideWorkTree !== 'true' || isBare === 'true') {
+      throw new WorktreeError(
+        'NOT_A_GIT_REPO',
+        `Directory must be inside a non-bare git work tree: ${realWorkdir}`,
+      );
+    }
+
+    let realTopLevel: string;
+    let realCommonDir: string;
+    try {
+      realTopLevel = fs.realpathSync(path.resolve(rawTopLevel));
+      realCommonDir = fs.realpathSync(
+        path.isAbsolute(rawCommonDir)
+          ? path.resolve(rawCommonDir)
+          : path.resolve(realWorkdir, rawCommonDir),
+      );
+    } catch (err) {
+      throw new WorktreeError(
+        'REPO_CONTAINMENT_VIOLATION',
+        `Failed to resolve git repository boundaries: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    if (!isInsideAnyAllowedRoot(realTopLevel, this.workdirPolicy)) {
+      throw new WorktreeError(
+        'REPO_CONTAINMENT_VIOLATION',
+        `Git repository top-level is outside allowed roots: ${realTopLevel}`,
+      );
+    }
+    if (!isInsideAnyAllowedRoot(realCommonDir, this.workdirPolicy)) {
+      throw new WorktreeError(
+        'REPO_CONTAINMENT_VIOLATION',
+        `Git common dir is outside allowed roots: ${realCommonDir}`,
+      );
+    }
+
+    const headRes = await this.runGit(['-C', realTopLevel, 'rev-parse', '--verify', 'HEAD']);
+    if (headRes.exitCode !== 0) {
+      throw new WorktreeError(
+        'GIT_UNBORN_HEAD',
+        `Git repository has no commits yet (unborn HEAD): ${realTopLevel}`,
+      );
+    }
+    const baseSha = headRes.stdout.trim();
+
+    const symRefRes = await this.runGit(['-C', realTopLevel, 'symbolic-ref', '--short', '-q', 'HEAD']);
+    const baseRef = symRefRes.exitCode === 0 ? symRefRes.stdout.trim() || null : null;
+
+    const relSubdir = path.relative(realTopLevel, realWorkdir);
+    return {
+      repoWorkdir: realWorkdir,
+      repoTopLevel: realTopLevel,
+      gitCommonDir: realCommonDir,
+      baseRef,
+      baseSha,
+      relSubdir: relSubdir && !relSubdir.startsWith('..') && !path.isAbsolute(relSubdir) ? relSubdir : '',
+    };
+  }
+
+  private async countLiveManagedWorktrees(
+    worktreeRootReal: string,
+    repoTopLevel?: string,
+  ): Promise<number> {
+    const seen = new Set<string>();
+
+    // Scan 2 levels deep (<root>/<projectSlug>/<wtKey>) for orphan worktree directories.
+    try {
+      const projectEntries = fs.readdirSync(worktreeRootReal, { withFileTypes: true });
+      for (const projEntry of projectEntries) {
+        if (!projEntry.isDirectory() && !projEntry.isSymbolicLink()) continue;
+        const projPath = path.join(worktreeRootReal, projEntry.name);
+        let wtEntries: fs.Dirent[];
+        try {
+          wtEntries = fs.readdirSync(projPath, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+        for (const wtEntry of wtEntries) {
+          if (!wtEntry.isDirectory() && !wtEntry.isSymbolicLink()) continue;
+          const wtPath = path.join(projPath, wtEntry.name);
+          const dotGit = path.join(wtPath, '.git');
+          if (fs.existsSync(dotGit)) {
+            seen.add(normalizePathKey(wtPath));
+          }
+        }
+      }
+    } catch {
+      // Root directory was just created or unreadable; DB count still applies.
+    }
+
+    if (repoTopLevel) {
+      const listRes = await this.runGit(['-C', repoTopLevel, 'worktree', 'list', '--porcelain']);
+      if (listRes.exitCode === 0) {
+        for (const line of listRes.stdout.split(/\r?\n/)) {
+          if (!line.startsWith('worktree ')) continue;
+          const wtPath = line.slice('worktree '.length).trim();
+          if (!wtPath) continue;
+          try {
+            const realWt = fs.realpathSync(path.resolve(wtPath));
+            if (isPathInsideRoot(realWt, worktreeRootReal)) {
+              seen.add(normalizePathKey(realWt));
+            }
+          } catch {
+            // Skip vanished path.
+          }
+        }
+      }
+    }
+
+    const dbActive = this.store.countActiveWorktrees();
+    return Math.max(dbActive, seen.size);
+  }
+
+  private async verifyReusedWorktree(
+    existing: WorktreeRecord,
+    worktreeRootReal: string,
+    repo: ValidatedGitRepo,
+  ): Promise<string | null> {
+    if (!fs.existsSync(existing.worktreePath)) {
+      return null;
+    }
+
+    let realExisting: string;
+    try {
+      realExisting = resolveContainedWorkdir(existing.worktreePath, this.workdirPolicy);
+    } catch (err) {
+      throw new WorktreeError(
+        'WORKTREE_OUTSIDE_ALLOWLIST',
+        `Existing worktree escaped allowlist: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    if (!isPathInsideRoot(realExisting, worktreeRootReal)) {
+      throw new WorktreeError(
+        'WORKTREE_OUTSIDE_ALLOWLIST',
+        `Existing worktree path is outside configured worktree root: ${existing.worktreePath}`,
+      );
+    }
+
+    const commonRes = await this.runGit(['-C', realExisting, 'rev-parse', '--git-common-dir']);
+    if (commonRes.exitCode !== 0) {
+      return null;
+    }
+
+    let existingCommonReal: string;
+    try {
+      const rawCommon = commonRes.stdout.trim();
+      existingCommonReal = fs.realpathSync(
+        path.isAbsolute(rawCommon)
+          ? path.resolve(rawCommon)
+          : path.resolve(realExisting, rawCommon),
+      );
+    } catch {
+      return null;
+    }
+
+    if (normalizePathKey(existingCommonReal) !== normalizePathKey(repo.gitCommonDir)) {
+      throw new WorktreeError(
+        'REPO_CONTAINMENT_VIOLATION',
+        `Existing worktree "${existing.id}" does not belong to repository "${repo.repoTopLevel}".`,
+      );
+    }
+
+    return realExisting;
+  }
+
+  async prepareWorktree(input: {
+    repoWorkdir: string;
+    projectId?: string | null;
+    projectName?: string | null;
+    threadId?: string | null;
+    taskId?: string | null;
+    harness?: 'agy' | 'claude' | 'codex' | null;
+    perHarnessWorktree?: boolean;
+    dryRun?: boolean;
+  }): Promise<PreparedWorktree> {
+    const worktreeRootReal = ensureContainedWorktreeRoot(
+      this.policy.worktreeRoot,
+      this.workdirPolicy,
+    );
+    const repo = await this.validateRepo(input.repoWorkdir);
+
+    // 1. Thread-scoped reuse (1 shared worktree per thread/forum post unless perHarnessWorktree=true).
+    const existingTaskQueueId = input.taskId?.trim() && this.store.getTask(input.taskId.trim())
+      ? input.taskId.trim()
+      : null;
+    if (input.threadId?.trim() && !input.perHarnessWorktree) {
+      const existing = this.store.getActiveWorktreeForThread(input.threadId.trim(), input.projectId);
+      if (existing) {
+        const realExisting = await this.verifyReusedWorktree(existing, worktreeRootReal, repo);
+        if (realExisting) {
+          const effectiveCwd = repo.relSubdir
+            ? this.resolveSubdirContained(realExisting, repo.relSubdir)
+            : realExisting;
+          if (!input.dryRun) {
+            this.store.updateWorktree(existing.id, {
+              ...(existingTaskQueueId ? { taskQueueId: existingTaskQueueId } : {}),
+              ...(input.harness ? { harness: input.harness } : {}),
+              lastUsedAt: new Date(this.nowFn()).toISOString(),
+            });
+          }
+          return {
+            worktreeId: existing.id,
+            repoTopLevel: repo.repoTopLevel,
+            worktreePath: realExisting,
+            effectiveCwd,
+            branch: existing.branchName,
+            baseRef: existing.baseRef,
+            baseSha: existing.baseSha,
+            reused: true,
+          };
+        }
+
+        // Directory disappeared externally; mark orphaned so status reflects reality.
+        if (!input.dryRun) {
+          this.store.updateWorktree(existing.id, { status: 'orphaned' });
+          this.onLog(
+            'warn',
+            'worktree_orphaned_detected',
+            `Active worktree ${existing.id} (${existing.branchName}) missing on disk; marked orphaned.`,
+          );
+        }
+      }
+    }
+
+    // 2. Hard quota check against both DB and live worktrees under worktreeRoot.
+    const activeCount = await this.countLiveManagedWorktrees(worktreeRootReal, repo.repoTopLevel);
+    if (activeCount >= this.policy.maxActiveWorktrees) {
+      throw new WorktreeError(
+        'WORKTREE_QUOTA_EXCEEDED',
+        `Active worktree limit reached (${activeCount}/${this.policy.maxActiveWorktrees}). Run /worktree action:cleanup or remove unused worktrees first.`,
+      );
+    }
+
+    // 3. Deterministic branch name & short directory path (Windows MAX_PATH safe).
+    const projectSlug = sanitizeWorktreeSegment(
+      input.projectName || path.basename(repo.repoTopLevel),
+      'repo',
+      20,
+    );
+    const scopePrefix: 't' | 'task' | 'agy' | 'claude' | 'codex' =
+      input.perHarnessWorktree && input.harness
+        ? input.harness
+        : input.threadId?.trim()
+          ? 't'
+          : 'task';
+    const rawScope = input.perHarnessWorktree
+      ? (input.taskId?.trim() || input.threadId?.trim() || crypto.randomBytes(6).toString('hex'))
+      : (input.threadId?.trim() || input.taskId?.trim() || crypto.randomBytes(6).toString('hex'));
+    const branch = buildWorktreeBranchName(projectSlug, scopePrefix, rawScope);
+
+    const shortScope = sanitizeWorktreeSegment(rawScope, 'run', 16);
+    const suffix = crypto.randomBytes(2).toString('hex');
+    const projectParentDir = path.join(worktreeRootReal, projectSlug);
+    const targetPath = path.join(projectParentDir, `${scopePrefix}-${shortScope}-${suffix}`);
+
+    // Block escaping symlink/junction at projectParentDir.
+    if (fs.existsSync(projectParentDir)) {
+      let realParent: string;
+      try {
+        const lstat = fs.lstatSync(projectParentDir);
+        if (lstat.isSymbolicLink()) {
+          realParent = fs.realpathSync(projectParentDir);
+          if (!isPathInsideRoot(realParent, worktreeRootReal)) {
+            throw new WorktreeError(
+              'WORKTREE_OUTSIDE_ALLOWLIST',
+              `Project worktree directory symlink escapes worktree root: ${projectParentDir}`,
+            );
+          }
+        } else {
+          realParent = fs.realpathSync(projectParentDir);
+          if (!isPathInsideRoot(realParent, worktreeRootReal)) {
+            throw new WorktreeError(
+              'WORKTREE_OUTSIDE_ALLOWLIST',
+              `Project worktree directory is outside worktree root: ${projectParentDir}`,
+            );
+          }
+        }
+      } catch (err) {
+        if (err instanceof WorktreeError) throw err;
+        throw new WorktreeError(
+          'WORKTREE_OUTSIDE_ALLOWLIST',
+          `Failed validating project worktree directory: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    // Fail-closed if branch already exists.
+    const refCheck = await this.runGit([
+      '-C',
+      repo.repoTopLevel,
+      'show-ref',
+      '--verify',
+      '--quiet',
+      `refs/heads/${branch}`,
+    ]);
+    if (refCheck.exitCode === 0) {
+      throw new WorktreeError(
+        'WORKTREE_BRANCH_CONFLICT',
+        `Branch "${branch}" already exists in repository "${repo.repoTopLevel}".`,
+      );
+    }
+
+    if (input.dryRun) {
+      return {
+        worktreeId: 'dry-run',
+        repoTopLevel: repo.repoTopLevel,
+        worktreePath: targetPath,
+        effectiveCwd: repo.relSubdir ? path.join(targetPath, repo.relSubdir) : targetPath,
+        branch,
+        baseRef: repo.baseRef,
+        baseSha: repo.baseSha,
+        reused: false,
+      };
+    }
+
+    try {
+      fs.mkdirSync(projectParentDir, { recursive: true, mode: 0o750 });
+      const realParent = resolveContainedWorkdir(projectParentDir, this.workdirPolicy);
+      if (!isPathInsideRoot(realParent, worktreeRootReal)) {
+        throw new WorktreeError(
+          'WORKTREE_OUTSIDE_ALLOWLIST',
+          `Project worktree parent escaped worktree root: ${projectParentDir}`,
+        );
+      }
+    } catch (err) {
+      if (err instanceof WorktreeError) throw err;
+      throw new WorktreeError(
+        'WORKTREE_CREATE_FAILED',
+        `Failed creating project worktree directory: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    const addRes = await this.runGit([
+      '-C',
+      repo.repoTopLevel,
+      'worktree',
+      'add',
+      '-b',
+      branch,
+      '--',
+      targetPath,
+      repo.baseSha,
+    ]);
+    if (addRes.exitCode !== 0) {
+      const detail = redactSecrets((addRes.stderr || addRes.stdout).trim().slice(0, 400));
+      throw new WorktreeError(
+        'WORKTREE_CREATE_FAILED',
+        `Failed to create git worktree (${branch}): ${detail}`,
+      );
+    }
+
+    let realWorktreePath: string;
+    try {
+      realWorktreePath = resolveContainedWorkdir(targetPath, this.workdirPolicy);
+      if (!isPathInsideRoot(realWorktreePath, worktreeRootReal)) {
+        throw new WorktreeError(
+          'WORKTREE_OUTSIDE_ALLOWLIST',
+          `Created worktree escaped worktree root: ${targetPath}`,
+        );
+      }
+    } catch (err) {
+      if (err instanceof WorktreeError) throw err;
+      throw new WorktreeError(
+        'WORKTREE_OUTSIDE_ALLOWLIST',
+        `Created worktree failed containment verification: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    const effectiveCwd = repo.relSubdir
+      ? this.resolveSubdirContained(realWorktreePath, repo.relSubdir)
+      : realWorktreePath;
+
+    const record = this.store.createWorktree({
+      projectId: input.projectId ?? null,
+      threadId: input.threadId ?? null,
+      taskQueueId: existingTaskQueueId,
+      repoWorkdir: repo.repoTopLevel,
+      worktreePath: realWorktreePath,
+      branchName: branch,
+      baseRef: repo.baseRef,
+      baseSha: repo.baseSha,
+      status: 'active',
+      harness: input.harness ?? null,
+      lastUsedAt: new Date(this.nowFn()).toISOString(),
+    });
+
+    this.onLog(
+      'info',
+      'worktree_created',
+      `Created worktree ${record.id} (branch=${record.branchName}, path=${redactSecrets(record.worktreePath)}).`,
+    );
+
+    return {
+      worktreeId: record.id,
+      repoTopLevel: repo.repoTopLevel,
+      worktreePath: realWorktreePath,
+      effectiveCwd,
+      branch: record.branchName,
+      baseRef: record.baseRef,
+      baseSha: record.baseSha,
+      reused: false,
+    };
+  }
+
+  private resolveSubdirContained(realWorktreePath: string, relSubdir: string): string {
+    const candidate = path.join(realWorktreePath, relSubdir);
+    try {
+      const realSubdir = resolveContainedWorkdir(candidate, this.workdirPolicy);
+      if (!isPathInsideRoot(realSubdir, realWorktreePath)) {
+        throw new WorktreeError(
+          'WORKTREE_OUTSIDE_ALLOWLIST',
+          `Worktree subdirectory escaped worktree boundary: ${relSubdir}`,
+        );
+      }
+      return realSubdir;
+    } catch (err) {
+      if (err instanceof WorktreeError) throw err;
+      if (err instanceof WorkdirError) {
+        throw new WorktreeError('WORKTREE_OUTSIDE_ALLOWLIST', err.message);
+      }
+      throw err;
+    }
+  }
+
+  private async inspectRecordInternal(record: WorktreeRecord, reused = false): Promise<WorktreeSummary> {
+    let realPath: string;
+    try {
+      realPath = resolveContainedWorkdir(record.worktreePath, this.workdirPolicy);
+    } catch (err) {
+      throw new WorktreeError(
+        'WORKTREE_OUTSIDE_ALLOWLIST',
+        `Worktree path failed containment check during inspect: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+
+    const worktreeRootReal = ensureContainedWorktreeRoot(
+      this.policy.worktreeRoot,
+      this.workdirPolicy,
+    );
+    if (!isPathInsideRoot(realPath, worktreeRootReal)) {
+      throw new WorktreeError(
+        'WORKTREE_OUTSIDE_ALLOWLIST',
+        `Worktree path is outside configured worktree root: ${record.worktreePath}`,
+      );
+    }
+
+    const [branchRes, headRes, aheadRes, statusRes, uncommittedDiffRes] = await Promise.all([
+      this.runGit(['-C', realPath, 'rev-parse', '--abbrev-ref', 'HEAD']),
+      this.runGit(['-C', realPath, 'rev-parse', '--short', 'HEAD']),
+      this.runGit(['-C', realPath, 'rev-list', '--count', `${record.baseSha}..HEAD`]),
+      this.runGit(['-C', realPath, 'status', '--porcelain=v1']),
+      this.runGit(['-C', realPath, 'diff', '--stat', 'HEAD']),
+    ]);
+
+    const branch = branchRes.exitCode === 0 ? branchRes.stdout.trim() || record.branchName : record.branchName;
+    const headSha = headRes.exitCode === 0 ? headRes.stdout.trim() : record.baseSha.slice(0, 7);
+    const parsedAhead = aheadRes.exitCode === 0 ? Number(aheadRes.stdout.trim()) : 0;
+    const aheadCommits = Number.isFinite(parsedAhead) && parsedAhead >= 0 ? Math.floor(parsedAhead) : 0;
+    const status = parsePorcelainStatus(statusRes.exitCode === 0 ? statusRes.stdout : '');
+
+    let committedDiffStat = '';
+    if (aheadCommits > 0) {
+      const committedRes = await this.runGit(['-C', realPath, 'diff', '--stat', `${record.baseSha}...HEAD`]);
+      if (committedRes.exitCode === 0) {
+        committedDiffStat = committedRes.stdout;
+      }
+    }
+
+    const diffStat = formatCombinedDiffStat({
+      uncommittedDiffStat: uncommittedDiffRes.exitCode === 0 ? uncommittedDiffRes.stdout : '',
+      committedDiffStat,
+      aheadCommits,
+      untrackedFiles: status.untrackedFiles,
+      untrackedCount: status.untrackedCount,
+    });
+
+    this.store.updateWorktree(record.id, {
+      isDirty: status.dirty,
+      aheadCommits,
+      lastDiffStat: diffStat,
+    });
+
+    return {
+      worktreeId: record.id,
+      branch,
+      worktreePath: realPath,
+      effectiveCwd: realPath,
+      repoTopLevel: record.repoWorkdir,
+      baseSha: record.baseSha,
+      baseRef: record.baseRef,
+      headSha,
+      aheadCommits,
+      dirty: status.dirty,
+      stagedCount: status.stagedCount,
+      modifiedCount: status.modifiedCount,
+      untrackedCount: status.untrackedCount,
+      diffStat,
+      reused,
+    };
+  }
+
+  async inspectWorktree(idOrBranchOrThread: string, reused = false): Promise<WorktreeSummary> {
+    const record = this.store.findWorktreeByIdentifier(idOrBranchOrThread);
+    if (!record) {
+      throw new WorktreeError(
+        'WORKTREE_NOT_FOUND',
+        `Worktree not found: ${idOrBranchOrThread}`,
+      );
+    }
+    return this.inspectRecordInternal(record, reused);
+  }
+
+  private async isMergedIntoBase(
+    repoTopLevel: string,
+    branchOrSha: string,
+    baseRef: string | null,
+    baseSha: string,
+    aheadCommits: number,
+  ): Promise<boolean> {
+    if (aheadCommits === 0) return true;
+    const targetRef = baseRef || baseSha;
+    const res = await this.runGit([
+      '-C',
+      repoTopLevel,
+      'merge-base',
+      '--is-ancestor',
+      branchOrSha,
+      targetRef,
+    ]);
+    return res.exitCode === 0;
+  }
+
+  private async runWorktreeRemoveWithRetry(
+    repoTopLevel: string,
+    targetPath: string,
+    force: boolean,
+  ): Promise<GitExecResult> {
+    const args = ['-C', repoTopLevel, 'worktree', 'remove'];
+    if (force) args.push('--force');
+    args.push('--', targetPath);
+
+    let lastRes = await this.runGit(args);
+    if (lastRes.exitCode === 0) return lastRes;
+
+    const maxRetries = process.platform === 'win32' ? WINDOWS_REMOVE_RETRIES : 0;
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      const combined = `${lastRes.stderr}\n${lastRes.stdout}`;
+      if (!/(EBUSY|EPERM|Permission denied|used by another process|Directory not empty)/i.test(combined)) {
+        break;
+      }
+      await sleepMs(WINDOWS_REMOVE_BACKOFF_MS);
+      lastRes = await this.runGit(args);
+      if (lastRes.exitCode === 0) return lastRes;
+    }
+    return lastRes;
+  }
+
+  async removeWorktree(opts: WorktreeRemoveOptions): Promise<WorktreeRemoveResult> {
+    const record = this.store.findWorktreeByIdentifier(opts.target);
+    if (!record) {
+      throw new WorktreeError('WORKTREE_NOT_FOUND', `Worktree not found: ${opts.target}`);
+    }
+
+    if (this.store.hasActiveTaskUsingWorktree(record.id)) {
+      throw new WorktreeError(
+        'WORKTREE_IN_USE',
+        `Cannot remove worktree "${record.id}" while a task is running or waiting for HITL.`,
+      );
+    }
+
+    const worktreeRootReal = ensureContainedWorktreeRoot(
+      this.policy.worktreeRoot,
+      this.workdirPolicy,
+    );
+    const resolvedRecordPath = path.resolve(record.worktreePath);
+    if (!isPathInsideRoot(resolvedRecordPath, worktreeRootReal)) {
+      throw new WorktreeError(
+        'WORKTREE_OUTSIDE_ALLOWLIST',
+        `Refusing to remove worktree outside configured worktree root: ${record.worktreePath}`,
+      );
+    }
+
+    let dirty = false;
+    let aheadCommits = 0;
+    let merged = true;
+    const existsOnDisk = fs.existsSync(resolvedRecordPath);
+
+    if (existsOnDisk) {
+      const summary = await this.inspectRecordInternal(record, false);
+      dirty = summary.dirty;
+      aheadCommits = summary.aheadCommits;
+      merged = await this.isMergedIntoBase(
+        record.repoWorkdir,
+        record.branchName,
+        record.baseRef,
+        record.baseSha,
+        aheadCommits,
+      );
+
+      if ((dirty || !merged) && !opts.force) {
+        const reasons: string[] = [];
+        if (dirty) {
+          reasons.push(
+            `dirty working tree (staged=${summary.stagedCount}, modified=${summary.modifiedCount}, untracked=${summary.untrackedCount})`,
+          );
+        }
+        if (!merged) {
+          reasons.push(`${aheadCommits} unmerged local commit(s) on ${record.branchName}`);
+        }
+        throw new WorktreeError(
+          'WORKTREE_DIRTY_OR_UNMERGED',
+          `Refusing to remove worktree "${record.id}" without confirmation: ${reasons.join('; ')}.`,
+        );
+      }
+
+      const removeRes = await this.runWorktreeRemoveWithRetry(
+        record.repoWorkdir,
+        summary.worktreePath,
+        Boolean(opts.force),
+      );
+      if (removeRes.exitCode !== 0) {
+        const detail = redactSecrets((removeRes.stderr || removeRes.stdout).trim().slice(0, 400));
+        throw new WorktreeError(
+          'WORKTREE_REMOVE_FAILED',
+          `git worktree remove failed for "${record.id}": ${detail}`,
+        );
+      }
+    }
+
+    await this.runGit(['-C', record.repoWorkdir, 'worktree', 'prune']);
+
+    // Approved safety default: keep local branch on forced removal of dirty/unmerged worktree
+    // unless deleteBranch=true is explicitly requested.
+    let branchDeleted = false;
+    const isCleanAndMerged = !dirty && merged;
+    if (isCleanAndMerged) {
+      const delRes = await this.runGit(['-C', record.repoWorkdir, 'branch', '-d', record.branchName]);
+      branchDeleted = delRes.exitCode === 0;
+    } else if (opts.force && opts.deleteBranch) {
+      const delRes = await this.runGit(['-C', record.repoWorkdir, 'branch', '-D', record.branchName]);
+      branchDeleted = delRes.exitCode === 0;
+    }
+
+    const cleanedAt = new Date(this.nowFn()).toISOString();
+    this.store.updateWorktree(record.id, {
+      status: 'cleaned',
+      cleanedAt,
+      isDirty: dirty,
+      aheadCommits,
+    });
+
+    this.onLog(
+      'info',
+      'worktree_removed',
+      `Removed worktree ${record.id} (branch=${record.branchName}, branchDeleted=${String(branchDeleted)}, forced=${String(Boolean(opts.force))}).`,
+    );
+
+    return {
+      id: record.id,
+      branch: record.branchName,
+      worktreePath: resolvedRecordPath,
+      branchDeleted,
+    };
+  }
+
+  async cleanupWorktrees(opts: WorktreeCleanupOptions = {}): Promise<WorktreeCleanupResult> {
+    const ttlHours = opts.ttlHours ?? this.policy.ttlHours;
+    const ttlMs = ttlHours * 3_600_000;
+    const nowMs = this.nowFn();
+    const active = this.store.listWorktrees({ status: 'active', limit: 200 });
+
+    const result: WorktreeCleanupResult = {
+      removed: [],
+      skippedInUse: [],
+      skippedDirtyOrUnmerged: [],
+      skippedNotExpired: [],
+      prunedRepos: [],
+      errors: [],
+    };
+    const reposToPrune = new Set<string>();
+
+    for (const rec of active) {
+      reposToPrune.add(rec.repoWorkdir);
+
+      if (this.store.hasActiveTaskUsingWorktree(rec.id)) {
+        result.skippedInUse.push({
+          id: rec.id,
+          branch: rec.branchName,
+          reason: 'Task is running or waiting for HITL.',
+        });
+        continue;
+      }
+
+      const existsOnDisk = fs.existsSync(rec.worktreePath);
+      if (!existsOnDisk) {
+        try {
+          const removed = await this.removeWorktree({ target: rec.id, force: false });
+          result.removed.push(removed);
+        } catch (err) {
+          result.errors.push({
+            id: rec.id,
+            error: redactSecrets(err instanceof Error ? err.message : String(err)),
+          });
+        }
+        continue;
+      }
+
+      const lastUsedMs = Date.parse(rec.lastUsedAt);
+      const isExpired = !Number.isFinite(lastUsedMs) || (nowMs - lastUsedMs) >= ttlMs;
+      if (!opts.allClean && !isExpired) {
+        result.skippedNotExpired.push({
+          id: rec.id,
+          branch: rec.branchName,
+          lastUsedAt: rec.lastUsedAt,
+        });
+        continue;
+      }
+
+      try {
+        const removed = await this.removeWorktree({
+          target: rec.id,
+          force: opts.force,
+          deleteBranch: opts.deleteBranch,
+        });
+        result.removed.push(removed);
+      } catch (err) {
+        if (err instanceof WorktreeError && err.code === 'WORKTREE_DIRTY_OR_UNMERGED') {
+          const latest = this.store.getWorktree(rec.id);
+          result.skippedDirtyOrUnmerged.push({
+            id: rec.id,
+            branch: rec.branchName,
+            dirty: latest?.isDirty ?? true,
+            aheadCommits: latest?.aheadCommits ?? 0,
+            reason: err.message,
+          });
+        } else if (err instanceof WorktreeError && err.code === 'WORKTREE_IN_USE') {
+          result.skippedInUse.push({
+            id: rec.id,
+            branch: rec.branchName,
+            reason: err.message,
+          });
+        } else {
+          result.errors.push({
+            id: rec.id,
+            error: redactSecrets(err instanceof Error ? err.message : String(err)),
+          });
+        }
+      }
+    }
+
+    for (const repo of reposToPrune) {
+      const pruneRes = await this.runGit(['-C', repo, 'worktree', 'prune']);
+      if (pruneRes.exitCode === 0) {
+        result.prunedRepos.push(repo);
+      } else {
+        result.errors.push({
+          repo,
+          error: redactSecrets((pruneRes.stderr || pruneRes.stdout).trim().slice(0, 300)),
+        });
+      }
+    }
+
+    return result;
+  }
+
+  async pruneWorktrees(): Promise<WorktreePruneResult> {
+    const active = this.store.listWorktrees({ status: 'active', limit: 200 });
+    const all = this.store.listWorktrees({ status: 'all', limit: 200 });
+    const repos = new Set<string>(all.map((w) => w.repoWorkdir));
+    for (const proj of this.store.listProjects(100)) {
+      repos.add(proj.workdir);
+    }
+
+    let orphanedMarked = 0;
+    for (const rec of active) {
+      if (!fs.existsSync(rec.worktreePath) && !this.store.hasActiveTaskUsingWorktree(rec.id)) {
+        this.store.updateWorktree(rec.id, { status: 'orphaned' });
+        orphanedMarked += 1;
+      }
+    }
+
+    const prunedRepos: string[] = [];
+    const errors: Array<{ repo: string; error: string }> = [];
+    for (const repo of repos) {
+      if (!fs.existsSync(repo)) continue;
+      const res = await this.runGit(['-C', repo, 'worktree', 'prune']);
+      if (res.exitCode === 0) {
+        prunedRepos.push(repo);
+      } else {
+        errors.push({
+          repo,
+          error: redactSecrets((res.stderr || res.stdout).trim().slice(0, 200)),
+        });
+      }
+    }
+
+    return { prunedRepos, orphanedMarked, errors };
+  }
+}

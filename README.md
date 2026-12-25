@@ -1,0 +1,108 @@
+[Tiếng Việt](./README.vi.md) | **English**
+
+# the Assistant
+
+**the Assistant** is a zero-dependency Node.js 24 (`node:sqlite`, native TypeScript strip-types, native `WebSocket`, **0 npm dependencies**) self-hosted orchestrator and outbound Discord HITL control plane designed for Linux servers, homelabs, and VPS hosts (Ubuntu 24.04). It pairs with **the Core** (`bin/the-core.ts`) as two independent MIT-licensed repositories connected strictly through CLI JSON outputs.
+
+- CLI entrypoint: `bin/the-assistant.ts` (package: `the-assistant`)
+- Companion knowledge & routing core: **the Core** (`bin/the-core.ts`, package: `the-core`)
+
+## Self-Learning & Continuous Improvement
+
+Rather than acting as a stateless command runner, **the Assistant + the Core** forms a closed, human-reviewed learning loop that compounds over time:
+
+- **Verified Lessons (Markdown SSOT + FTS5 Search):** **the Core** stores engineering lessons as readable Markdown files and indexes them in a rebuildable `node:sqlite` FTS5 (BM25) database with safe fallback.
+- **Dynamic Skills Hub:** Recurring verified lessons can be proposed as draft skills (`/skills propose`), previewed inside a dedicated Discord Forum channel, and manually approved or rejected before installing reusable `SKILL.md` guides.
+- **Dual-Sandbox Hot-Repo Radar:** Opt-in weekly scanning surfaces relevant open-source repositories, inspects them inside an isolated read-only clone first, and only evaluates approved ideas in a separate git worktree.
+- **Multi-CLI Worktree Execution:** Runs `agy` by default and supports opt-in `claude` and `codex` CLI adapters using your own subscriptions or API keys. Each CLI maintains isolated session IDs in `threads.conversations_json` and can run in shared or per-CLI git worktrees (`/run harness:all isolation:worktree`).
+
+## Pros & Cons of the `the Core` + `the Assistant` Combo
+
+### Strengths (Pros)
+- **Zero npm dependencies on Node.js >=24:** Native `node:sqlite`, native TypeScript strip-types, and native `WebSocket` keep memory usage low and make security auditing straightforward on low-spec homelabs or VPS nodes.
+- **Compounding self-learning loop:** Markdown lessons, FTS5 retrieval, human-gated dynamic skills, and dual-sandbox hot-repo radar turn solved problems into reusable project guidance.
+- **Outbound-only Discord control plane + fail-closed HITL:** Connects outbound to Discord Gateway (zero inbound open ports) and pauses automatically for explicit approval before touching secrets, git history, deletions, or system commands.
+- **Multi-CLI flexibility with quota protection:** Orchestrates `agy` plus opt-in `claude` and `codex` CLIs in isolated git worktrees backed by **the Core**'s 2-tier dynamic routing and 3-state `429`/quota circuit breaker.
+- **Clean 2-repo boundary:** **the Core** contains zero daemon, bot, or network code and can be adopted standalone; **the Assistant** invokes it only via `--json` CLI calls.
+
+### Trade-offs (Cons)
+- **No desktop visual diff GUI:** Code review happens through Discord threads, `/worktree action:inspect`, or your local terminal rather than an embedded desktop editor.
+- **Bring-your-own Node 24 & CLIs:** Requires Node.js `>=24` plus installed agent CLIs (`agy`, optional `claude`/`codex`) and user subscriptions/API keys; upstream CLI flag changes need periodic smoke checks.
+- **Initial remote setup overhead:** Full remote operation requires creating a Discord bot/guild, setting allowlisted user IDs, and hardening a systemd service + env file.
+- **Single-operator / small-team focus:** Built around local SQLite and a single-flight queue per project for self-hosted engineering — not multi-tenant SaaS or visual no-code workflows.
+- **Memory hygiene requires curation:** Keeping retrieval accurate across multiple repos requires disciplined tagging and lifecycle maintenance (`archive` / `supersede`) to avoid cross-project noise.
+
+## 3-Layer Architecture
+
+```mermaid
+flowchart LR
+    U["Operator (Discord Forum / Slash Commands)"] -->|Outbound WebSocket only| A["the Assistant (bin/the-assistant.ts)"]
+    A -->|"CLI --json (no internal imports)"| C["the Core (bin/the-core.ts)"]
+    A --> W1["agy CLI (stream-json)"]
+    A --> W2["claude CLI (opt-in)"]
+    A --> W3["codex CLI (opt-in)"]
+    C --> M["Markdown SSOT + node:sqlite FTS5"]
+    C --> R["Dynamic Router + Circuit Breaker"]
+```
+
+## 5 Core Modules (`src/`)
+
+- **`src/store/`** — SQLite (`node:sqlite`, WAL mode) tracking `runs`, `handoffs`, `hitl_queue`, `event_logs`, per-CLI `threads.conversations_json`, `worktrees`, and `consecutive_errors` with secret redaction before writes.
+- **`src/policy/`** — Fail-closed Policy Gate classifying risk:
+  - `LOW`: auto-approved (`AUTO_APPROVE`).
+  - `HIGH`: pauses for Discord HITL (`HITL_REQUIRED`) when touching `.env`/secrets (except `*.env.example`/`sample`/`template`), `git push`/`merge main`/`reset --hard`, deletions, system commands (`sudo`, `systemctl`, `chmod`, `apt`, ...), malformed/missing handoff JSON, reviewer rejection, or `consecutive_errors >= 3` (configurable `>= 2`).
+- **`src/adapters/`** — `WorkerAdapter` interface + fail-closed `parseHandoffJson`:
+  - `CoreCliAdapter`: invokes **the Core** solely through CLI `--json`.
+  - `AgyCliAdapter`: headless `agy` CLI wrapper (`stream-json` NDJSON or `acp` JSON-RPC).
+  - Opt-in `ClaudeCodeCliAdapter` (`claude -p --output-format stream-json --verbose`) and `CodexCliAdapter` (`codex exec --json ... -`) supporting BYO subscriptions/API keys; fail-closed (`NOT_IMPLEMENTED`) until `CLAUDE_CLI_ENABLED=true` / `CODEX_CLI_ENABLED=true`.
+- **`src/discord/`** — Outbound-only Discord Gateway WebSocket (`WebSocket` native, no open inbound ports), interaction defer handling, HITL cards (`Approve` / `Reject` / `Pause`), and strict `DISCORD_ALLOWED_USER_IDS` allowlist enforcement.
+- **`src/orchestrator/`** — Single-flight task queue, worktree manager (shared thread handoff or per-CLI parallel worktrees), non-blocking skill proposal pipeline, hot-repo radar coordinator, and `Worker -> Reviewer -> Policy Gate -> HITL / Auto-Approve` loop.
+
+## CLI & Discord Slash Commands
+
+```bash
+npm test
+node bin/the-assistant.ts check-env --json
+node bin/the-assistant.ts status --json
+node bin/the-assistant.ts run --prompt "summarize repo" --mode plan --dry-run --json
+node bin/the-assistant.ts register-commands --dry-run --json
+node bin/the-assistant.ts smoke-hitl --timeout 60
+```
+
+- `/run prompt [workdir] [isolation] [harness]` — queue a task on the single-flight SQLite queue (supports `harness:all` with `isolation:worktree` for parallel multi-CLI execution).
+- `/status` — inspect daemon state (`RUNNING`/`PAUSED`), active task, queue depth, open HITL cards, cooldowns, and project mode/tier.
+- `/pause` / `/resume` — pause or resume pulling new tasks from the queue.
+- `/bind name workdir [busy_mode] [mode] [harness]` — bind a Discord channel to a workspace (`default_mode=turbo`, Policy Gate + HITL remain active).
+- `/mode <turbo|accept-edits|plan> [isolation] [harness]` — change execution mode, isolation default, or preferred CLI for the current channel/thread.
+- `/busy <queue|steer>` — choose how new messages behave while a thread is busy.
+- `/tier <fast|low|medium|high>` — switch routing tier resolved by **the Core**.
+- `/skills [action] [target]` — manage Dynamic Skills (`list`, `propose`, `candidates`, `preview`, `approve`, `reject`) via the non-blocking proposal queue.
+- `/kanban` — view the current project's kanban summary.
+- `/new` — reset conversation sessions in the current thread.
+- `/stop` — stop the currently running task.
+
+On daemon startup (`start`), guild slash commands are re-synced to the Discord API (best-effort).
+
+## Environment Configuration
+
+Copy `.env.example` to `/etc/the-assistant/the-assistant.env` (`chmod 600`). Key variables:
+
+- **Discord:** `DISCORD_BOT_TOKEN`, `DISCORD_APPLICATION_ID`, `DISCORD_GUILD_ID`, `DISCORD_ALLOWED_USER_IDS`, `DISCORD_SLASH_COMMANDS_ENABLED=true` (keeps `intents=1`, no `MESSAGE_CONTENT` required).
+- **Workspace boundaries:** `THE_ASSISTANT_WORKDIR` (required; blocks `..` and escaping symlinks), optional `THE_ASSISTANT_ALLOWED_WORKDIRS` (comma-separated).
+- **Core & CLI workers:** `THE_CORE_BIN`, `THE_CORE_ENTRY`, `THE_CORE_ROOT`, `AGY_CLI_BIN`, `AGY_CLI_TIMEOUT_MS` (default `300000`), `AGY_CLI_DISABLE_SLASH_COMMANDS` (default `false`).
+- **Opt-in multi-CLI adapters:** `CLAUDE_CLI_ENABLED` / `CLAUDE_CLI_BIN` and `CODEX_CLI_ENABLED` / `CODEX_CLI_BIN` (disabled by default; separate sessions stored per CLI in `threads.conversations_json`).
+- **Context & skill path overrides:** `THE_ASSISTANT_SOUL_PATH` (fallback `~/.the-assistant/SOUL.md` then `config/SOUL.example.md`), `THE_ASSISTANT_USER_PATH` (fallback `~/.the-assistant/USER.md`), `THE_ASSISTANT_SKILLS_DIR` (fallback `~/.the-assistant/skills`; set a writable path such as `/var/lib/the-assistant/skills` when `ProtectHome=true`).
+
+## Linux Deployment (Ubuntu 24.04 + systemd)
+
+1. Place your hardened env file at `/etc/the-assistant/the-assistant.env` (`chmod 600`).
+2. Install `deploy/systemd/the-assistant.service` to `/etc/systemd/system/the-assistant.service` (keeps `ProtectHome=true`, uses `StateDirectory=the-assistant`, `HOME=/var/lib/the-assistant`, `XDG_CONFIG_HOME=/var/lib/the-assistant/.config`, and `ReadWritePaths=/var/lib/the-assistant /opt/workspaces`).
+3. Enable and start:
+
+```bash
+sudo systemctl daemon-reload && sudo systemctl enable --now the-assistant
+```
+
+## License
+
+MIT — see [LICENSE](./LICENSE).

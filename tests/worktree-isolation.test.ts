@@ -1,0 +1,738 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import { AdapterRegistry } from '../src/adapters/registry.ts';
+import type { WorkerAdapter, WorkerExecutionResult, WorkerTaskInput } from '../src/adapters/types.ts';
+import {
+  buildHandoffCardPayload,
+  buildTaskProgressFinishedPayload,
+} from '../src/discord/cards.ts';
+import { SLASH_COMMAND_DEFINITIONS, SLASH_COMMAND_NAMES } from '../src/discord/commands.ts';
+import {
+  TheAssistantOrchestrator,
+  SingleFlightTaskQueue,
+  TaskExecutionEngine,
+  WorktreeManager,
+  wrapWorkerPrompt,
+} from '../src/orchestrator/index.ts';
+import {
+  PolicyGate,
+  WorktreeError,
+  buildWorktreeBranchName,
+  ensureContainedWorktreeRoot,
+  loadWorkdirPolicy,
+  loadWorktreePolicy,
+  sanitizeWorktreeSegment,
+} from '../src/policy/index.ts';
+import { AssistantStore } from '../src/store/sqlite-store.ts';
+
+function makeTempDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function runGitSync(args: string[], cwd: string): string {
+  return execFileSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    windowsHide: true,
+    env: {
+      ...process.env,
+      GIT_TERMINAL_PROMPT: '0',
+      LC_ALL: 'C',
+    },
+  }).trim();
+}
+
+function initGitRepo(repoDir: string, options: { withCommit?: boolean } = {}): string {
+  fs.mkdirSync(repoDir, { recursive: true });
+  runGitSync(['init', '-b', 'main'], repoDir);
+  runGitSync(['config', 'user.name', 'Test Bot'], repoDir);
+  runGitSync(['config', 'user.email', 'test@example.invalid'], repoDir);
+  runGitSync(['config', 'core.autocrlf', 'false'], repoDir);
+  if (options.withCommit === false) {
+    return '';
+  }
+  fs.writeFileSync(path.join(repoDir, 'README.md'), '# Sample Repo\n', 'utf8');
+  fs.mkdirSync(path.join(repoDir, 'packages', 'app'), { recursive: true });
+  fs.writeFileSync(path.join(repoDir, 'packages', 'app', 'index.ts'), 'export const v = 1;\n', 'utf8');
+  runGitSync(['add', '.'], repoDir);
+  runGitSync(['commit', '-m', 'chore: initial commit'], repoDir);
+  return runGitSync(['rev-parse', 'HEAD'], repoDir);
+}
+
+function safeRm(dir: string, links: string[] = []): void {
+  for (const link of links) {
+    try {
+      fs.unlinkSync(link);
+    } catch {
+      // Ignore if absent.
+    }
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
+}
+
+test('worktree policy defaults, validation, containment, and Windows/POSIX escaping symlink blocks', () => {
+  const base = makeTempDir('ca-wt-policy-');
+  const root = path.join(base, 'workspaces');
+  const outside = path.join(base, 'outside');
+  const escapeLink = path.join(root, 'wt-escape');
+
+  try {
+    fs.mkdirSync(root, { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+
+    const workdirPolicy = loadWorkdirPolicy({ THE_ASSISTANT_WORKDIR: root }, { requireDefaultWorkdir: true });
+
+    // Default isolation=none works without WORKTREE_ROOT.
+    const defaultPolicy = loadWorktreePolicy({}, workdirPolicy);
+    assert.equal(defaultPolicy.defaultIsolation, 'none');
+    assert.equal(defaultPolicy.worktreeRoot, null);
+    assert.equal(defaultPolicy.maxActiveWorktrees, 8);
+    assert.equal(defaultPolicy.ttlHours, 72);
+
+    // Invalid env values fail closed.
+    assert.throws(
+      () => loadWorktreePolicy({ THE_ASSISTANT_ISOLATION_DEFAULT: 'docker' }, workdirPolicy),
+      (err: unknown) => err instanceof WorktreeError && err.code === 'WORKTREE_CONFIG_INVALID',
+    );
+    assert.throws(
+      () => loadWorktreePolicy({ THE_ASSISTANT_ISOLATION_DEFAULT: 'worktree' }, workdirPolicy),
+      (err: unknown) => err instanceof WorktreeError && err.code === 'WORKTREE_ROOT_UNSET',
+    );
+    assert.throws(
+      () => loadWorktreePolicy({ THE_ASSISTANT_WORKTREE_MAX_ACTIVE: '0' }, workdirPolicy),
+      (err: unknown) => err instanceof WorktreeError && err.code === 'WORKTREE_CONFIG_INVALID',
+    );
+    assert.throws(
+      () => loadWorktreePolicy({ THE_ASSISTANT_WORKTREE_MAX_ACTIVE: '999' }, workdirPolicy),
+      (err: unknown) => err instanceof WorktreeError && err.code === 'WORKTREE_CONFIG_INVALID',
+    );
+    assert.throws(
+      () => loadWorktreePolicy({ THE_ASSISTANT_WORKTREE_TTL_HOURS: 'abc' }, workdirPolicy),
+      (err: unknown) => err instanceof WorktreeError && err.code === 'WORKTREE_CONFIG_INVALID',
+    );
+    assert.throws(
+      () => loadWorktreePolicy({ THE_ASSISTANT_WORKTREE_ROOT: 'wt/../outside' }, workdirPolicy),
+      (err: unknown) => err instanceof WorktreeError && err.code === 'WORKTREE_OUTSIDE_ALLOWLIST',
+    );
+    assert.throws(
+      () => loadWorktreePolicy({ THE_ASSISTANT_WORKTREE_ROOT: outside }, workdirPolicy),
+      (err: unknown) => err instanceof WorktreeError && err.code === 'WORKTREE_OUTSIDE_ALLOWLIST',
+    );
+    assert.throws(
+      () => loadWorktreePolicy({ THE_ASSISTANT_WORKTREE_ROOT: 'REPLACE_WITH_PATH' }, workdirPolicy),
+      (err: unknown) => err instanceof WorktreeError && err.code === 'WORKTREE_CONFIG_INVALID',
+    );
+
+    // Escaping symlink / NTFS junction blocked.
+    fs.symlinkSync(outside, escapeLink, process.platform === 'win32' ? 'junction' : 'dir');
+    assert.throws(
+      () => ensureContainedWorktreeRoot(path.join(escapeLink, 'sub'), workdirPolicy),
+      (err: unknown) => err instanceof WorktreeError && err.code === 'WORKTREE_OUTSIDE_ALLOWLIST',
+    );
+
+    // Valid nested root is created and realpath-verified.
+    const validRoot = path.join(root, '.worktrees');
+    const ensured = ensureContainedWorktreeRoot(validRoot, workdirPolicy);
+    assert.equal(ensured, fs.realpathSync(validRoot));
+    assert.ok(fs.statSync(ensured).isDirectory());
+
+    // Windows reserved names sanitized safely.
+    assert.equal(sanitizeWorktreeSegment('CON', 'repo'), 'wt-con');
+    assert.equal(sanitizeWorktreeSegment('nul', 'repo'), 'wt-nul');
+    assert.match(buildWorktreeBranchName('My App!', 't', '12345'), /^assistant\/my-app\/t-12345$/);
+  } finally {
+    safeRm(base, [escapeLink]);
+  }
+});
+
+test('WorktreeManager fails closed on non-git dir, unborn HEAD, and parent repo outside allowedRoots', async () => {
+  const base = makeTempDir('ca-wt-failclosed-');
+  const allowed = path.join(base, 'allowed');
+  const wtRoot = path.join(allowed, '.worktrees');
+  const nonGitDir = path.join(allowed, 'not-git');
+  const unbornDir = path.join(allowed, 'unborn-repo');
+  const outsideRepo = path.join(base, 'outside-repo');
+  const escapeSubdir = path.join(allowed, 'linked-sub');
+  const store = new AssistantStore({ dbPath: ':memory:' });
+
+  try {
+    fs.mkdirSync(nonGitDir, { recursive: true });
+    initGitRepo(unbornDir, { withCommit: false });
+    initGitRepo(outsideRepo, { withCommit: true });
+    fs.mkdirSync(path.join(outsideRepo, 'sub'), { recursive: true });
+    fs.symlinkSync(
+      path.join(outsideRepo, 'sub'),
+      escapeSubdir,
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
+
+    // Create a contained repo wrapper whose top-level IS allowed but symlinked subdir test covers REPO_CONTAINMENT_VIOLATION.
+    const workdirPolicy = loadWorkdirPolicy({ THE_ASSISTANT_WORKDIR: allowed }, { requireDefaultWorkdir: true });
+    const worktreePolicy = loadWorktreePolicy(
+      { THE_ASSISTANT_WORKTREE_ROOT: wtRoot, THE_ASSISTANT_WORKTREE_MAX_ACTIVE: '4' },
+      workdirPolicy,
+    );
+    const manager = new WorktreeManager({ store, workdirPolicy, worktreePolicy });
+
+    await assert.rejects(
+      () => manager.prepareWorktree({ repoWorkdir: nonGitDir, taskId: 't1' }),
+      (err: unknown) => err instanceof WorktreeError && err.code === 'NOT_A_GIT_REPO',
+    );
+    await assert.rejects(
+      () => manager.prepareWorktree({ repoWorkdir: unbornDir, taskId: 't2' }),
+      (err: unknown) => err instanceof WorktreeError && err.code === 'GIT_UNBORN_HEAD',
+    );
+
+    // Repo inside outsideRepo whose child dir is allowlisted as extra root -> top-level is outside allowedRoots.
+    const narrowPolicy = loadWorkdirPolicy(
+      { THE_ASSISTANT_WORKDIR: allowed, THE_ASSISTANT_ALLOWED_WORKDIRS: path.join(outsideRepo, 'sub') },
+      { requireDefaultWorkdir: true },
+    );
+    const narrowWtPolicy = loadWorktreePolicy({ THE_ASSISTANT_WORKTREE_ROOT: wtRoot }, narrowPolicy);
+    const narrowManager = new WorktreeManager({ store, workdirPolicy: narrowPolicy, worktreePolicy: narrowWtPolicy });
+    await assert.rejects(
+      () => narrowManager.prepareWorktree({ repoWorkdir: path.join(outsideRepo, 'sub'), taskId: 't3' }),
+      (err: unknown) => err instanceof WorktreeError && err.code === 'REPO_CONTAINMENT_VIOLATION',
+    );
+
+    assert.equal(store.countActiveWorktrees(), 0);
+  } finally {
+    store.close();
+    safeRm(base, [escapeSubdir]);
+  }
+});
+
+test('WorktreeManager creates worktree, reuses per thread, handles monorepo subdir, and enforces quota incl. orphans', async () => {
+  const base = makeTempDir('ca-wt-lifecycle-');
+  const workspaces = path.join(base, 'workspaces');
+  const wtRoot = path.join(workspaces, '.worktrees');
+  const repoDir = path.join(workspaces, 'my-monorepo');
+  const store = new AssistantStore({ dbPath: ':memory:' });
+
+  try {
+    initGitRepo(repoDir, { withCommit: true });
+    const proj = store.upsertProject({
+      name: 'My App',
+      discordChannelId: '100000000000000001',
+      workdir: repoDir,
+      isolationMode: 'worktree',
+    });
+    store.upsertThread({
+      threadId: '200000000000000001',
+      projectId: proj.id,
+      title: 'Feature thread',
+    });
+
+    const workdirPolicy = loadWorkdirPolicy({ THE_ASSISTANT_WORKDIR: workspaces }, { requireDefaultWorkdir: true });
+    const worktreePolicy = loadWorktreePolicy(
+      { THE_ASSISTANT_WORKTREE_ROOT: wtRoot, THE_ASSISTANT_WORKTREE_MAX_ACTIVE: '2' },
+      workdirPolicy,
+    );
+    const manager = new WorktreeManager({ store, workdirPolicy, worktreePolicy });
+
+    // Monorepo subdir preserved in effectiveCwd.
+    const wt1 = await manager.prepareWorktree({
+      repoWorkdir: path.join(repoDir, 'packages', 'app'),
+      projectId: proj.id,
+      projectName: proj.name,
+      threadId: '200000000000000001',
+      taskId: 'task_1',
+    });
+    assert.equal(wt1.reused, false);
+    assert.equal(wt1.branch, 'assistant/my-app/t-200000000000000001');
+    assert.ok(wt1.effectiveCwd.endsWith(path.join('packages', 'app')));
+    assert.ok(fs.existsSync(path.join(wt1.effectiveCwd, 'index.ts')));
+
+    // Follow-up in same thread reuses the exact same worktree and branch.
+    const wt1Again = await manager.prepareWorktree({
+      repoWorkdir: path.join(repoDir, 'packages', 'app'),
+      projectId: proj.id,
+      projectName: proj.name,
+      threadId: '200000000000000001',
+      taskId: 'task_2',
+    });
+    assert.equal(wt1Again.reused, true);
+    assert.equal(wt1Again.worktreeId, wt1.worktreeId);
+    assert.equal(wt1Again.worktreePath, wt1.worktreePath);
+
+    // Plant an orphan worktree directory directly on disk under wtRoot (not in SQLite).
+    const orphanDir = path.join(wtRoot, 'orphan-proj', 'task-orphan');
+    fs.mkdirSync(orphanDir, { recursive: true });
+    fs.writeFileSync(path.join(orphanDir, '.git'), 'gitdir: /nonexistent\n', 'utf8');
+
+    // Quota=2 is now full (1 DB active + 1 orphan dir on disk).
+    await assert.rejects(
+      () => manager.prepareWorktree({
+        repoWorkdir: repoDir,
+        projectId: proj.id,
+        projectName: proj.name,
+        taskId: 'task_overflow',
+      }),
+      (err: unknown) => err instanceof WorktreeError && err.code === 'WORKTREE_QUOTA_EXCEEDED',
+    );
+  } finally {
+    store.close();
+    safeRm(base);
+  }
+});
+
+test('inspectWorktree summarizes dirty/untracked/committed diff stat, redacts secrets, and populates Discord cards', async () => {
+  const base = makeTempDir('ca-wt-diff-');
+  const workspaces = path.join(base, 'workspaces');
+  const wtRoot = path.join(workspaces, '.worktrees');
+  const repoDir = path.join(workspaces, 'secret-repo');
+  const store = new AssistantStore({ dbPath: ':memory:' });
+
+  try {
+    initGitRepo(repoDir, { withCommit: true });
+    const workdirPolicy = loadWorkdirPolicy({ THE_ASSISTANT_WORKDIR: workspaces }, { requireDefaultWorkdir: true });
+    const worktreePolicy = loadWorktreePolicy(
+      { THE_ASSISTANT_WORKTREE_ROOT: wtRoot, THE_ASSISTANT_WORKTREE_MAX_ACTIVE: '4' },
+      workdirPolicy,
+    );
+    const manager = new WorktreeManager({ store, workdirPolicy, worktreePolicy });
+
+    const wt = await manager.prepareWorktree({
+      repoWorkdir: repoDir,
+      projectName: 'shop',
+      taskId: 'task_diff1',
+    });
+
+    // Make a local commit + an uncommitted edit + an untracked file whose name contains secret-like KV.
+    fs.writeFileSync(path.join(wt.worktreePath, 'README.md'), '# Updated\nLine 2\n', 'utf8');
+    runGitSync(['add', 'README.md'], wt.worktreePath);
+    runGitSync(['commit', '-m', 'feat: update readme'], wt.worktreePath);
+    fs.writeFileSync(path.join(wt.worktreePath, 'packages', 'app', 'index.ts'), 'export const v = 2;\n', 'utf8');
+    fs.writeFileSync(path.join(wt.worktreePath, 'API_KEY=supersecretvalue123.txt'), 'dummy\n', 'utf8');
+
+    const summary = await manager.inspectWorktree(wt.worktreeId);
+    assert.equal(summary.branch, wt.branch);
+    assert.equal(summary.aheadCommits, 1);
+    assert.equal(summary.dirty, true);
+    assert.equal(summary.modifiedCount, 1);
+    assert.equal(summary.untrackedCount, 1);
+    assert.match(summary.diffStat, /Committed vs base \(1\):/);
+    assert.match(summary.diffStat, /Uncommitted:/);
+    assert.match(summary.diffStat, /Untracked \(1\):/);
+    assert.ok(!summary.diffStat.includes('supersecretvalue123'), 'Secret must be redacted from diffStat');
+
+    // Discord finished card & HITL card show worktree branch + redacted diff stat.
+    const finishedCard = buildTaskProgressFinishedPayload({
+      taskId: 'task_diff1',
+      title: 'Update app',
+      status: 'completed',
+      summary: 'Done.',
+      worktree: {
+        branch: summary.branch,
+        aheadCommits: summary.aheadCommits,
+        dirty: summary.dirty,
+        untrackedCount: summary.untrackedCount,
+        diffStat: summary.diffStat,
+      },
+    });
+    const finishedFields = finishedCard.embeds[0].fields;
+    assert.ok(finishedFields.some((f) => f.name === 'Worktree Branch' && f.value.includes(wt.branch)));
+    assert.ok(finishedFields.some((f) => f.name === 'Diff (--stat)' && f.value.includes('README.md')));
+
+    const hitlCard = buildHandoffCardPayload({
+      hitlId: 'hitl_1',
+      runId: 'run_1',
+      taskTitle: 'Risky task',
+      riskLevel: 'HIGH',
+      summary: 'Needs review',
+      reasons: ['GIT_DANGEROUS_OP'],
+      consecutiveErrors: 0,
+      verifyStatus: 'PASS',
+      worktree: {
+        branch: summary.branch,
+        aheadCommits: summary.aheadCommits,
+        dirty: summary.dirty,
+        untrackedCount: summary.untrackedCount,
+        diffStat: summary.diffStat,
+      },
+    });
+    assert.ok(hitlCard.embeds[0].fields.some((f) => f.name === 'Worktree Branch' && f.value.includes(wt.branch)));
+
+    // Prompt envelope includes trusted worktree instructions.
+    const wrapped = wrapWorkerPrompt({
+      runId: 'run_1',
+      taskInstruction: 'Inspect changes',
+      allowedMode: 'turbo',
+      worktreeBranch: wt.branch,
+    });
+    assert.match(wrapped, /Worktree Isolation: ACTIVE/);
+    assert.ok(wrapped.includes(wt.branch));
+  } finally {
+    store.close();
+    safeRm(base);
+  }
+});
+
+test('PolicyGate keeps blocking git push, merge main, reset --hard, and git worktree remove/prune', () => {
+  const gate = new PolicyGate({ maxConsecutiveErrors: 2 });
+  for (const cmd of [
+    'git push origin assistant/app/t-1',
+    'git merge main',
+    'git reset --hard HEAD~1',
+    'git worktree remove /tmp/wt',
+    'git worktree prune',
+  ]) {
+    const res = gate.evaluate({
+      consecutiveErrors: 0,
+      handoff: {
+        schemaVersion: 1,
+        source: 'agy',
+        status: 'ok',
+        summary: 'Ran git op',
+        touchedFiles: [],
+        commands: [cmd],
+        actions: [],
+        verifyStatus: 'PASS',
+      },
+    });
+    assert.equal(res.riskLevel, 'HIGH', `Expected HIGH risk for "${cmd}"`);
+    assert.equal(res.decision, 'HITL_REQUIRED', `Expected HITL_REQUIRED for "${cmd}"`);
+    assert.ok(res.matchedRules.includes('GIT_DANGEROUS_OP'));
+  }
+});
+
+test('Safe cleanup & removal protect in-use, dirty, and unmerged worktrees; force keeps branch by default', async () => {
+  const base = makeTempDir('ca-wt-cleanup-');
+  const workspaces = path.join(base, 'workspaces');
+  const wtRoot = path.join(workspaces, '.worktrees');
+  const repoDir = path.join(workspaces, 'cleanup-repo');
+  const store = new AssistantStore({ dbPath: ':memory:' });
+  let fakeNow = Date.parse('2026-12-23T00:00:00.000Z');
+
+  try {
+    initGitRepo(repoDir, { withCommit: true });
+    const workdirPolicy = loadWorkdirPolicy({ THE_ASSISTANT_WORKDIR: workspaces }, { requireDefaultWorkdir: true });
+    const worktreePolicy = loadWorktreePolicy(
+      {
+        THE_ASSISTANT_WORKTREE_ROOT: wtRoot,
+        THE_ASSISTANT_WORKTREE_MAX_ACTIVE: '6',
+        THE_ASSISTANT_WORKTREE_TTL_HOURS: '24',
+      },
+      workdirPolicy,
+    );
+    const manager = new WorktreeManager({
+      store,
+      workdirPolicy,
+      worktreePolicy,
+      nowFn: () => fakeNow,
+    });
+
+    // 1. Clean expired worktree -> should be removed AND branch deleted.
+    const wtClean = await manager.prepareWorktree({ repoWorkdir: repoDir, taskId: 'clean1' });
+    // 2. Dirty expired worktree -> skipped by cleanup; force removes dir but keeps branch by default.
+    const wtDirty = await manager.prepareWorktree({ repoWorkdir: repoDir, taskId: 'dirty1' });
+    fs.writeFileSync(path.join(wtDirty.worktreePath, 'untracked.txt'), 'wip\n', 'utf8');
+    // 3. Clean working tree WITH unmerged local commit -> still protected from cleanup & non-force remove!
+    const wtAhead = await manager.prepareWorktree({ repoWorkdir: repoDir, taskId: 'ahead1' });
+    fs.writeFileSync(path.join(wtAhead.worktreePath, 'README.md'), '# Unmerged commit\n', 'utf8');
+    runGitSync(['add', 'README.md'], wtAhead.worktreePath);
+    runGitSync(['commit', '-m', 'feat: local unmerged'], wtAhead.worktreePath);
+    // 4. In-use worktree (running task) -> always protected even with force!
+    const wtInUse = await manager.prepareWorktree({ repoWorkdir: repoDir, taskId: 'inuse1' });
+    const runningTask = store.enqueueTask({
+      prompt: 'Busy task',
+      workdir: repoDir,
+      source: 'test',
+      requestedBy: 'u1',
+      worktreeId: wtInUse.worktreeId,
+    });
+    store.claimNextQueuedTask(runningTask.id);
+
+    // Advance clock past TTL (48h > 24h).
+    fakeNow += 48 * 3_600_000;
+
+    // Non-force remove rejects in-use, dirty, and unmerged.
+    await assert.rejects(
+      () => manager.removeWorktree({ target: wtInUse.worktreeId, force: true }),
+      (err: unknown) => err instanceof WorktreeError && err.code === 'WORKTREE_IN_USE',
+    );
+    await assert.rejects(
+      () => manager.removeWorktree({ target: wtDirty.worktreeId, force: false }),
+      (err: unknown) => err instanceof WorktreeError && err.code === 'WORKTREE_DIRTY_OR_UNMERGED',
+    );
+    await assert.rejects(
+      () => manager.removeWorktree({ target: wtAhead.worktreeId, force: false }),
+      (err: unknown) => err instanceof WorktreeError && err.code === 'WORKTREE_DIRTY_OR_UNMERGED',
+    );
+
+    const cleanup = await manager.cleanupWorktrees({ force: false });
+    assert.equal(cleanup.removed.length, 1);
+    assert.equal(cleanup.removed[0].id, wtClean.worktreeId);
+    assert.equal(cleanup.removed[0].branchDeleted, true);
+    assert.equal(cleanup.skippedInUse.length, 1);
+    assert.equal(cleanup.skippedInUse[0].id, wtInUse.worktreeId);
+    assert.equal(cleanup.skippedDirtyOrUnmerged.length, 2);
+
+    // Force-remove dirty worktree WITHOUT deleteBranch -> removes directory, keeps local branch!
+    const forcedDirty = await manager.removeWorktree({ target: wtDirty.worktreeId, force: true });
+    assert.equal(forcedDirty.branchDeleted, false);
+    assert.equal(fs.existsSync(wtDirty.worktreePath), false);
+    const dirtyBranchCheck = spawnSync('git', ['-C', repoDir, 'show-ref', '--verify', `refs/heads/${wtDirty.branch}`], {
+      windowsHide: true,
+    });
+    assert.equal(dirtyBranchCheck.status, 0, 'Local branch must be kept by default on force-remove');
+
+    // Force-remove unmerged worktree WITH deleteBranch: true -> removes directory AND deletes branch.
+    const forcedAhead = await manager.removeWorktree({
+      target: wtAhead.worktreeId,
+      force: true,
+      deleteBranch: true,
+    });
+    assert.equal(forcedAhead.branchDeleted, true);
+    const aheadBranchCheck = spawnSync('git', ['-C', repoDir, 'show-ref', '--verify', `refs/heads/${wtAhead.branch}`], {
+      windowsHide: true,
+    });
+    assert.notEqual(aheadBranchCheck.status, 0, 'Local branch must be deleted when deleteBranch=true');
+
+    // Prune detects externally deleted worktree directory.
+    store.updateTaskStatus(runningTask.id, 'completed');
+    fs.rmSync(wtInUse.worktreePath, { recursive: true, force: true });
+    const pruned = await manager.pruneWorktrees();
+    assert.equal(pruned.orphanedMarked, 1);
+    assert.equal(store.getWorktree(wtInUse.worktreeId)?.status, 'orphaned');
+  } finally {
+    store.close();
+    safeRm(base);
+  }
+});
+
+test('End-to-end TaskQueue + /bind + /mode + /worktree + idempotent SQLite migration from pre-worktree schema', async () => {
+  const base = makeTempDir('ca-wt-e2e-');
+  const dbPath = path.join(base, 'legacy.sqlite');
+  const workspaces = path.join(base, 'workspaces');
+  const wtRoot = path.join(workspaces, '.worktrees');
+  const repoDir = path.join(workspaces, 'demo-proj');
+
+  try {
+    initGitRepo(repoDir, { withCommit: true });
+
+    // Create a legacy DB missing projects.isolation_mode, task_queue worktree cols, and worktrees table.
+    const rawDb = new DatabaseSync(dbPath);
+    rawDb.exec(`
+      CREATE TABLE projects (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        discord_channel_id TEXT NOT NULL UNIQUE,
+        workdir TEXT NOT NULL,
+        busy_input_mode TEXT NOT NULL DEFAULT 'queue' CHECK (busy_input_mode IN ('queue', 'steer')),
+        default_mode TEXT NOT NULL DEFAULT 'turbo' CHECK (default_mode IN ('plan', 'accept-edits', 'turbo')),
+        default_tier TEXT NOT NULL DEFAULT 'medium' CHECK (default_tier IN ('auto', 'fast', 'low', 'medium', 'high')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE task_queue (
+        id TEXT PRIMARY KEY,
+        run_id TEXT,
+        prompt TEXT NOT NULL,
+        workdir TEXT NOT NULL,
+        mode TEXT NOT NULL DEFAULT 'plan',
+        source TEXT NOT NULL,
+        requested_by TEXT NOT NULL,
+        status TEXT NOT NULL,
+        result_summary TEXT,
+        last_error TEXT,
+        thread_id TEXT,
+        channel_id TEXT,
+        conversation_id TEXT,
+        progress_message_id TEXT,
+        created_at TEXT NOT NULL,
+        started_at TEXT,
+        finished_at TEXT,
+        updated_at TEXT NOT NULL
+      );
+    `);
+    rawDb.prepare(`
+      INSERT INTO projects (id, name, discord_channel_id, workdir, busy_input_mode, default_mode, default_tier, created_at, updated_at)
+      VALUES ('proj_legacy', 'Legacy', '300000000000000001', ?, 'queue', 'turbo', 'medium', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')
+    `).run(repoDir);
+    rawDb.close();
+
+    // Open with AssistantStore -> idempotent migration upgrades cleanly.
+    const store = new AssistantStore({ dbPath });
+    const legacyProj = store.getProject('proj_legacy');
+    assert.ok(legacyProj);
+    assert.equal(legacyProj.isolationMode, 'none');
+
+    // Verify slash command definition includes /worktree and isolation options.
+    assert.ok(SLASH_COMMAND_NAMES.includes('worktree'));
+    const bindDef = SLASH_COMMAND_DEFINITIONS.find((c) => c.name === 'bind');
+    const modeDef = SLASH_COMMAND_DEFINITIONS.find((c) => c.name === 'mode');
+    const runDef = SLASH_COMMAND_DEFINITIONS.find((c) => c.name === 'run');
+    assert.ok(bindDef?.options?.some((o) => o.name === 'isolation'));
+    assert.ok(modeDef?.options?.some((o) => o.name === 'isolation'));
+    assert.ok(runDef?.options?.some((o) => o.name === 'isolation'));
+
+    const workdirPolicy = loadWorkdirPolicy({ THE_ASSISTANT_WORKDIR: workspaces }, { requireDefaultWorkdir: true });
+    const worktreePolicy = loadWorktreePolicy(
+      { THE_ASSISTANT_WORKTREE_ROOT: wtRoot, THE_ASSISTANT_WORKTREE_MAX_ACTIVE: '4' },
+      workdirPolicy,
+    );
+    const worktreeManager = new WorktreeManager({ store, workdirPolicy, worktreePolicy });
+
+    const seenCwds: string[] = [];
+    const seenPrompts: string[] = [];
+    const fakeWorker: WorkerAdapter = {
+      name: 'agy',
+      async execute(task: WorkerTaskInput): Promise<WorkerExecutionResult> {
+        seenCwds.push(task.cwd ?? '');
+        seenPrompts.push(task.prompt);
+        // Write a change inside the isolated worktree (NOT the original repo!).
+        fs.writeFileSync(path.join(task.cwd!, 'worker-change.txt'), 'isolated edit\n', 'utf8');
+        return {
+          adapter: 'agy',
+          exitCode: 0,
+          durationMs: 5,
+          handoff: {
+            schemaVersion: 1,
+            source: 'agy',
+            status: 'ok',
+            summary: 'Edited file in worktree',
+            reply: 'Done inside worktree.',
+            touchedFiles: ['worker-change.txt'],
+            commands: [],
+            actions: [],
+            verifyStatus: 'PASS',
+          },
+        };
+      },
+    };
+
+    const editedCards: Array<Record<string, unknown>> = [];
+    const notifier = {
+      async sendMessageToChannel(channelId: string) {
+        return { channelId, messageId: `msg_${editedCards.length + 1}` };
+      },
+      async editChannelMessage(_channelId: string, _messageId: string, payload: unknown) {
+        editedCards.push(payload as Record<string, unknown>);
+        return true;
+      },
+      async createThreadFromMessage(channelId: string) {
+        return { threadId: '400000000000000001', parentId: channelId, name: 'Worktree Thread' };
+      },
+    };
+
+    const orchestrator = new TheAssistantOrchestrator({
+      store,
+      policyGate: new PolicyGate({ maxConsecutiveErrors: 2 }),
+      hitlNotifier: {
+        async sendHandoffCard() {
+          return { channelId: '300000000000000001', messageId: 'hitl_msg_1' };
+        },
+      },
+    });
+    const engine = new TaskExecutionEngine({
+      store,
+      orchestrator,
+      adapterRegistry: new AdapterRegistry({ adapters: { agy: fakeWorker } }),
+      workdirPolicy,
+      worktreeManager,
+      defaultIsolation: 'none',
+      agyCliBin: 'agy',
+      skipBinaryExistsCheck: true,
+    });
+    const queue = new SingleFlightTaskQueue({
+      store,
+      engine,
+      workdirPolicy,
+      worktreeManager,
+      defaultIsolation: 'none',
+      notifier,
+      progressEditThrottleMs: 0,
+    });
+
+    queue.start();
+    try {
+      // Switch legacy project to worktree isolation via /mode isolation:worktree.
+      const modeRes = await queue.handleSlashCommand({
+        commandName: 'mode',
+        options: { isolation: 'worktree' },
+        guildId: 'g1',
+        channelId: '300000000000000001',
+        userId: 'u1',
+        interactionId: 'i1',
+        interactionToken: 'tok1',
+        applicationId: 'app1',
+      });
+      assert.match(modeRes.content, /isolation=`worktree`/);
+
+      // Post in bound channel -> creates thread + isolated worktree.
+      await queue.handleMessageCreate({
+        messageId: 'm1',
+        channelId: '300000000000000001',
+        authorId: 'u1',
+        content: 'Create worker-change.txt',
+      });
+      await queue.waitForIdle();
+
+      const tasksAfter = store.listTasks(10);
+      assert.equal(seenCwds.length, 1, `Expected 1 worker call; tasks=${JSON.stringify(tasksAfter)}`);
+      assert.notEqual(path.resolve(seenCwds[0]), path.resolve(repoDir));
+      assert.equal(fs.existsSync(path.join(repoDir, 'worker-change.txt')), false, 'Original repo must stay untouched');
+      assert.equal(fs.existsSync(path.join(seenCwds[0], 'worker-change.txt')), true);
+      assert.match(seenPrompts[0], /Worktree Isolation: ACTIVE/);
+
+      const finished = editedCards.find((c) =>
+        JSON.stringify(c).includes('Worktree Branch'),
+      );
+      assert.ok(finished, 'Finished Discord card must display Worktree Branch + Diff (--stat)');
+
+      // /worktree list shows active worktree.
+      const listRes = await queue.handleSlashCommand({
+        commandName: 'worktree',
+        options: { action: 'list' },
+        guildId: 'g1',
+        channelId: '300000000000000001',
+        userId: 'u1',
+        interactionId: 'i2',
+        interactionToken: 'tok2',
+        applicationId: 'app1',
+      });
+      assert.match(listRes.content, /Active Worktrees.*1\/4/);
+
+      const activeWt = store.listWorktrees({ status: 'active' })[0];
+      assert.ok(activeWt);
+
+      // /worktree remove without confirm is rejected because worker-change.txt is untracked (dirty).
+      const rejectRes = await queue.handleSlashCommand({
+        commandName: 'worktree',
+        options: { action: 'remove', target: activeWt.id },
+        guildId: 'g1',
+        channelId: '300000000000000001',
+        userId: 'u1',
+        interactionId: 'i3',
+        interactionToken: 'tok3',
+        applicationId: 'app1',
+      });
+      assert.match(rejectRes.content, /confirm:/);
+
+      // /worktree remove WITH exact confirm succeeds and keeps branch by default.
+      const okRes = await queue.handleSlashCommand({
+        commandName: 'worktree',
+        options: { action: 'remove', target: activeWt.id, confirm: activeWt.id },
+        guildId: 'g1',
+        channelId: '300000000000000001',
+        userId: 'u1',
+        interactionId: 'i4',
+        interactionToken: 'tok4',
+        applicationId: 'app1',
+      });
+      assert.match(okRes.content, /branch_deleted=false/);
+      assert.equal(store.countActiveWorktrees(), 0);
+    } finally {
+      await queue.stop();
+      store.close();
+    }
+  } finally {
+    safeRm(base);
+  }
+});

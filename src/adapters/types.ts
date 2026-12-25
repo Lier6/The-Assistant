@@ -1,0 +1,578 @@
+import { spawn, spawnSync } from 'node:child_process';
+import { redactSecrets } from '../policy/redact.ts';
+
+export type AdapterErrorCode =
+  | 'INVALID_JSON'
+  | 'INVALID_INPUT'
+  | 'CLI_FAILED'
+  | 'MISSING_CONFIG'
+  | 'NOT_IMPLEMENTED'
+  | 'TIMEOUT'
+  | 'CANCELLED'
+  | 'RATE_LIMITED'
+  | 'QUOTA_EXHAUSTED'
+  | 'USAGE_THRESHOLD'
+  | 'AUTH_REQUIRED';
+
+export type CooldownSignalReason = '429_rate_limit' | 'quota_exhausted' | 'usage_threshold';
+
+export interface CooldownSignal {
+  groupId: string;
+  provider: string;
+  reason: CooldownSignalReason;
+  cooldownUntilMs: number;
+  resetHint: string | null;
+  bucket?: string;
+  remainingPercent?: number;
+  usedPercent?: number;
+}
+
+export class AdapterError extends Error {
+  readonly code: AdapterErrorCode;
+  readonly exitCode?: number;
+  readonly cooldown?: CooldownSignal;
+
+  constructor(
+    code: AdapterErrorCode,
+    message: string,
+    exitCode?: number,
+    cooldown?: CooldownSignal,
+  ) {
+    super(redactSecrets(message));
+    this.name = 'AdapterError';
+    this.code = code;
+    this.exitCode = exitCode;
+    this.cooldown = cooldown;
+  }
+}
+
+export type WorkerActionKind = 'read' | 'edit' | 'create' | 'delete' | 'command' | 'git' | 'other';
+
+export interface WorkerAction {
+  kind: WorkerActionKind;
+  target?: string;
+  command?: string;
+  detail?: string;
+}
+
+export interface WorkerLessonCandidate {
+  title: string;
+  content: string;
+  tags?: string[];
+  verified?: boolean;
+}
+
+export interface WorkerHandoff {
+  schemaVersion: number;
+  source: string;
+  status: 'ok' | 'error' | 'blocked';
+  summary: string;
+  reply?: string;
+  touchedFiles: string[];
+  commands: string[];
+  actions: WorkerAction[];
+  lessons?: WorkerLessonCandidate[];
+  lessonProposals?: WorkerLessonCandidate[];
+  habitProposals?: string[];
+  targetBranch?: string;
+  verifyStatus: 'PASS' | 'FAIL' | 'SKIPPED' | 'UNKNOWN';
+  verifySummary?: string;
+  done?: boolean;
+  nextStep?: string;
+  raw?: unknown;
+}
+
+export interface UntrustedTaskInput {
+  label: string;
+  source: string;
+  content: string;
+}
+
+export interface WorkerTaskInput {
+  runId: string;
+  prompt: string;
+  cwd?: string;
+  extraDirs?: readonly string[];
+  tier?: 'fast' | 'low' | 'medium' | 'high';
+  model?: string;
+  groupId?: string;
+  effort?: string;
+  mode?: 'plan' | 'auto' | 'accept-edits' | 'turbo';
+  allowEdits?: boolean;
+  conversationId?: string;
+  disableSlashCommands?: boolean;
+  usageBuckets?: readonly string[];
+  untrustedInputs?: readonly UntrustedTaskInput[];
+  contextBlock?: string;
+  conversational?: boolean;
+  allowPlainTextChatFallback?: boolean;
+  onProgress?: (detail: string) => void;
+  worktreeBranch?: string;
+  skipPromptEnvelope?: boolean;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  metadata?: Record<string, unknown>;
+}
+
+export interface WorkerExecutionResult {
+  adapter: string;
+  handoff: WorkerHandoff;
+  exitCode: number;
+  durationMs: number;
+  conversationId?: string;
+  resolvedModel?: string;
+  modelResolutionSource?: string;
+}
+
+export interface WorkerAdapter {
+  readonly name: string;
+  execute(task: WorkerTaskInput): Promise<WorkerExecutionResult>;
+}
+
+export interface CommandRunOptions {
+  cwd?: string;
+  stdin?: string;
+  timeoutMs?: number;
+  env?: NodeJS.ProcessEnv;
+  signal?: AbortSignal;
+  killGraceMs?: number;
+  onStdoutLine?: (line: string) => void;
+}
+
+export interface CommandRunResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+}
+
+export interface CommandRunner {
+  run(bin: string, args: readonly string[], opts?: CommandRunOptions): Promise<CommandRunResult>;
+}
+
+const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
+
+const SUBPROCESS_ALLOWED_ENV_KEYS = [
+  'HOME',
+  'USER',
+  'PATH',
+  'XDG_CONFIG_HOME',
+  'XDG_CACHE_HOME',
+  'XDG_DATA_HOME',
+  'XDG_STATE_HOME',
+  'LANG',
+  'LC_ALL',
+  'LC_CTYPE',
+  'TZ',
+  'TMPDIR',
+  'TMP',
+  'TEMP',
+  'LOGNAME',
+  'SHELL',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'NODE_EXTRA_CA_CERTS',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'NO_PROXY',
+  'http_proxy',
+  'https_proxy',
+  'no_proxy',
+] as const;
+
+const SUBPROCESS_WINDOWS_ENV_KEYS = [
+  'SystemRoot',
+  'SYSTEMROOT',
+  'ComSpec',
+  'COMSPEC',
+  'PATHEXT',
+  'USERPROFILE',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'WINDIR',
+  'USERNAME',
+  'HOMEDRIVE',
+  'HOMEPATH',
+] as const;
+
+/**
+ * Builds a minimal allowlisted environment for child processes (git, the-core),
+ * stripping application secrets such as DISCORD_BOT_TOKEN.
+ */
+export function buildSanitizedSubprocessEnv(
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+  extraAllowedKeys: readonly string[] = [],
+): NodeJS.ProcessEnv {
+  const sanitized: NodeJS.ProcessEnv = {};
+  const keys = [
+    ...SUBPROCESS_ALLOWED_ENV_KEYS,
+    ...(process.platform === 'win32' ? SUBPROCESS_WINDOWS_ENV_KEYS : []),
+    ...extraAllowedKeys,
+  ];
+  for (const key of keys) {
+    const val = sourceEnv[key];
+    if (typeof val === 'string' && val !== '') {
+      sanitized[key] = val;
+    }
+  }
+  if (!sanitized.PATH) {
+    const pathEntry = Object.entries(sourceEnv).find(
+      ([k, v]) => k.toLowerCase() === 'path' && typeof v === 'string' && v !== '',
+    );
+    if (pathEntry) {
+      sanitized.PATH = pathEntry[1];
+    }
+  }
+  return sanitized;
+}
+
+function sendSignalToChildTree(
+  child: ReturnType<typeof spawn>,
+  signal: 'SIGTERM' | 'SIGKILL',
+): void {
+  const pid = child.pid;
+  if (pid && process.platform !== 'win32') {
+    try {
+      // Negative PID targets the entire process group created via detached:true.
+      process.kill(-pid, signal);
+      return;
+    } catch {
+      // Fall back to direct child signal if process group already exited.
+    }
+  }
+  try {
+    child.kill(signal);
+  } catch {
+    // Ignore kill race if process already exited.
+  }
+}
+
+function forceKillChildProcess(child: ReturnType<typeof spawn>): void {
+  const pid = child.pid;
+  if (pid && process.platform === 'win32') {
+    try {
+      spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+        timeout: 5_000,
+      });
+    } catch {
+      // Ignore taskkill error if process already exited.
+    }
+    return;
+  }
+  sendSignalToChildTree(child, 'SIGKILL');
+}
+
+function terminateChildProcess(child: ReturnType<typeof spawn>): void {
+  sendSignalToChildTree(child, 'SIGTERM');
+  forceKillChildProcess(child);
+}
+
+export class NativeCommandRunner implements CommandRunner {
+  run(bin: string, args: readonly string[], opts: CommandRunOptions = {}): Promise<CommandRunResult> {
+    if (opts.signal?.aborted) {
+      return Promise.reject(new AdapterError('CANCELLED', `Command aborted before start: ${bin}`));
+    }
+    const timeoutMs = opts.timeoutMs ?? 60_000;
+    const killGraceMs = Number.isFinite(opts.killGraceMs) && (opts.killGraceMs ?? 0) >= 0
+      ? opts.killGraceMs!
+      : 250;
+
+    return new Promise<CommandRunResult>((resolve, reject) => {
+      let settled = false;
+      let timedOut = false;
+      let aborted = false;
+      let killGraceTimer: ReturnType<typeof setTimeout> | null = null;
+      let killFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+      let stdoutBytes = 0;
+      let stderrBytes = 0;
+      let stdoutLineBuffer = '';
+      const stdoutChunks: Buffer[] = [];
+      const stderrChunks: Buffer[] = [];
+
+      const child = spawn(bin, [...args], {
+        cwd: opts.cwd,
+        env: opts.env ?? process.env,
+        detached: process.platform !== 'win32',
+        shell: false,
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+
+      const cleanup = (): void => {
+        clearTimeout(timer);
+        if (killGraceTimer) {
+          clearTimeout(killGraceTimer);
+          killGraceTimer = null;
+        }
+        if (killFallbackTimer) {
+          clearTimeout(killFallbackTimer);
+          killFallbackTimer = null;
+        }
+        if (opts.signal) {
+          opts.signal.removeEventListener('abort', onAbort);
+        }
+      };
+
+      const finishResolve = (result: CommandRunResult): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(result);
+      };
+
+      const finishReject = (err: Error): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+
+      const onAbort = (): void => {
+        if (settled || aborted) return;
+        aborted = true;
+        clearTimeout(timer);
+        sendSignalToChildTree(child, 'SIGTERM');
+        killGraceTimer = setTimeout(() => {
+          if (settled) return;
+          forceKillChildProcess(child);
+          killFallbackTimer = setTimeout(() => {
+            if (settled) return;
+            finishReject(new AdapterError('CANCELLED', `Command aborted by signal: ${bin}`));
+          }, 150);
+          killFallbackTimer.unref?.();
+        }, killGraceMs);
+        killGraceTimer.unref?.();
+      };
+
+      if (opts.signal) {
+        if (opts.signal.aborted) {
+          onAbort();
+        } else {
+          opts.signal.addEventListener('abort', onAbort, { once: true });
+        }
+      }
+
+      const timer = setTimeout(() => {
+        if (settled || aborted) return;
+        timedOut = true;
+        terminateChildProcess(child);
+        finishReject(new AdapterError('TIMEOUT', `Command timed out after ${timeoutMs}ms: ${bin}`));
+      }, timeoutMs);
+      timer.unref?.();
+
+      child.stdout?.on('data', (chunk: Buffer | string) => {
+        if (aborted) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        if (stdoutBytes + buf.length > MAX_OUTPUT_BYTES) {
+          terminateChildProcess(child);
+          finishReject(new AdapterError('CLI_FAILED', `Command stdout exceeded ${MAX_OUTPUT_BYTES} bytes: ${bin}`));
+          return;
+        }
+        stdoutBytes += buf.length;
+        stdoutChunks.push(buf);
+        if (opts.onStdoutLine) {
+          stdoutLineBuffer += buf.toString('utf8');
+          let nlIdx = stdoutLineBuffer.indexOf('\n');
+          while (nlIdx !== -1) {
+            const line = stdoutLineBuffer.slice(0, nlIdx).replace(/\r$/, '');
+            stdoutLineBuffer = stdoutLineBuffer.slice(nlIdx + 1);
+            if (line.trim()) {
+              try {
+                opts.onStdoutLine(line);
+              } catch {
+                // Ignore progress callback failures so subprocess execution continues safely.
+              }
+            }
+            nlIdx = stdoutLineBuffer.indexOf('\n');
+          }
+        }
+      });
+
+      child.stderr?.on('data', (chunk: Buffer | string) => {
+        if (aborted) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        if (stderrBytes + buf.length > MAX_OUTPUT_BYTES) {
+          terminateChildProcess(child);
+          finishReject(new AdapterError('CLI_FAILED', `Command stderr exceeded ${MAX_OUTPUT_BYTES} bytes: ${bin}`));
+          return;
+        }
+        stderrBytes += buf.length;
+        stderrChunks.push(buf);
+      });
+
+      child.on('error', (err) => {
+        if (aborted) {
+          finishReject(new AdapterError('CANCELLED', `Command aborted by signal: ${bin}`));
+          return;
+        }
+        finishReject(new AdapterError('CLI_FAILED', `Failed to spawn ${bin}: ${err.message}`));
+      });
+
+      child.on('close', (code) => {
+        if (timedOut) return;
+        if (aborted) {
+          finishReject(new AdapterError('CANCELLED', `Command aborted by signal: ${bin}`));
+          return;
+        }
+        if (opts.onStdoutLine && stdoutLineBuffer.trim()) {
+          try {
+            opts.onStdoutLine(stdoutLineBuffer.replace(/\r$/, ''));
+          } catch {
+            // Ignore trailing progress callback error.
+          }
+          stdoutLineBuffer = '';
+        }
+        finishResolve({
+          exitCode: typeof code === 'number' ? code : 1,
+          stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+          stderr: Buffer.concat(stderrChunks).toString('utf8'),
+        });
+      });
+
+      if (child.stdin) {
+        child.stdin.on('error', () => {
+          // Ignore EPIPE when child exits before consuming stdin.
+        });
+        if (opts.stdin !== undefined) {
+          child.stdin.write(opts.stdin);
+        }
+        child.stdin.end();
+      }
+    });
+  }
+}
+
+const VALID_STATUSES = new Set(['ok', 'error', 'blocked']);
+const VALID_VERIFY = new Set(['PASS', 'FAIL', 'SKIPPED', 'UNKNOWN']);
+const VALID_ACTION_KINDS = new Set(['read', 'edit', 'create', 'delete', 'command', 'git', 'other']);
+
+function asStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === 'string');
+}
+
+function asActions(value: unknown): WorkerAction[] {
+  if (!Array.isArray(value)) return [];
+  const out: WorkerAction[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const rawKind = typeof rec.kind === 'string' ? rec.kind.toLowerCase() : 'other';
+    const kind = (VALID_ACTION_KINDS.has(rawKind) ? rawKind : 'other') as WorkerActionKind;
+    out.push({
+      kind,
+      ...(typeof rec.target === 'string' ? { target: rec.target } : {}),
+      ...(typeof rec.command === 'string' ? { command: rec.command } : {}),
+      ...(typeof rec.detail === 'string' ? { detail: rec.detail } : {}),
+    });
+  }
+  return out;
+}
+
+function normalizeLessonContentKey(content: string): string {
+  return content
+    .replace(/\r\n/g, '\n')
+    .trim()
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{2,}/g, '\n')
+    .toLowerCase();
+}
+
+function asLessons(...sources: unknown[]): WorkerLessonCandidate[] {
+  const out: WorkerLessonCandidate[] = [];
+  const seenContent = new Set<string>();
+  for (const value of sources) {
+    if (!Array.isArray(value)) continue;
+    for (const item of value) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const rec = item as Record<string, unknown>;
+      const title = typeof rec.title === 'string' ? rec.title.trim() : '';
+      const content = typeof rec.content === 'string' ? rec.content.trim() : '';
+      if (!title || !content) continue;
+      const key = normalizeLessonContentKey(content);
+      if (seenContent.has(key)) continue;
+      seenContent.add(key);
+      const tags = asStringArray(rec.tags).map((t) => t.trim()).filter(Boolean).slice(0, 10);
+      out.push({
+        title: title.slice(0, 160),
+        content: content.slice(0, 2000),
+        ...(tags.length > 0 ? { tags } : {}),
+        ...(typeof rec.verified === 'boolean' ? { verified: rec.verified } : {}),
+      });
+      if (out.length >= 2) return out;
+    }
+  }
+  return out;
+}
+
+function asHabitProposals(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const cleaned = item.replace(/\s+/g, ' ').trim();
+    if (!cleaned) continue;
+    out.push(cleaned.slice(0, 240));
+    if (out.length >= 3) break;
+  }
+  return out;
+}
+
+export function normalizeHandoffObject(obj: unknown, defaultSource: string): WorkerHandoff {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    throw new AdapterError('INVALID_JSON', 'Handoff payload must be a JSON object.');
+  }
+  const rec = obj as Record<string, unknown>;
+  if (typeof rec.summary !== 'string' || !rec.summary.trim()) {
+    throw new AdapterError('INVALID_JSON', 'Handoff payload is missing non-empty string "summary".');
+  }
+
+  const rawStatus = typeof rec.status === 'string' ? rec.status.toLowerCase() : 'ok';
+  const status = (VALID_STATUSES.has(rawStatus) ? rawStatus : 'blocked') as WorkerHandoff['status'];
+
+  const rawVerify = typeof rec.verifyStatus === 'string' ? rec.verifyStatus.toUpperCase() : 'UNKNOWN';
+  const verifyStatus = (VALID_VERIFY.has(rawVerify) ? rawVerify : 'UNKNOWN') as WorkerHandoff['verifyStatus'];
+
+  const lessons = asLessons(rec.lessons, rec.lessonProposals);
+  const habitProposals = asHabitProposals(rec.habitProposals);
+  const reply = typeof rec.reply === 'string' && rec.reply.trim() ? rec.reply.trim() : undefined;
+
+  return {
+    schemaVersion: typeof rec.schemaVersion === 'number' && Number.isInteger(rec.schemaVersion)
+      ? rec.schemaVersion
+      : 1,
+    source: typeof rec.source === 'string' && rec.source.trim() ? rec.source.trim() : defaultSource,
+    status,
+    summary: rec.summary.trim(),
+    ...(reply ? { reply } : {}),
+    touchedFiles: asStringArray(rec.touchedFiles),
+    commands: asStringArray(rec.commands),
+    actions: asActions(rec.actions),
+    ...(lessons.length > 0 ? { lessons } : {}),
+    ...(habitProposals.length > 0 ? { habitProposals } : {}),
+    ...(typeof rec.targetBranch === 'string' && rec.targetBranch.trim()
+      ? { targetBranch: rec.targetBranch.trim() }
+      : {}),
+    verifyStatus,
+    ...(typeof rec.verifySummary === 'string' ? { verifySummary: rec.verifySummary } : {}),
+    ...(typeof rec.done === 'boolean' ? { done: rec.done } : {}),
+    ...(typeof rec.nextStep === 'string' ? { nextStep: rec.nextStep } : {}),
+    raw: obj,
+  };
+}
+
+export function parseHandoffJson(rawText: string, defaultSource: string): WorkerHandoff {
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    throw new AdapterError('INVALID_JSON', `Empty handoff JSON from ${defaultSource}.`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new AdapterError('INVALID_JSON', `Invalid handoff JSON from ${defaultSource}: ${msg}`);
+  }
+  return normalizeHandoffObject(parsed, defaultSource);
+}

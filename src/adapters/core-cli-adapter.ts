@@ -1,0 +1,569 @@
+import { redactSecrets } from '../policy/redact.ts';
+import {
+  AdapterError,
+  NativeCommandRunner,
+  buildSanitizedSubprocessEnv,
+  type CommandRunner,
+  type WorkerAdapter,
+  type WorkerExecutionResult,
+  type WorkerHandoff,
+  type WorkerTaskInput,
+} from './types.ts';
+
+export interface CoreCooldownReader {
+  getActiveCooldownGroups(nowMs?: number): readonly { groupId: string }[];
+}
+
+export interface CoreCliAdapterOptions {
+  bin?: string;
+  coreEntryPath: string;
+  coreRootDir?: string;
+  runner?: CommandRunner;
+  timeoutMs?: number;
+  cooldownStore?: CoreCooldownReader;
+}
+
+export interface CoreRouteOptions {
+  configPath?: string;
+  breakerDbPath?: string;
+  excludeGroups?: readonly string[];
+  nowMs?: number;
+}
+
+export interface CoreLearningRecordInput {
+  title: string;
+  content: string;
+  tags?: readonly string[];
+  verified?: boolean;
+  id?: string;
+  source?: string;
+  rootDir?: string;
+}
+
+export interface CoreLearningRecordResponse extends Record<string, unknown> {
+  ok?: boolean;
+  saved?: boolean;
+  status?: 'created' | 'updated' | 'duplicate' | 'skipped';
+  contentHash?: string;
+  entry?: {
+    id?: string;
+    title?: string;
+    tags?: string[];
+    verified?: boolean;
+  };
+  duplicateOf?: {
+    id?: string;
+    title?: string;
+  };
+  reason?: string;
+}
+
+export interface CoreHandoffRequest {
+  rootDir?: string;
+  tier?: 'fast' | 'low' | 'medium' | 'high';
+  query?: string;
+  limit?: number;
+  configPath?: string;
+}
+
+export interface CoreHandoffResponse {
+  ok: true;
+  generatedAt: string;
+  projectRoot: string;
+  git: { branch: string; headShort: string; dirtyCount: number; clean: boolean } | null;
+  routing: {
+    configPath: string;
+    schemaVersion: number;
+    configVersion: number;
+    decision: {
+      effectiveTier: string;
+      groupId: string;
+      modelId: string;
+      provider: string;
+      reason?: string;
+    };
+  };
+  memory: { totalCount: number; query: string; strategy: string; hits: unknown[] };
+  skills: { loadedCount: number; blockedCount: number; loaded: unknown[] };
+  compactText: string;
+}
+
+export type CoreSkillCandidateStatus = 'pending' | 'approved' | 'rejected';
+
+export interface CoreSkillCandidateChecklist {
+  passed: boolean;
+  charCount?: number;
+  issues?: string[];
+  [key: string]: unknown;
+}
+
+export interface CoreSkillCandidateImpactSignals {
+  charCount: number;
+  hardcodedPaths: string[];
+  hostOrPortRefs: string[];
+  projectSpecificScore: number;
+  warnings: string[];
+}
+
+export interface CoreSkillCandidate {
+  slug: string;
+  title: string;
+  topicTag: string;
+  tags: string[];
+  description: string;
+  lang?: 'vi' | 'en';
+  status: CoreSkillCandidateStatus;
+  fingerprint: string;
+  sourceLessonIds: string[];
+  lessonCount: number;
+  checklist: CoreSkillCandidateChecklist;
+  impactSignals?: CoreSkillCandidateImpactSignals;
+  skillPath?: string;
+  metaPath?: string;
+  createdAt?: string;
+  updatedAt?: string;
+  decidedAt?: string;
+  decidedBy?: string;
+  decisionNote?: string;
+  installedPath?: string;
+  skillMarkdown?: string;
+}
+
+export interface CoreSkillProposeOptions {
+  tag?: string;
+  lessonIds?: readonly string[];
+  slug?: string;
+  minLessons?: number;
+  lang?: 'vi' | 'en';
+  dryRun?: boolean;
+  force?: boolean;
+  includeContent?: boolean;
+  rootDir?: string;
+}
+
+export interface CoreSkillProposeResponse {
+  ok: true;
+  dryRun: boolean;
+  evaluatedLessons: number;
+  created: CoreSkillCandidate[];
+  updated: CoreSkillCandidate[];
+  unchanged: CoreSkillCandidate[];
+  skipped: Array<{
+    slug: string;
+    topicTag: string;
+    sourceLessonIds: string[];
+    fingerprint: string;
+    status: CoreSkillCandidateStatus;
+    reason: string;
+  }>;
+  candidates: CoreSkillCandidate[];
+}
+
+export interface CoreSkillCandidatesResponse {
+  ok: true;
+  count: number;
+  candidates: CoreSkillCandidate[];
+}
+
+export interface CoreSkillDecisionResponse {
+  ok: true;
+  slug: string;
+  previousStatus: CoreSkillCandidateStatus;
+  status: CoreSkillCandidateStatus;
+  candidate: CoreSkillCandidate;
+  promotedLessonIds: string[];
+  alreadyPromotedLessonIds: string[];
+  missingLessonIds: string[];
+}
+
+export interface CoreRadarSafetyReport {
+  passed: boolean;
+  injectionFlags: string[];
+  secretFlags: string[];
+  warnings: string[];
+}
+
+export interface CoreRadarItem {
+  repoFullName: string;
+  htmlUrl: string;
+  description: string;
+  stars: number;
+  forks: number;
+  language: string | null;
+  license: string | null;
+  topics: string[];
+  pushedAt: string | null;
+  matchedProfiles: string[];
+  score: number;
+  signals: string[];
+  whyItMatters: string;
+  learnings: string[];
+  suggestedSkillSlug: string;
+  fingerprint: string;
+  safety: CoreRadarSafetyReport;
+}
+
+export interface CoreRadarScanOptions {
+  rootDir?: string;
+  configPath?: string;
+  topicIds?: readonly string[];
+  windowDays?: number;
+  limit?: number;
+  minStars?: number;
+  lang?: 'vi' | 'en';
+  fetchReadme?: boolean;
+  includeSeen?: boolean;
+  dryRun?: boolean;
+  noState?: boolean;
+  fixturePath?: string;
+}
+
+export interface CoreRadarScanResponse {
+  ok: true;
+  readOnly: true;
+  source: 'github' | 'fixture';
+  scannedAt: string;
+  configPath: string;
+  windowDays: number;
+  minStars: number;
+  limit: number;
+  lang: 'vi' | 'en';
+  profilesScanned: string[];
+  dryRun: boolean;
+  stateUpdated: boolean;
+  candidatesEvaluated: number;
+  skippedSeenCount: number;
+  skippedExcludedCount: number;
+  items: CoreRadarItem[];
+  warnings: string[];
+}
+
+/**
+ * Calls the-core strictly via its CLI `--json` interface.
+ * Never imports internal modules from the-core.
+ */
+export class CoreCliAdapter implements WorkerAdapter {
+  readonly name = 'the-core-cli';
+  private readonly bin: string;
+  private readonly coreEntryPath: string;
+  private readonly coreRootDir?: string;
+  private readonly runner: CommandRunner;
+  private readonly timeoutMs: number;
+  private readonly cooldownStore?: CoreCooldownReader;
+
+  constructor(options: CoreCliAdapterOptions) {
+    if (!options.coreEntryPath || !options.coreEntryPath.trim()) {
+      throw new AdapterError('MISSING_CONFIG', 'CoreCliAdapter requires coreEntryPath.');
+    }
+    this.bin = options.bin ?? 'node';
+    this.coreEntryPath = options.coreEntryPath.trim();
+    this.coreRootDir = options.coreRootDir;
+    this.runner = options.runner ?? new NativeCommandRunner();
+    this.timeoutMs = options.timeoutMs ?? 30_000;
+    this.cooldownStore = options.cooldownStore;
+  }
+
+  async validateConfig(configPath?: string): Promise<Record<string, unknown>> {
+    const args = [this.coreEntryPath, 'config', 'validate'];
+    if (configPath) args.push('--config', configPath);
+    args.push('--json');
+    return this.runJsonObject(args);
+  }
+
+  async route(
+    tier: 'fast' | 'low' | 'medium' | 'high',
+    configOrOptions?: string | CoreRouteOptions,
+  ): Promise<Record<string, unknown>> {
+    const opts: CoreRouteOptions =
+      typeof configOrOptions === 'string'
+        ? { configPath: configOrOptions }
+        : (configOrOptions ?? {});
+    const args = [this.coreEntryPath, 'route', tier];
+    if (opts.configPath) args.push('--config', opts.configPath);
+    if (opts.breakerDbPath) args.push('--breaker-db', opts.breakerDbPath);
+
+    const excluded = this.collectExcludedGroups(opts);
+    if (excluded.length > 0) {
+      args.push('--exclude-groups', excluded.join(','));
+    }
+
+    args.push('--json');
+    return this.runJsonObject(args);
+  }
+
+  async routeAuto(
+    prompt: string,
+    configOrOptions?: string | CoreRouteOptions,
+  ): Promise<Record<string, unknown>> {
+    if (!prompt || !prompt.trim()) {
+      throw new AdapterError('INVALID_INPUT', 'CoreCliAdapter.routeAuto requires a non-empty prompt.');
+    }
+    const opts: CoreRouteOptions =
+      typeof configOrOptions === 'string'
+        ? { configPath: configOrOptions }
+        : (configOrOptions ?? {});
+    const args = [this.coreEntryPath, 'route', 'auto', '--stdin'];
+    if (opts.configPath) args.push('--config', opts.configPath);
+    if (opts.breakerDbPath) args.push('--breaker-db', opts.breakerDbPath);
+
+    const excluded = this.collectExcludedGroups(opts);
+    if (excluded.length > 0) {
+      args.push('--exclude-groups', excluded.join(','));
+    }
+
+    args.push('--json');
+    return this.runJsonObject(args, prompt);
+  }
+
+  private collectExcludedGroups(opts: CoreRouteOptions): string[] {
+    const excluded = new Set<string>();
+    const activeCooldowns = this.cooldownStore?.getActiveCooldownGroups(opts.nowMs) ?? [];
+    for (const item of activeCooldowns) {
+      const id = item.groupId?.trim();
+      if (id) excluded.add(id);
+    }
+    for (const raw of opts.excludeGroups ?? []) {
+      const id = raw.trim();
+      if (id) excluded.add(id);
+    }
+    return [...excluded];
+  }
+
+  async recordLearning(input: CoreLearningRecordInput): Promise<CoreLearningRecordResponse> {
+    const title = input.title.trim();
+    const content = input.content.trim();
+    if (!title || !content) {
+      throw new AdapterError('INVALID_INPUT', 'CoreCliAdapter.recordLearning requires title and content.');
+    }
+    const args = [this.coreEntryPath, 'learning', 'record'];
+    if (title.startsWith('--')) {
+      args.push(`--title=${title}`);
+    } else {
+      args.push('--title', title);
+    }
+    if (content.startsWith('--')) {
+      args.push(`--content=${content}`);
+    } else {
+      args.push('--content', content);
+    }
+    const tags = (input.tags ?? []).map((t) => t.trim()).filter(Boolean);
+    if (tags.length > 0) args.push('--tags', tags.join(','));
+    if (input.verified) args.push('--verified');
+    if (input.id?.trim()) args.push('--id', input.id.trim());
+    if (input.source?.trim()) args.push('--source', input.source.trim());
+    const rootDir = input.rootDir ?? this.coreRootDir;
+    if (rootDir) args.push('--root', rootDir);
+    args.push('--json');
+    return (await this.runJsonObject(args)) as CoreLearningRecordResponse;
+  }
+
+  async proposeSkillCandidates(
+    opts: CoreSkillProposeOptions = {},
+  ): Promise<CoreSkillProposeResponse> {
+    const args = [this.coreEntryPath, 'skills', 'propose'];
+    const rootDir = opts.rootDir ?? this.coreRootDir;
+    if (rootDir) args.push('--root', rootDir);
+    if (opts.tag?.trim()) args.push('--tag', opts.tag.trim());
+    if (opts.lessonIds && opts.lessonIds.length > 0) {
+      args.push('--lesson', opts.lessonIds.map((id) => id.trim()).filter(Boolean).join(','));
+    }
+    if (opts.slug?.trim()) args.push('--slug', opts.slug.trim());
+    if (opts.minLessons !== undefined) args.push('--min-lessons', String(opts.minLessons));
+    if (opts.lang) args.push('--lang', opts.lang);
+    if (opts.dryRun) args.push('--dry-run');
+    if (opts.force) args.push('--force');
+    if (opts.includeContent) args.push('--include-content');
+    args.push('--json');
+    return (await this.runJsonObject(args)) as unknown as CoreSkillProposeResponse;
+  }
+
+  async listSkillCandidates(
+    opts: {
+      status?: CoreSkillCandidateStatus | 'all';
+      slug?: string;
+      includeContent?: boolean;
+      rootDir?: string;
+    } = {},
+  ): Promise<CoreSkillCandidatesResponse> {
+    const args = [this.coreEntryPath, 'skills', 'candidates'];
+    const rootDir = opts.rootDir ?? this.coreRootDir;
+    if (rootDir) args.push('--root', rootDir);
+    if (opts.status) args.push('--status', opts.status);
+    if (opts.slug?.trim()) args.push('--slug', opts.slug.trim());
+    if (opts.includeContent) args.push('--include-content');
+    args.push('--json');
+    return (await this.runJsonObject(args)) as unknown as CoreSkillCandidatesResponse;
+  }
+
+  async approveSkillCandidate(input: {
+    slug: string;
+    by?: string;
+    installedPath?: string;
+    note?: string;
+    rootDir?: string;
+  }): Promise<CoreSkillDecisionResponse> {
+    const slug = input.slug.trim();
+    if (!slug) {
+      throw new AdapterError('INVALID_INPUT', 'CoreCliAdapter.approveSkillCandidate requires slug.');
+    }
+    const args = [this.coreEntryPath, 'skills', 'approve', slug];
+    const rootDir = input.rootDir ?? this.coreRootDir;
+    if (rootDir) args.push('--root', rootDir);
+    if (input.by?.trim()) args.push('--by', input.by.trim());
+    if (input.installedPath?.trim()) args.push('--installed-path', input.installedPath.trim());
+    if (input.note?.trim()) args.push('--note', input.note.trim());
+    args.push('--json');
+    return (await this.runJsonObject(args)) as unknown as CoreSkillDecisionResponse;
+  }
+
+  async rejectSkillCandidate(input: {
+    slug: string;
+    by?: string;
+    note?: string;
+    rootDir?: string;
+  }): Promise<CoreSkillDecisionResponse> {
+    const slug = input.slug.trim();
+    if (!slug) {
+      throw new AdapterError('INVALID_INPUT', 'CoreCliAdapter.rejectSkillCandidate requires slug.');
+    }
+    const args = [this.coreEntryPath, 'skills', 'reject', slug];
+    const rootDir = input.rootDir ?? this.coreRootDir;
+    if (rootDir) args.push('--root', rootDir);
+    if (input.by?.trim()) args.push('--by', input.by.trim());
+    if (input.note?.trim()) args.push('--note', input.note.trim());
+    args.push('--json');
+    return (await this.runJsonObject(args)) as unknown as CoreSkillDecisionResponse;
+  }
+
+  async scanHotRepos(opts: CoreRadarScanOptions = {}): Promise<CoreRadarScanResponse> {
+    const args = [this.coreEntryPath, 'radar', 'scan'];
+    const rootDir = opts.rootDir ?? this.coreRootDir;
+    if (rootDir) args.push('--root', rootDir);
+    if (opts.configPath?.trim()) args.push('--config', opts.configPath.trim());
+    if (opts.topicIds && opts.topicIds.length > 0) {
+      const cleaned = opts.topicIds.map((t) => t.trim()).filter(Boolean);
+      if (cleaned.length > 0) args.push('--topic', cleaned.join(','));
+    }
+    if (opts.windowDays !== undefined) args.push('--days', String(opts.windowDays));
+    if (opts.limit !== undefined) args.push('--limit', String(opts.limit));
+    if (opts.minStars !== undefined) args.push('--min-stars', String(opts.minStars));
+    if (opts.lang) args.push('--lang', opts.lang);
+    if (opts.fetchReadme === false) args.push('--no-readme');
+    if (opts.includeSeen) args.push('--include-seen');
+    if (opts.dryRun) args.push('--dry-run');
+    if (opts.noState) args.push('--no-state');
+    if (opts.fixturePath?.trim()) args.push('--fixture', opts.fixturePath.trim());
+    args.push('--json');
+
+    const payload = await this.runJsonObject(args, undefined, Math.max(this.timeoutMs, 60_000));
+    if (payload.ok !== true || !Array.isArray(payload.items)) {
+      const errObj = payload.error as { message?: string } | undefined;
+      throw new AdapterError(
+        'INVALID_JSON',
+        `the-core radar scan returned invalid response: ${errObj?.message ?? 'missing ok=true or items[]'}`,
+      );
+    }
+    return payload as unknown as CoreRadarScanResponse;
+  }
+
+  async fetchHandoff(req: CoreHandoffRequest = {}): Promise<CoreHandoffResponse> {
+    const args = [this.coreEntryPath, 'handoff'];
+    const rootDir = req.rootDir ?? this.coreRootDir;
+    if (rootDir) args.push('--root', rootDir);
+    if (req.configPath) args.push('--config', req.configPath);
+    if (req.tier) args.push('--tier', req.tier);
+    if (req.query) args.push('--query', req.query);
+    if (req.limit !== undefined) args.push('--limit', String(req.limit));
+    args.push('--json');
+
+    const payload = await this.runJsonObject(args);
+    if (payload.ok !== true) {
+      const errObj = payload.error as { message?: string } | undefined;
+      throw new AdapterError(
+        'CLI_FAILED',
+        `the-core handoff returned ok=false: ${errObj?.message ?? 'unknown error'}`,
+      );
+    }
+    if (typeof payload.compactText !== 'string' || !payload.routing || typeof payload.routing !== 'object') {
+      throw new AdapterError(
+        'INVALID_JSON',
+        'the-core handoff JSON missing compactText or routing object.',
+      );
+    }
+    return payload as unknown as CoreHandoffResponse;
+  }
+
+  async execute(task: WorkerTaskInput): Promise<WorkerExecutionResult> {
+    const start = Date.now();
+    const payload = await this.fetchHandoff({
+      rootDir: task.cwd ?? this.coreRootDir,
+      tier: task.tier ?? 'medium',
+      query: task.prompt,
+    });
+    const decision = payload.routing.decision;
+    const summaryLine = payload.compactText.trim()
+      || `Core handoff branch=${payload.git?.branch ?? 'unknown'} tier=${decision.effectiveTier} group=${decision.groupId}`;
+
+    const handoff: WorkerHandoff = {
+      schemaVersion: 1,
+      source: this.name,
+      status: 'ok',
+      summary: summaryLine,
+      touchedFiles: [],
+      commands: [],
+      actions: [{ kind: 'read', detail: `the-core handoff (${decision.effectiveTier}/${decision.groupId})` }],
+      ...(payload.git?.branch ? { targetBranch: payload.git.branch } : {}),
+      verifyStatus: 'PASS',
+      verifySummary: `routing=${decision.groupId}/${decision.modelId} skills=${payload.skills.loadedCount} blocked=${payload.skills.blockedCount}`,
+      done: true,
+      raw: payload,
+    };
+
+    return {
+      adapter: this.name,
+      handoff,
+      exitCode: 0,
+      durationMs: Date.now() - start,
+    };
+  }
+
+  private async runJsonObject(
+    args: readonly string[],
+    stdin?: string,
+    timeoutOverrideMs?: number,
+  ): Promise<Record<string, unknown>> {
+    const result = await this.runner.run(this.bin, args, {
+      timeoutMs: timeoutOverrideMs ?? this.timeoutMs,
+      cwd: this.coreRootDir,
+      env: buildSanitizedSubprocessEnv(process.env, ['THE_CORE_SKILL_ALLOWED_DIRS', 'GITHUB_TOKEN']),
+      ...(stdin !== undefined ? { stdin } : {}),
+    });
+
+    if (result.exitCode !== 0) {
+      const detail = redactSecrets((result.stderr || result.stdout || '').trim().slice(0, 400));
+      throw new AdapterError(
+        'CLI_FAILED',
+        `the-core exited with code ${result.exitCode}${detail ? `: ${detail}` : ''}`,
+        result.exitCode,
+      );
+    }
+
+    const raw = result.stdout.trim();
+    if (!raw) {
+      throw new AdapterError('INVALID_JSON', 'the-core returned empty stdout for --json command.');
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new AdapterError('INVALID_JSON', `Failed to parse the-core JSON output: ${msg}`);
+    }
+
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new AdapterError('INVALID_JSON', 'the-core JSON output must be an object.');
+    }
+    return parsed as Record<string, unknown>;
+  }
+}

@@ -1,0 +1,36 @@
+[Unit]
+Description=the Assistant (zero-dependency Node.js 24 orchestrator with outbound Discord HITL)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=the-assistant
+Group=the-assistant
+WorkingDirectory=/opt/the-assistant
+# Load secrets from outside the git repository (chmod 600 root:the-assistant)
+EnvironmentFile=/etc/the-assistant/the-assistant.env
+# Provide writable HOME/XDG directories for CLI auth/cache while ProtectHome=true
+StateDirectory=the-assistant
+StateDirectoryMode=0750
+Environment=HOME=/var/lib/the-assistant
+Environment=XDG_CONFIG_HOME=/var/lib/the-assistant/.config
+Environment=XDG_CACHE_HOME=/var/lib/the-assistant/.cache
+Environment=AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true
+Environment=AGY_CLI_DISABLE_AUTO_UPDATE=true
+ExecStart=/usr/bin/node /opt/the-assistant/bin/the-assistant.ts start
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+# Hardening (least privilege, no public listening ports)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/the-assistant /opt/workspaces
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
