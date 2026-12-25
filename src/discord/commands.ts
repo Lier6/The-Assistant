@@ -798,10 +798,10 @@ export const SLASH_COMMAND_DEFINITIONS: readonly DiscordSlashCommandDefinition[]
     options: [
       {
         name: 'action',
-        description: 'Personal MEMORY.md operation.',
-        description_localizations: { vi: 'Thao tác trên sổ tay MEMORY.md.' },
+        description: 'Personal MEMORY.md operation (default: view).',
+        description_localizations: { vi: 'Thao tác trên sổ tay MEMORY.md (mặc định: view).' },
         type: 3,
-        required: true,
+        required: false,
         choices: [
           { name: 'view — View all personal notes', name_localizations: { vi: 'view — Xem toàn bộ ghi chú MEMORY.md' }, value: 'view' },
           { name: 'add — Append a new note', name_localizations: { vi: 'add — Thêm ghi chú mới' }, value: 'add' },
@@ -892,10 +892,10 @@ export const SLASH_COMMAND_DEFINITIONS: readonly DiscordSlashCommandDefinition[]
     options: [
       {
         name: 'action',
-        description: 'USER.md operation or proposal review action.',
-        description_localizations: { vi: 'Thao tác quản lý hồ sơ USER.md hoặc duyệt đề xuất.' },
+        description: 'USER.md operation or proposal review (default: view).',
+        description_localizations: { vi: 'Thao tác hồ sơ USER.md hoặc duyệt đề xuất (mặc định: view).' },
         type: 3,
-        required: true,
+        required: false,
         choices: [
           { name: 'view — View protected USER.md', name_localizations: { vi: 'view — Xem nội dung USER.md hiện tại' }, value: 'view' },
           { name: 'proposals — List staged habit proposals', name_localizations: { vi: 'proposals — Xem các thói quen đang chờ duyệt' }, value: 'proposals' },
@@ -934,10 +934,10 @@ export const SLASH_COMMAND_DEFINITIONS: readonly DiscordSlashCommandDefinition[]
     options: [
       {
         name: 'action',
-        description: 'Radar action to perform.',
-        description_localizations: { vi: 'Hành động Radar cần thực hiện.' },
+        description: 'Radar action to perform (default: status).',
+        description_localizations: { vi: 'Hành động Radar cần thực hiện (mặc định: status).' },
         type: 3,
-        required: true,
+        required: false,
         choices: [
           { name: 'scan — Scan GitHub profiles now', name_localizations: { vi: 'scan — Quét repo mới trên GitHub ngay' }, value: 'scan' },
           { name: 'list — List active radar proposals', name_localizations: { vi: 'list — Xem danh sách đề xuất repo hiện có' }, value: 'list' },

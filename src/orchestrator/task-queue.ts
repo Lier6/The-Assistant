@@ -1311,6 +1311,40 @@ export class SingleFlightTaskQueue {
     };
   }
 
+  private summarizePendingProposals(
+    proposals: ProposalRecord[],
+    opts: { excludeKind?: string } = {},
+  ): { total: number; detail: string; commands: string[]; formatted: string } {
+    const labelMap: Record<string, string> = {
+      skill_candidate: 'skill',
+      user_habit: 'habit',
+      hot_repo: 'radar',
+    };
+    const commandMap: Record<string, string> = {
+      skill_candidate: '/skills action:candidates',
+      user_habit: '/user action:proposals',
+      hot_repo: '/radar action:list',
+    };
+    const counts = new Map<string, number>();
+    let total = 0;
+    for (const p of proposals) {
+      if (opts.excludeKind && p.kind === opts.excludeKind) continue;
+      counts.set(p.kind, (counts.get(p.kind) ?? 0) + 1);
+      total += 1;
+    }
+    const entries = [...counts.entries()];
+    const detail = entries
+      .map(([kind, count]) => `${labelMap[kind] ?? kind}=${count}`)
+      .join(', ');
+    const commands = entries
+      .map(([kind]) => commandMap[kind])
+      .filter((cmd): cmd is string => Boolean(cmd));
+    const formatted = commands.length > 0
+      ? `${detail} (${commands.map((c) => `\`${c}\``).join(', ')})`
+      : detail;
+    return { total, detail, commands, formatted };
+  }
+
   formatStatusSummary(): string {
     const paused = this.store.getDaemonPaused();
     const runningTask = this.store.getRunningTask();
@@ -1325,12 +1359,17 @@ export class SingleFlightTaskQueue {
           .map((c) => `${c.groupId} (${c.reason} until ${new Date(c.cooldownUntilMs).toISOString()})`)
           .join(', ');
 
+    const propSummary = this.summarizePendingProposals(pendingProposals);
+    const proposalLine = pendingProposals.length === 0
+      ? 'Pending proposals: 0 (non-blocking)'
+      : `Pending proposals: ${pendingProposals.length} (non-blocking) — ${propSummary.formatted}`;
+
     const lines = [
       `Daemon state: **${paused ? 'PAUSED' : 'RUNNING'}**`,
       `Running task: ${runningTask ? `\`${runningTask.id}\` (run=\`${runningTask.runId ?? 'starting'}\`)` : 'none'}`,
       `Queued tasks: ${counts.queued} (waiting_hitl=${counts.waiting_hitl}, completed=${counts.completed}, failed=${counts.failed}, cancelled=${counts.cancelled})`,
       `Open HITL cards: ${pendingHitl.length}`,
-      `Pending proposals: ${pendingProposals.length} (non-blocking)`,
+      proposalLine,
       `Active cooldowns: ${cooldownText}`,
     ];
     return redactSecrets(lines.join('\n'));
@@ -1941,9 +1980,18 @@ export class SingleFlightTaskQueue {
           geminiConfigDir: this.contextOptions?.geminiConfigDir,
         });
         const pendingCount = this.store.listProposals({ status: 'pending', kind: 'skill_candidate', limit: 200 }).length;
-        const pendingSuffix = pendingCount > 0
-          ? `\nĐề xuất skill đang chờ: **${pendingCount}** (\`/skills action:candidates\`)`
-          : '';
+        let pendingSuffix = '';
+        if (pendingCount > 0) {
+          pendingSuffix = `\nĐề xuất skill đang chờ: **${pendingCount}** (\`/skills action:candidates\`)`;
+        } else {
+          const other = this.summarizePendingProposals(
+            this.store.listProposals({ status: 'pending', limit: 200 }),
+            { excludeKind: 'skill_candidate' },
+          );
+          if (other.total > 0) {
+            pendingSuffix = `\nĐề xuất loại khác đang chờ (**${other.total}**): ${other.formatted}`;
+          }
+        }
         if (skills.length === 0) {
           return {
             content: `Dynamic Skills Hub đang trống (đã quét \`~/.the-assistant/skills\`, \`~/.gemini/config/skills\`, và các plugin đang bật).${pendingSuffix}`,
@@ -1990,9 +2038,13 @@ export class SingleFlightTaskQueue {
           });
 
           if (staged.stagedCount === 0 && staged.dedupedCount === 0) {
+            const allPending = this.store.listProposals({ status: 'pending', limit: 200 });
+            const pendingNote = allPending.length > 0
+              ? `\nHiện có **${allPending.length}** đề xuất đang chờ: ${this.summarizePendingProposals(allPending).formatted}`
+              : '';
             return {
               content: redactSecrets(
-                `Chưa có đề xuất skill mới (đã xét=${staged.evaluatedLessons}, bỏ qua=${staged.skippedCount}${target ? `, tag=\`${target}\`` : ''}).`,
+                `Chưa có đề xuất skill mới (đã xét=${staged.evaluatedLessons}, bỏ qua=${staged.skippedCount}${target ? `, tag=\`${target}\`` : ''}).${pendingNote}`,
               ),
               ephemeral: true,
             };
@@ -2020,13 +2072,23 @@ export class SingleFlightTaskQueue {
       }
 
       if (action === 'candidates') {
-        const pending = this.store.listProposals({ status: 'pending', kind: 'skill_candidate', limit: 20 });
-        if (pending.length === 0) {
+        const allPendingSkills = this.store.listProposals({ status: 'pending', kind: 'skill_candidate', limit: 200 });
+        if (allPendingSkills.length === 0) {
+          const other = this.summarizePendingProposals(
+            this.store.listProposals({ status: 'pending', limit: 200 }),
+            { excludeKind: 'skill_candidate' },
+          );
+          const otherNote = other.total > 0
+            ? `\nĐề xuất loại khác đang chờ (**${other.total}**): ${other.formatted}`
+            : '';
           return {
-            content: 'Hiện không có đề xuất `skill_candidate` nào đang chờ.',
+            content: redactSecrets(
+              `Hiện không có đề xuất \`skill_candidate\` nào đang chờ.${otherNote}\nDùng \`/skills action:propose\` để quét thêm đề xuất skill mới.`,
+            ),
             ephemeral: true,
           };
         }
+        const pending = allPendingSkills.slice(0, 20);
         const lines = pending.map((p) => {
           const payload = p.payload as {
             slug?: unknown;
@@ -2042,8 +2104,10 @@ export class SingleFlightTaskQueue {
             ?? (payload?.staticImpact ? `tĩnh: ${payload.staticImpact.recommendationLabelVi}` : 'chưa thẩm định');
           return `- \`${p.id}\` **${slug}** (bài học=${lessonCount}, an toàn=${checklistLabel}, gợi ý=${rec})`;
         });
+        const more = allPendingSkills.length > 20 ? `\n... (+${allPendingSkills.length - 20} đề xuất khác)` : '';
+        const hint = '\nGợi ý: `/skills action:preview target:<mã>` • `/skills action:review target:<mã>` • `/skills action:approve target:<mã>`';
         return {
-          content: redactSecrets(`**Đề xuất skill đang chờ** (${pending.length}, không chặn task)\n${lines.join('\n')}`),
+          content: redactSecrets(`**Đề xuất skill đang chờ** (${allPendingSkills.length}, không chặn task)\n${lines.join('\n')}${more}${hint}`),
           ephemeral: true,
         };
       }
@@ -2528,7 +2592,7 @@ export class SingleFlightTaskQueue {
     }
 
     if (event.commandName === 'user') {
-      const action = (event.options.action ?? '').trim().toLowerCase();
+      const action = (event.options.action ?? 'view').trim().toLowerCase() || 'view';
       const match = (event.options.match ?? '').trim();
       const text = event.options.text ?? '';
       const userPath = this.contextOptions?.userProfilePath;
@@ -2536,17 +2600,18 @@ export class SingleFlightTaskQueue {
       try {
         if (action === 'view') {
           const snapshot = loadUserProfile(userPath);
-          const pendingCount = this.store.listProposals({ status: 'pending', kind: 'user_habit' }).length;
+          const pendingCount = this.store.listProposals({ status: 'pending', kind: 'user_habit', limit: 200 }).length;
+          const pendingHint = pendingCount > 0 ? ' (`/user action:proposals`)' : '';
           if (!snapshot || snapshot.entries.length === 0) {
             return {
-              content: `USER.md is empty (0/${MAX_USER_PROFILE_CHARS} chars). Pending habit proposals: ${pendingCount}.`,
+              content: `USER.md is empty (0/${MAX_USER_PROFILE_CHARS} chars). Pending habit proposals: ${pendingCount}${pendingHint}.`,
               ephemeral: true,
             };
           }
           const body = snapshot.entries.map((e) => `- ${e}`).join('\n');
           return {
             content: redactSecrets(
-              `**USER.md** (${snapshot.charCount}/${snapshot.maxChars} chars, pending proposals=${pendingCount})\n${body}`,
+              `**USER.md** (${snapshot.charCount}/${snapshot.maxChars} chars, pending proposals=${pendingCount}${pendingHint})\n${body}`,
             ),
             ephemeral: true,
           };
@@ -2594,13 +2659,23 @@ export class SingleFlightTaskQueue {
         }
 
         if (action === 'proposals') {
-          const pending = this.store.listProposals({ status: 'pending', kind: 'user_habit', limit: 20 });
-          if (pending.length === 0) {
-            return { content: 'No pending `user_habit` proposals.', ephemeral: true };
+          const allPending = this.store.listProposals({ status: 'pending', kind: 'user_habit', limit: 200 });
+          if (allPending.length === 0) {
+            const other = this.summarizePendingProposals(
+              this.store.listProposals({ status: 'pending', limit: 200 }),
+              { excludeKind: 'user_habit' },
+            );
+            const otherNote = other.total > 0
+              ? `\nĐề xuất loại khác đang chờ (**${other.total}**): ${other.formatted}`
+              : '';
+            return { content: redactSecrets(`No pending \`user_habit\` proposals.${otherNote}`), ephemeral: true };
           }
+          const pending = allPending.slice(0, 20);
           const lines = pending.map((p) => `- \`${p.id}\`: ${p.title} _(source: ${p.source})_`);
+          const more = allPending.length > 20 ? `\n... (+${allPending.length - 20} mục khác)` : '';
+          const hint = '\nDuyệt: `/user action:approve match:<mã>` • Từ chối: `/user action:reject match:<mã>`';
           return {
-            content: redactSecrets(`**Pending USER.md Habit Proposals** (${pending.length})\n${lines.join('\n')}`),
+            content: redactSecrets(`**Pending USER.md Habit Proposals** (${allPending.length})\n${lines.join('\n')}${more}${hint}`),
             ephemeral: true,
           };
         }
@@ -2663,7 +2738,7 @@ export class SingleFlightTaskQueue {
     }
 
     if (event.commandName === 'memory') {
-      const action = (event.options.action ?? '').trim().toLowerCase();
+      const action = (event.options.action ?? 'view').trim().toLowerCase() || 'view';
       const match = (event.options.match ?? '').trim();
       const text = event.options.text ?? '';
       const memoryPath = this.contextOptions?.personalMemoryPath;
@@ -2765,16 +2840,17 @@ export class SingleFlightTaskQueue {
     }
 
     if (event.commandName === 'radar') {
-      const action = (event.options.action ?? '').trim().toLowerCase();
+      const action = (event.options.action ?? 'status').trim().toLowerCase() || 'status';
       try {
         if (action === 'status') {
           const cfg = this.radarOptions;
           const lastScanMs = this.store.getRadarLastScanMs();
           const forumId = this.resolvedRadarForumId ?? this.store.getRadarForumChannelId() ?? cfg?.forumChannelId ?? null;
-          const pending = this.store.listProposals({ status: 'pending', kind: 'hot_repo', limit: 100 });
+          const pending = this.store.listProposals({ status: 'pending', kind: 'hot_repo', limit: 200 });
           const nextDueText = cfg?.enabled && lastScanMs > 0
             ? new Date(lastScanMs + cfg.intervalMs).toISOString()
             : (cfg?.enabled ? 'ngay lượt tick kế tiếp' : 'đang tắt (opt-in)');
+          const pendingHint = pending.length > 0 ? ' (`/radar action:list`)' : '';
           return {
             content: [
               `📡 **Hot-Repo Radar**`,
@@ -2782,16 +2858,24 @@ export class SingleFlightTaskQueue {
               `• Lần quét gần nhất: ${lastScanMs > 0 ? new Date(lastScanMs).toISOString() : 'chưa có'}`,
               `• Lượt kế tiếp: ${nextDueText}`,
               `• Forum radar: ${forumId ? `<#${forumId}> (\`${forumId}\`)` : `chưa tạo (tên mặc định: \`${cfg?.forumName ?? 'radar'}\`)`}`,
-              `• Đề xuất đang chờ duyệt: **${pending.length}**`,
+              `• Đề xuất đang chờ duyệt: **${pending.length}**${pendingHint}`,
             ].join('\n'),
           };
         }
 
         if (action === 'list') {
-          const pending = this.store.listProposals({ status: 'pending', kind: 'hot_repo', limit: 20 });
-          if (pending.length === 0) {
-            return { content: 'Hiện chưa có đề xuất Hot-Repo Radar nào đang chờ duyệt.' };
+          const allPending = this.store.listProposals({ status: 'pending', kind: 'hot_repo', limit: 200 });
+          if (allPending.length === 0) {
+            const other = this.summarizePendingProposals(
+              this.store.listProposals({ status: 'pending', limit: 200 }),
+              { excludeKind: 'hot_repo' },
+            );
+            const otherNote = other.total > 0
+              ? `\nĐề xuất loại khác đang chờ (**${other.total}**): ${other.formatted}`
+              : '';
+            return { content: redactSecrets(`Hiện chưa có đề xuất Hot-Repo Radar nào đang chờ duyệt.${otherNote}`) };
           }
+          const pending = allPending.slice(0, 20);
           const lines = pending.map((p) => {
             const payload = (p.payload && typeof p.payload === 'object' ? p.payload : {}) as Partial<CoreRadarItem>;
             const stars = typeof payload.stars === 'number' ? `${payload.stars.toLocaleString('en-US')}★` : '?★';
@@ -2800,7 +2884,9 @@ export class SingleFlightTaskQueue {
               : 'radar';
             return `• \`${p.id}\` — **${p.title}** (${stars}, ${profiles})`;
           });
-          return { content: truncate(`📡 **Hot-Repo chờ duyệt (${pending.length}):**\n${lines.join('\n')}`, 1900) };
+          const more = allPending.length > 20 ? `\n... (+${allPending.length - 20} repo khác)` : '';
+          const hint = '\nMở thẻ trong forum radar để bấm nút xử lý, hoặc dùng `/radar action:reset` để mở lại thẻ.';
+          return { content: truncate(`📡 **Hot-Repo chờ duyệt (${allPending.length}):**\n${lines.join('\n')}${more}${hint}`, 1900) };
         }
 
         if (action === 'scan') {
