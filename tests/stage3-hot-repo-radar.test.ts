@@ -578,14 +578,19 @@ test('Stage 3 Radar: /radar scan/list/status, Forum creation + 403 fallback, HIT
   }
 });
 
-test('Stage 3 Radar: Real cross-repo CLI smoke test (radar scan --fixture -> stage skill candidate -> inSync)', async () => {
+test('Stage 3 Radar: Real cross-repo CLI smoke test (radar scan --fixture -> stage skill candidate -> inSync)', async (t) => {
+  const radarExamplePath = path.join(CORE_ROOT, 'config', 'radar.example.json');
+  if (!fs.existsSync(CORE_ENTRY) || !fs.existsSync(radarExamplePath)) {
+    t.skip(`the-core CLI not found at ${CORE_ENTRY}`);
+    return;
+  }
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ca-radar-xrepo-'));
   const fakeCoreRoot = path.join(tmpDir, 'core-root');
   fs.mkdirSync(path.join(fakeCoreRoot, 'config'), { recursive: true });
   fs.mkdirSync(path.join(fakeCoreRoot, 'data', 'memory'), { recursive: true });
   fs.mkdirSync(path.join(fakeCoreRoot, 'data', 'skill-candidates'), { recursive: true });
   fs.copyFileSync(
-    path.join(CORE_ROOT, 'config', 'radar.example.json'),
+    radarExamplePath,
     path.join(fakeCoreRoot, 'config', 'radar.example.json'),
   );
   fs.writeFileSync(
