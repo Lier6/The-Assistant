@@ -33,17 +33,17 @@ Thay vì chỉ là công cụ chạy lệnh không trạng thái, bộ đôi **t
 
 ### Ưu điểm
 - **0 npm dependency trên Node.js >=24:** Tận dụng `node:sqlite`, TypeScript strip-types và `WebSocket` native — nhẹ RAM, dễ audit bảo mật, chạy tốt trên homelab/VPS cấu hình thấp.
-- **Vòng lặp tự học tích lũy:** Kết hợp bài học Markdown, tìm kiếm FTS5, skill động qua duyệt tay và radar khảo sát repo hai lớp sandbox.
-- **Điều khiển từ xa an toàn (outbound-only Discord + fail-closed HITL):** Không cần mở port inbound; tự động tạm dừng chờ duyệt trên Discord khi chạm secret, lịch sử git, thao tác xóa hoặc lệnh hệ thống.
-- **Linh hoạt đa CLI kèm bảo vệ quota:** Điều phối `agy`, `claude` và `codex` (opt-in) trong worktree riêng kết hợp định tuyến động 2 tầng và circuit breaker `429`/quota của **the Core**.
+- **Vòng lặp tự học tích lũy & Dual-Memory:** Kết hợp bài học Markdown có `scope` theo project, temporal decay/reinforcement, tìm kiếm FTS5 (tách riêng với `MEMORY.md` cá nhân và `/recall`), skill động qua duyệt tay và radar khảo sát repo hai lớp sandbox.
+- **Điều khiển từ xa an toàn (outbound-only Discord + fail-closed HITL):** Discord không mở port public (nếu bật Fleet telemetry opt-in thì chỉ bind HTTP ingest cục bộ `127.0.0.1:8787` hoặc mạng riêng kèm token); tự động tạm dừng chờ duyệt khi chạm secret, lịch sử git, thao tác xóa hoặc lệnh hệ thống.
+- **Linh hoạt đa CLI kèm bảo vệ quota & chia bậc tải:** Điều phối `agy`, `claude` và `codex` (opt-in) trong worktree riêng, kết hợp phân bậc tải 16 chiều (`tier_first`/`capability_first`), chia 2 pha `Architect -> Worker`, đổi chính sách nóng qua `/setting`, thống kê `/usage` và circuit breaker `429`/quota của **the Core**.
 - **Tách rạch ròi 2 repo MIT:** **the Core** không chứa daemon/bot/mạng và có thể dùng độc lập; **the Assistant** chỉ gọi qua CLI `--json`.
 
 ### Khuyết điểm / Đánh đổi
-- **Chưa có GUI xem diff trực quan:** Review code diễn ra qua Discord thread, `/worktree action:inspect` hoặc terminal thay vì giao diện IDE desktop.
+- **Chưa có GUI xem diff trực quan:** Dù đã có thẻ Embed trực quan cho `/help`, `/model`, `/usage`, `/kanban` và tiến độ live, việc review diff vẫn diễn ra qua Discord thread, `/worktree action:inspect` hoặc terminal thay vì IDE desktop.
 - **Tự cài Node 24 & các CLI đại lý:** Cần Node.js `>=24`, CLI (`agy`, tùy chọn `claude`/`codex`) và tài khoản/API key riêng; khi CLI upstream đổi flag cần chạy smoke check định kỳ.
-- **Tốn công thiết lập ban đầu cho chế độ từ xa:** Cần tạo bot/guild Discord, cấu hình allowlist user ID và harden systemd + file env.
-- **Tối ưu cho 1 người / nhóm nhỏ tự vận hành:** Dựa trên SQLite cục bộ và hàng đợi single-flight theo dự án — không hướng tới SaaS đa người thuê hay workflow no-code kéo thả.
-- **Chất lượng bộ nhớ phụ thuộc kỷ luật lọc:** Cần gắn tag chuẩn và bảo trì vòng đời bài học (`archive`/`supersede`) để tránh nhiễu xuyên dự án.
+- **Tốn công thiết lập ban đầu cho chế độ từ xa:** Cần tạo bot/guild Discord, cấu hình allowlist user ID, harden systemd + file env (và cài thêm agent/token trên từng máy nếu bật Fleet).
+- **Tối ưu cho 1 người / nhóm nhỏ tự vận hành:** Dựa trên SQLite cục bộ và hàng đợi single-flight theo dự án (hỗ trợ giám sát cụm máy cá nhân chỉ-đọc qua `/fleet`) — không hướng tới SaaS đa người thuê hay workflow no-code kéo thả.
+- **Bộ nhớ vẫn cần kỷ luật bảo trì:** Dù `scope` theo project, Dual-Memory và temporal decay đã giảm đáng kể nhiễu xuyên dự án, vẫn cần định kỳ `archive`/`supersede`/`promote` bài học và giữ `MEMORY.md` gọn trong trần 2200 ký tự.
 
 ## Kiến trúc 3 lớp
 

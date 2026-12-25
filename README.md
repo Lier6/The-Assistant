@@ -33,17 +33,17 @@ Rather than acting as a stateless command runner, **the Assistant + the Core** f
 
 ### Strengths (Pros)
 - **Zero npm dependencies on Node.js >=24:** Native `node:sqlite`, native TypeScript strip-types, and native `WebSocket` keep memory usage low and make security auditing straightforward on low-spec homelabs or VPS nodes.
-- **Compounding self-learning loop:** Markdown lessons, FTS5 retrieval, human-gated dynamic skills, and dual-sandbox hot-repo radar turn solved problems into reusable project guidance.
-- **Outbound-only Discord control plane + fail-closed HITL:** Connects outbound to Discord Gateway (zero inbound open ports) and pauses automatically for explicit approval before touching secrets, git history, deletions, or system commands.
-- **Multi-CLI flexibility with quota protection:** Orchestrates `agy` plus opt-in `claude` and `codex` CLIs in isolated git worktrees backed by **the Core**'s 2-tier dynamic routing and 3-state `429`/quota circuit breaker.
-- **Clean 2-repo boundary:** **the Core** contains zero daemon, bot, or network code and can be adopted standalone; **the Assistant** invokes it only via `--json` CLI calls.
+- **Compounding self-learning loop & Dual-Memory:** Project-scoped Markdown lessons with temporal decay/reinforcement, FTS5 retrieval (strictly separated from personal `MEMORY.md` and `/recall`), human-gated dynamic skills, and dual-sandbox hot-repo radar turn solved problems into reusable project guidance.
+- **Outbound-only Discord control plane + fail-closed HITL:** Connects outbound to Discord Gateway with zero public inbound ports (opt-in Fleet telemetry binds a token-protected HTTP ingest endpoint to `127.0.0.1:8787` or a private network by default) and pauses automatically for explicit approval before touching secrets, git history, deletions, or system commands.
+- **Multi-CLI flexibility, load splitting & quota protection:** Orchestrates `agy` plus opt-in `claude` and `codex` CLIs in isolated git worktrees backed by **the Core**'s 16-dimension load routing (`tier_first`/`capability_first`), 2-phase `Architect -> Worker` splitting, live `/setting` overrides, per-project `/usage` analytics, and 3-state `429`/quota circuit breaker.
+- **Clean 2-repo MIT boundary:** **the Core** contains zero daemon, bot, or network code and can be adopted standalone; **the Assistant** invokes it only via `--json` CLI calls.
 
 ### Trade-offs (Cons)
-- **No desktop visual diff GUI:** Code review happens through Discord threads, `/worktree action:inspect`, or your local terminal rather than an embedded desktop editor.
+- **No desktop visual diff GUI:** Even with rich Discord Embeds for `/help`, `/model`, `/usage`, `/kanban`, and live progress, code diff review still happens through Discord threads, `/worktree action:inspect`, or your local terminal rather than an embedded desktop editor.
 - **Bring-your-own Node 24 & CLIs:** Requires Node.js `>=24` plus installed agent CLIs (`agy`, optional `claude`/`codex`) and user subscriptions/API keys; upstream CLI flag changes need periodic smoke checks.
-- **Initial remote setup overhead:** Full remote operation requires creating a Discord bot/guild, setting allowlisted user IDs, and hardening a systemd service + env file.
-- **Single-operator / small-team focus:** Built around local SQLite and a single-flight queue per project for self-hosted engineering — not multi-tenant SaaS or visual no-code workflows.
-- **Memory hygiene requires curation:** Keeping retrieval accurate across multiple repos requires disciplined tagging and lifecycle maintenance (`archive` / `supersede`) to avoid cross-project noise.
+- **Initial remote setup overhead:** Full remote operation requires creating a Discord bot/guild, setting allowlisted user IDs, hardening a systemd service + env file (and deploying node agents/tokens if enabling Fleet).
+- **Single-operator / small-team focus:** Built around local SQLite and a single-flight queue per project (with read-only `/fleet` health monitoring for personal nodes) — not multi-tenant SaaS or visual no-code workflows.
+- **Memory still benefits from periodic curation:** While `project:<slug>` scoping, Dual-Memory separation, and temporal decay curb cross-project noise, keeping recall sharp still relies on periodic `archive` / `supersede` / `promote` maintenance and keeping personal `MEMORY.md` concise within its 2200-char cap.
 
 ## 3-Layer Architecture
 
