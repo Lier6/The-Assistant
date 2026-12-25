@@ -78,6 +78,9 @@ CREATE TABLE IF NOT EXISTS task_queue (
   worktree_path TEXT,
   harness TEXT,
   per_harness_worktree INTEGER,
+  requested_tier TEXT,
+  preferred_model TEXT,
+  split_strategy TEXT,
   created_at TEXT NOT NULL,
   started_at TEXT,
   finished_at TEXT,
@@ -94,6 +97,8 @@ CREATE TABLE IF NOT EXISTS projects (
   default_tier TEXT NOT NULL DEFAULT 'medium' CHECK (default_tier IN ('auto', 'fast', 'low', 'medium', 'high')),
   isolation_mode TEXT NOT NULL DEFAULT 'none' CHECK (isolation_mode IN ('none', 'worktree')),
   default_harness TEXT NOT NULL DEFAULT 'auto' CHECK (default_harness IN ('auto', 'agy', 'claude', 'codex')),
+  preferred_model TEXT,
+  split_strategy TEXT NOT NULL DEFAULT 'auto',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -173,6 +178,26 @@ CREATE TABLE IF NOT EXISTS project_usage (
   last_updated_at TEXT NOT NULL,
   PRIMARY KEY (project_id, bucket)
 );
+
+CREATE TABLE IF NOT EXISTS project_usage_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id TEXT NOT NULL,
+  task_id TEXT,
+  run_id TEXT,
+  bucket TEXT NOT NULL,
+  used_percent_delta REAL NOT NULL DEFAULT 0,
+  tier TEXT,
+  model TEXT,
+  harness TEXT,
+  phased_split INTEGER NOT NULL DEFAULT 0,
+  duration_ms INTEGER,
+  recorded_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_project_usage_events_proj_time
+  ON project_usage_events(project_id, recorded_at DESC);
+CREATE INDEX IF NOT EXISTS idx_project_usage_events_time
+  ON project_usage_events(recorded_at DESC);
 
 CREATE TABLE IF NOT EXISTS fleet_nodes (
   node_id TEXT PRIMARY KEY,

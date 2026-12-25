@@ -128,10 +128,10 @@ test('registerGuildSlashCommands supports dry-run, guild-scoped REST PUT mock, a
     [...SLASH_COMMAND_NAMES],
   );
   const runCmd = dryRes.commands.find((c) => c.name === 'run')!;
-  assert.deepEqual(runCmd.options?.map((o) => o.name), ['prompt', 'workdir', 'isolation', 'harness']);
+  assert.deepEqual(runCmd.options?.map((o) => o.name), ['prompt', 'workdir', 'isolation', 'harness', 'tier', 'split']);
   const bindCmd = dryRes.commands.find((c) => c.name === 'bind')!;
   assert.ok(bindCmd);
-  assert.deepEqual(bindCmd.options?.map((o) => o.name), ['name', 'workdir', 'busy_mode', 'mode', 'channel', 'isolation', 'harness']);
+  assert.deepEqual(bindCmd.options?.map((o) => o.name), ['name', 'workdir', 'busy_mode', 'mode', 'channel', 'isolation', 'harness', 'tier']);
   assert.deepEqual(
     bindCmd.options?.find((o) => o.name === 'busy_mode')?.choices?.map((c) => c.value),
     ['queue', 'steer'],
@@ -144,7 +144,7 @@ test('registerGuildSlashCommands supports dry-run, guild-scoped REST PUT mock, a
   assert.deepEqual(bindCmd.options?.find((o) => o.name === 'channel')?.channel_types, [0, 15]);
   const forumCmd = dryRes.commands.find((c) => c.name === 'forum')!;
   assert.ok(forumCmd);
-  assert.deepEqual(forumCmd.options?.map((o) => o.name), ['name', 'workdir', 'busy_mode', 'mode', 'category', 'isolation', 'harness']);
+  assert.deepEqual(forumCmd.options?.map((o) => o.name), ['name', 'workdir', 'busy_mode', 'mode', 'category', 'isolation', 'harness', 'tier']);
   assert.equal(forumCmd.options?.find((o) => o.name === 'category')?.type, 7);
   assert.deepEqual(forumCmd.options?.find((o) => o.name === 'category')?.channel_types, [4]);
 

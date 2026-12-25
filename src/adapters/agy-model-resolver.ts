@@ -6,6 +6,7 @@ export interface AgyModelCatalogEntry {
 export type AgyModelResolutionSource =
   | 'none'
   | 'catalog_direct'
+  | 'catalog_normalized'
   | 'direct_explicit';
 
 export interface AgyModelResolution {
@@ -17,6 +18,40 @@ export interface AgyModelResolution {
 const ANSI_ESCAPE_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g;
 const SPINNER_CHARS_RE = /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/g;
 const MODELS_HEADER_RE = /^(?:fetching available models|available models:)/i;
+const EFFORT_LEVEL_TOKENS = new Set(['xhigh', 'high', 'medium', 'low', 'lite']);
+const VERSION_TOKEN_RE = /^v?\d+(?:\.\d+)*$/i;
+
+interface StructuralModelSignature {
+  coreKey: string;
+  effort?: string;
+}
+
+function extractStructuralSignature(raw: string): StructuralModelSignature | null {
+  const tokens = raw
+    .toLowerCase()
+    .replace(/[()[\]/_.:-]+/g, ' ')
+    .split(/\s+/)
+    .filter(Boolean);
+  const coreTokens: string[] = [];
+  let effort: string | undefined;
+
+  for (const tok of tokens) {
+    if (VERSION_TOKEN_RE.test(tok)) {
+      continue;
+    }
+    if (!effort && EFFORT_LEVEL_TOKENS.has(tok)) {
+      effort = tok;
+      continue;
+    }
+    coreTokens.push(tok);
+  }
+
+  if (coreTokens.length === 0) return null;
+  return {
+    coreKey: coreTokens.join('-'),
+    ...(effort ? { effort } : {}),
+  };
+}
 
 /**
  * Parses `agy models` stdout formatted as `<slug><TAB><display name>`,
@@ -63,10 +98,31 @@ export function findCatalogModel(
   );
 }
 
+export function findNormalizedCatalogModel(
+  catalog: readonly AgyModelCatalogEntry[],
+  candidate: string,
+): AgyModelCatalogEntry | undefined {
+  const targetSig = extractStructuralSignature(candidate);
+  if (!targetSig) return undefined;
+
+  const matches = catalog.filter((entry) => {
+    const slugSig = extractStructuralSignature(entry.slug);
+    const dispSig = extractStructuralSignature(entry.displayName);
+    const matchSig = (sig: StructuralModelSignature | null): boolean => {
+      if (!sig || sig.coreKey !== targetSig.coreKey) return false;
+      return (sig.effort ?? '') === (targetSig.effort ?? '');
+    };
+    return matchSig(slugSig) || matchSig(dispSig);
+  });
+
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
 /**
- * Passes through a concrete model identifier received from the-core or
- * explicit task input. Matches against the `agy models` catalog when available,
- * otherwise forwards the requested model verbatim. Only omits `--model` when empty.
+ * Generation-agnostic model resolver:
+ * 1) Exact match against `agy models` slug/displayName (`catalog_direct`),
+ * 2) Unambiguous structural version/punctuation-normalized match (`catalog_normalized`),
+ * 3) Verbatim pass-through (`direct_explicit`). Only omits `--model` when empty (`none`).
  */
 export function resolveAgyModelSelection(input: {
   requestedModel?: string;
@@ -84,6 +140,14 @@ export function resolveAgyModelSelection(input: {
         requestedModel: requested,
         resolvedModel: hit.displayName,
         source: 'catalog_direct',
+      };
+    }
+    const normalizedHit = findNormalizedCatalogModel(input.catalog, requested);
+    if (normalizedHit) {
+      return {
+        requestedModel: requested,
+        resolvedModel: normalizedHit.displayName,
+        source: 'catalog_normalized',
       };
     }
   }

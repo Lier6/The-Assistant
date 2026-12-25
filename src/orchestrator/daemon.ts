@@ -25,7 +25,11 @@ import { RadarSandboxManager } from '../policy/radar-sandbox.ts';
 import { redactSecrets } from '../policy/redact.ts';
 import type { WorkdirPolicy } from '../policy/workdir.ts';
 import type { WorktreePolicy } from '../policy/worktree.ts';
-import { AssistantStore } from '../store/sqlite-store.ts';
+import {
+  AssistantStore,
+  type PinnedModelPolicy,
+  type RoutingCapabilityMode,
+} from '../store/sqlite-store.ts';
 import { TaskExecutionEngine } from './execution-engine.ts';
 import { HitlTimeoutScheduler, type HitlSchedulerConfig } from './hitl-scheduler.ts';
 import { TheAssistantOrchestrator } from './orchestrator.ts';
@@ -77,6 +81,8 @@ export interface DaemonRuntimeOptions {
   coreBin?: string;
   coreRootDir?: string;
   coreAdapter?: CoreCliAdapter;
+  defaultPinnedModelPolicy?: PinnedModelPolicy;
+  defaultCapabilityMode?: RoutingCapabilityMode;
   adapterOverrides?: Readonly<Record<string, WorkerAdapter>>;
   skipBinaryExistsCheck?: boolean;
   progressEditThrottleMs?: number;
@@ -237,6 +243,12 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
     claudeCliBin: options.claudeCliBin,
     codexCliBin: options.codexCliBin,
     coreAdapter,
+    ...(options.defaultPinnedModelPolicy
+      ? { defaultPinnedModelPolicy: options.defaultPinnedModelPolicy }
+      : {}),
+    ...(options.defaultCapabilityMode
+      ? { defaultCapabilityMode: options.defaultCapabilityMode }
+      : {}),
     skipBinaryExistsCheck: options.skipBinaryExistsCheck,
     onLog: emitLog,
   });

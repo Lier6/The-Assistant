@@ -21,13 +21,36 @@ import {
   parseIsolationMode,
   type IsolationMode,
 } from '../policy/worktree.ts';
-import type { AssistantStore, ProjectHarness } from '../store/sqlite-store.ts';
+import type {
+  AssistantStore,
+  PinnedModelPolicy,
+  ProjectHarness,
+  ProjectSplitStrategy,
+  RoutingCapabilityMode,
+} from '../store/sqlite-store.ts';
 import type { TheAssistantOrchestrator, StepOutcome } from './orchestrator.ts';
 import type { PreparedWorktree, WorktreeManager, WorktreeSummary } from './worktree-manager.ts';
 
 export type TaskTier = 'auto' | 'fast' | 'low' | 'medium' | 'high';
 export type ConcreteTaskTier = 'fast' | 'low' | 'medium' | 'high';
 export type ExecutionMode = 'plan' | 'accept-edits' | 'turbo';
+export type SplitStrategy = ProjectSplitStrategy;
+
+export interface RouteFallbackCandidateSummary {
+  tier: string;
+  groupId: string;
+  provider: string;
+  modelId: string;
+}
+
+export interface RouteDecompositionSummary {
+  shouldDecompose: boolean;
+  strategy: string;
+  coordinatorTier: string;
+  workerTier: string;
+  escalateToTier?: string;
+  quotaOptimizationNote?: string;
+}
 
 export interface RouteDecisionSummary {
   source: 'core' | 'default';
@@ -40,10 +63,18 @@ export interface RouteDecisionSummary {
   effort?: string;
   requestedTier?: TaskTier;
   effectiveTier: string;
+  loadLevel?: 'NHE' | 'VUA' | 'NANG';
+  category?: string;
   autoScore?: number;
   autoConfidence?: number;
   autoReason?: string;
   excludedGroups?: string[];
+  excludedModels?: string[];
+  fallbackCandidates?: RouteFallbackCandidateSummary[];
+  decomposition?: RouteDecompositionSummary;
+  phasedSplitUsed?: boolean;
+  phaseTrace?: string[];
+  escalatedFromTier?: string;
 }
 
 export interface ExecuteTaskInput {
@@ -56,6 +87,7 @@ export interface ExecuteTaskInput {
   tier?: TaskTier;
   model?: string;
   effort?: string;
+  splitStrategy?: SplitStrategy;
   conversationId?: string;
   disableSlashCommands?: boolean;
   contextBlock?: string;
@@ -104,9 +136,29 @@ export interface TaskExecutionEngineOptions {
   claudeCliBin?: string;
   codexCliBin?: string;
   coreAdapter?: CoreCliAdapter;
+  defaultPinnedModelPolicy?: PinnedModelPolicy;
+  defaultCapabilityMode?: RoutingCapabilityMode;
   skipBinaryExistsCheck?: boolean;
   nowFn?: () => number;
   onLog?: (level: 'info' | 'warn' | 'error', eventType: string, message: string) => void;
+}
+
+export interface EffectiveRoutingSettings {
+  pinnedModelPolicy: PinnedModelPolicy;
+  pinnedModelPolicySource: 'runtime' | 'env' | 'default';
+  capabilityMode: RoutingCapabilityMode;
+  capabilityModeSource: 'runtime' | 'env' | 'default';
+}
+
+export interface ResolveRouteOptions {
+  allowEdits?: boolean;
+  hasAttachments?: boolean;
+  excludeModels?: readonly string[];
+  preferredModel?: string;
+  preferredProvider?: string;
+  capabilities?: readonly string[];
+  capabilityMode?: RoutingCapabilityMode;
+  dryRun?: boolean;
 }
 
 const AGY_PROVIDER_ALIASES = new Set(['google', 'gemini', 'antigravity', 'agy', 'agy-cli']);
@@ -126,6 +178,14 @@ const TIER_ESCALATION_ORDER: Record<ConcreteTaskTier, readonly ConcreteTaskTier[
   medium: ['high'],
   high: [],
 };
+const CLAUDE_TIER_MODEL_MAP: Readonly<Record<ConcreteTaskTier, string>> = {
+  high: 'claude-heavy-high',
+  medium: 'claude-heavy-medium',
+  low: 'claude-light-low',
+  fast: 'claude-light-low',
+};
+const EFFORT_SUFFIX_SET = new Set(['xhigh', 'high', 'medium', 'low', 'lite']);
+const VERSION_SEGMENT_RE = /^v?\d+(?:\.\d+)*$/i;
 const FRESH_RATE_LIMIT_PROTECT_MS = 5 * 60_000;
 const MAX_RATE_LIMIT_COOLDOWN_MS = 15 * 60_000;
 const HEALTHY_BUCKET_MIN_REMAINING_PERCENT = 10;
@@ -148,6 +208,65 @@ function asStringArray(value: unknown): string[] | undefined {
   return value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
 }
 
+function toConcreteTier(tier?: string, fallback: ConcreteTaskTier = 'medium'): ConcreteTaskTier {
+  if (tier === 'fast' || tier === 'low' || tier === 'medium' || tier === 'high') {
+    return tier;
+  }
+  return fallback;
+}
+
+function tierToLoadLevel(tier: string): 'NHE' | 'VUA' | 'NANG' {
+  if (tier === 'high') return 'NANG';
+  if (tier === 'medium') return 'VUA';
+  return 'NHE';
+}
+
+function extractQuotaFamily(modelId?: string): string | undefined {
+  if (!modelId) return undefined;
+  const parts = modelId
+    .toLowerCase()
+    .replace(/[()[\]/_.:-]+/g, ' ')
+    .split(/\s+/)
+    .filter((tok) => Boolean(tok) && !VERSION_SEGMENT_RE.test(tok) && !EFFORT_SUFFIX_SET.has(tok));
+  return parts.length > 0 ? parts.join('-') : undefined;
+}
+
+function parseFallbackCandidates(raw: unknown): RouteFallbackCandidateSummary[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: RouteFallbackCandidateSummary[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const tier = asNonEmptyString(rec.tier);
+    const groupId = asNonEmptyString(rec.groupId);
+    const provider = asNonEmptyString(rec.provider);
+    const modelId = asNonEmptyString(rec.modelId);
+    if (tier && groupId && provider && modelId) {
+      out.push({ tier, groupId, provider, modelId });
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function parseDecomposition(raw: unknown): RouteDecompositionSummary | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  if (typeof rec.shouldDecompose !== 'boolean') return undefined;
+  const strategy = asNonEmptyString(rec.strategy) ?? 'single_pass';
+  const coordinatorTier = asNonEmptyString(rec.coordinatorTier) ?? 'high';
+  const workerTier = asNonEmptyString(rec.workerTier) ?? 'medium';
+  const escalateToTier = asNonEmptyString(rec.escalateToTier);
+  const quotaOptimizationNote = asNonEmptyString(rec.quotaOptimizationNote);
+  return {
+    shouldDecompose: rec.shouldDecompose,
+    strategy,
+    coordinatorTier,
+    workerTier,
+    ...(escalateToTier ? { escalateToTier } : {}),
+    ...(quotaOptimizationNote ? { quotaOptimizationNote } : {}),
+  };
+}
+
 export class TaskExecutionEngine {
   private readonly store: AssistantStore;
   private readonly orchestrator: TheAssistantOrchestrator;
@@ -160,6 +279,8 @@ export class TaskExecutionEngine {
   private readonly claudeCliBin?: string;
   private readonly codexCliBin?: string;
   private readonly coreAdapter?: CoreCliAdapter;
+  private readonly defaultPinnedModelPolicy?: PinnedModelPolicy;
+  private readonly defaultCapabilityMode?: RoutingCapabilityMode;
   private readonly skipBinaryExistsCheck: boolean;
   private readonly nowFn: () => number;
   private readonly onLog: NonNullable<TaskExecutionEngineOptions['onLog']>;
@@ -176,9 +297,36 @@ export class TaskExecutionEngine {
     this.claudeCliBin = options.claudeCliBin;
     this.codexCliBin = options.codexCliBin;
     this.coreAdapter = options.coreAdapter;
+    this.defaultPinnedModelPolicy = options.defaultPinnedModelPolicy;
+    this.defaultCapabilityMode = options.defaultCapabilityMode;
     this.skipBinaryExistsCheck = options.skipBinaryExistsCheck ?? false;
     this.nowFn = options.nowFn ?? (() => Date.now());
     this.onLog = options.onLog ?? (() => {});
+  }
+
+  getEffectiveRoutingSettings(): EffectiveRoutingSettings {
+    const runtimePin = this.store.getPinnedModelPolicyOverride();
+    const pinnedModelPolicy: PinnedModelPolicy = runtimePin ?? this.defaultPinnedModelPolicy ?? 'flexible';
+    const pinnedModelPolicySource: EffectiveRoutingSettings['pinnedModelPolicySource'] = runtimePin
+      ? 'runtime'
+      : this.defaultPinnedModelPolicy
+        ? 'env'
+        : 'default';
+
+    const runtimeCap = this.store.getRoutingCapabilityModeOverride();
+    const capabilityMode: RoutingCapabilityMode = runtimeCap ?? this.defaultCapabilityMode ?? 'tier_first';
+    const capabilityModeSource: EffectiveRoutingSettings['capabilityModeSource'] = runtimeCap
+      ? 'runtime'
+      : this.defaultCapabilityMode
+        ? 'env'
+        : 'default';
+
+    return {
+      pinnedModelPolicy,
+      pinnedModelPolicySource,
+      capabilityMode,
+      capabilityModeSource,
+    };
   }
 
   listEnabledHarnesses(): Array<'agy' | 'claude' | 'codex'> {
@@ -189,6 +337,23 @@ export class TaskExecutionEngine {
       }
     }
     return out;
+  }
+
+  getCoreAdapter(): CoreCliAdapter | undefined {
+    return this.coreAdapter;
+  }
+
+  async inspectAvailableModels(): Promise<Array<{ slug: string; displayName: string }>> {
+    if (!this.adapterRegistry.has('agy')) return [];
+    const worker = this.adapterRegistry.resolve('agy') as WorkerAdapter & {
+      listAvailableModels?: (opts?: { timeoutMs?: number }) => Promise<Array<{ slug: string; displayName: string }>>;
+    };
+    if (typeof worker.listAvailableModels !== 'function') return [];
+    try {
+      return await worker.listAvailableModels({ timeoutMs: 15_000 });
+    } catch {
+      return [];
+    }
   }
 
   private driverForHarness(harness?: ProjectHarness | null): string | undefined {
@@ -313,10 +478,30 @@ export class TaskExecutionEngine {
     targetTier: TaskTier,
     nowMs: number,
     prompt?: string,
+    routeOpts?: ResolveRouteOptions,
   ): Promise<Record<string, unknown>> {
+    const effectiveCapabilityMode =
+      routeOpts?.capabilityMode ?? this.getEffectiveRoutingSettings().capabilityMode;
+    const coreOpts = {
+      nowMs,
+      capabilityMode: effectiveCapabilityMode,
+      ...(routeOpts?.dryRun === true ? { dryRun: true } : {}),
+      ...(routeOpts?.excludeModels && routeOpts.excludeModels.length > 0
+        ? { excludeModels: routeOpts.excludeModels }
+        : {}),
+      ...(routeOpts?.preferredModel?.trim()
+        ? { preferredModel: routeOpts.preferredModel.trim() }
+        : {}),
+      ...(routeOpts?.preferredProvider?.trim()
+        ? { provider: routeOpts.preferredProvider.trim() }
+        : {}),
+      ...(routeOpts?.capabilities && routeOpts.capabilities.length > 0
+        ? { capabilities: routeOpts.capabilities }
+        : {}),
+    };
     const res = targetTier === 'auto'
-      ? await this.coreAdapter!.routeAuto(prompt!, { nowMs })
-      : await this.coreAdapter!.route(targetTier, { nowMs });
+      ? await this.coreAdapter!.routeAuto(prompt!, coreOpts)
+      : await this.coreAdapter!.route(targetTier, coreOpts);
     if (res.ok === false) {
       const errObj = res.error as { message?: unknown; code?: unknown } | undefined;
       const code = typeof errObj?.code === 'string' ? `${errObj.code}: ` : '';
@@ -330,17 +515,19 @@ export class TaskExecutionEngine {
     tier: TaskTier = 'medium',
     nowMs = this.nowFn(),
     prompt?: string,
-    opts?: { allowEdits?: boolean; hasAttachments?: boolean },
+    opts?: ResolveRouteOptions,
   ): Promise<RouteDecisionSummary> {
     this.store.clearExpiredCooldowns(nowMs);
 
     if (!this.coreAdapter) {
+      const eff = tier === 'auto' ? 'medium' : tier;
       return {
         source: 'default',
         driver: 'agy',
         groupId: 'agy-cli',
         ...(tier === 'auto' ? { requestedTier: 'auto' } : {}),
-        effectiveTier: tier === 'auto' ? 'medium' : tier,
+        effectiveTier: eff,
+        loadLevel: tierToLoadLevel(eff),
       };
     }
 
@@ -351,13 +538,14 @@ export class TaskExecutionEngine {
         groupId: 'agy-cli',
         requestedTier: 'auto',
         effectiveTier: 'medium',
+        loadLevel: 'VUA',
       };
     }
 
     let routeRes: Record<string, unknown> | undefined;
     let lastErr: unknown;
     try {
-      routeRes = await this.invokeCoreRoute(tier, nowMs, prompt);
+      routeRes = await this.invokeCoreRoute(tier, nowMs, prompt, opts);
     } catch (err) {
       if (!this.isRouterExhaustedError(err)) {
         throw err;
@@ -366,7 +554,7 @@ export class TaskExecutionEngine {
       const healed = await this.tryAutoHealCooldowns(nowMs);
       if (healed.length > 0) {
         try {
-          routeRes = await this.invokeCoreRoute(tier, nowMs, prompt);
+          routeRes = await this.invokeCoreRoute(tier, nowMs, prompt, opts);
         } catch (retryErr) {
           if (!this.isRouterExhaustedError(retryErr)) {
             throw retryErr;
@@ -382,7 +570,7 @@ export class TaskExecutionEngine {
         );
         for (const candidateTier of TIER_ESCALATION_ORDER[exhaustedTier]) {
           try {
-            const escalated = await this.invokeCoreRoute(candidateTier, nowMs);
+            const escalated = await this.invokeCoreRoute(candidateTier, nowMs, undefined, opts);
             routeRes = escalated;
             this.onLog(
               'warn',
@@ -430,6 +618,11 @@ export class TaskExecutionEngine {
       ?? (tier === 'auto' ? 'medium' : tier);
     const excludedGroups = asStringArray(routeRes.excludedGroups)
       ?? activeCooldowns.map((c) => c.groupId);
+    const excludedModels = asStringArray(nestedDecision?.excludedModels ?? routeRes.excludedModels);
+    const fallbackCandidates = parseFallbackCandidates(
+      nestedDecision?.fallbackCandidates ?? routeRes.fallbackCandidates,
+    );
+    const decomposition = parseDecomposition(routeRes.decomposition);
 
     const autoScore = typeof classification?.score === 'number' && Number.isFinite(classification.score)
       ? classification.score
@@ -441,6 +634,8 @@ export class TaskExecutionEngine {
     const autoReason = asNonEmptyString(classification?.reason);
     const autoSignals = asStringArray(classification?.signals) ?? [];
     const autoTaskKind = asNonEmptyString(classification?.taskKind);
+    const rawLoadLevel = asNonEmptyString(classification?.loadLevel);
+    const autoCategory = asNonEmptyString(classification?.category);
 
     let effectiveRouteRes = routeRes;
     let effectiveNestedDecision = nestedDecision;
@@ -451,6 +646,7 @@ export class TaskExecutionEngine {
     let resolvedEffort = effort;
     let resolvedEffectiveTier = effectiveTier;
     let resolvedExcludedGroups = excludedGroups;
+    let resolvedFallbackCandidates = fallbackCandidates;
 
     if (tier === 'auto') {
       this.onLog(
@@ -471,7 +667,7 @@ export class TaskExecutionEngine {
 
       if (floorTarget) {
         try {
-          const bumpedRes = await this.invokeCoreRoute(floorTarget, nowMs);
+          const bumpedRes = await this.invokeCoreRoute(floorTarget, nowMs, undefined, opts);
           effectiveRouteRes = bumpedRes;
           effectiveNestedDecision = (
             bumpedRes.decision && typeof bumpedRes.decision === 'object' && !Array.isArray(bumpedRes.decision)
@@ -485,6 +681,10 @@ export class TaskExecutionEngine {
           resolvedEffort = asNonEmptyString(effectiveNestedDecision?.effort ?? effectiveRouteRes.effort);
           resolvedEffectiveTier = asNonEmptyString(effectiveNestedDecision?.effectiveTier ?? effectiveRouteRes.effectiveTier) ?? floorTarget;
           resolvedExcludedGroups = asStringArray(effectiveRouteRes.excludedGroups) ?? activeCooldowns.map((c) => c.groupId);
+          resolvedFallbackCandidates =
+            parseFallbackCandidates(
+              effectiveNestedDecision?.fallbackCandidates ?? effectiveRouteRes.fallbackCandidates,
+            ) ?? resolvedFallbackCandidates;
           this.onLog(
             'info',
             'COMPLEXITY_FLOOR_BUMP',
@@ -504,6 +704,10 @@ export class TaskExecutionEngine {
     }
 
     const driver = this.mapDriverKey(resolvedProvider, resolvedExplicitDriver);
+    const loadLevel: 'NHE' | 'VUA' | 'NANG' =
+      rawLoadLevel === 'NHE' || rawLoadLevel === 'VUA' || rawLoadLevel === 'NANG'
+        ? rawLoadLevel
+        : tierToLoadLevel(resolvedEffectiveTier);
 
     return {
       source: 'core',
@@ -514,10 +718,15 @@ export class TaskExecutionEngine {
       ...(resolvedEffort ? { effort: resolvedEffort } : {}),
       ...(tier === 'auto' ? { requestedTier: 'auto' } : {}),
       effectiveTier: resolvedEffectiveTier,
+      loadLevel,
+      ...(autoCategory ? { category: autoCategory } : {}),
       ...(autoScore !== undefined ? { autoScore } : {}),
       ...(autoConfidence !== undefined ? { autoConfidence } : {}),
       ...(autoReason ? { autoReason } : {}),
       ...(resolvedExcludedGroups.length > 0 ? { excludedGroups: resolvedExcludedGroups } : {}),
+      ...(excludedModels && excludedModels.length > 0 ? { excludedModels } : {}),
+      ...(resolvedFallbackCandidates ? { fallbackCandidates: resolvedFallbackCandidates } : {}),
+      ...(decomposition ? { decomposition } : {}),
     };
   }
 
@@ -545,21 +754,59 @@ export class TaskExecutionEngine {
     harness: ProjectHarness | undefined,
     explicitModel?: string,
   ): RouteDecisionSummary {
+    const trimmedExplicitModel = explicitModel?.trim();
     const targetDriver = this.driverForHarness(harness);
     if (!targetDriver || harness === 'auto' || !harness) {
-      return routeDecision;
+      return trimmedExplicitModel
+        ? { ...routeDecision, modelId: trimmedExplicitModel }
+        : routeDecision;
     }
     if (routeDecision.driver === targetDriver) {
-      return routeDecision;
+      return trimmedExplicitModel
+        ? { ...routeDecision, modelId: trimmedExplicitModel }
+        : routeDecision;
     }
     const nextGroupId = HARNESS_TO_GROUP[harness];
+    const concreteTier = toConcreteTier(routeDecision.effectiveTier);
+    const mappedHarnessModel = trimmedExplicitModel
+      ? trimmedExplicitModel
+      : harness === 'claude'
+        ? CLAUDE_TIER_MODEL_MAP[concreteTier]
+        : undefined;
     return {
       ...routeDecision,
       driver: targetDriver,
       groupId: nextGroupId,
       provider: targetDriver === 'agy' ? 'agy-cli' : targetDriver,
-      ...(explicitModel?.trim() ? { modelId: explicitModel.trim() } : { modelId: undefined }),
+      ...(mappedHarnessModel ? { modelId: mappedHarnessModel } : { modelId: undefined }),
     };
+  }
+
+  private collectRetryExcludedModels(route: RouteDecisionSummary, nowMs: number): string[] {
+    const out = new Set<string>(route.excludedModels ?? []);
+    if (route.modelId) {
+      out.add(route.modelId);
+    }
+    const groupCooldown = this.store
+      .getActiveCooldownGroups(nowMs)
+      .find((c) => c.groupId === route.groupId);
+    const exhaustedFamily =
+      groupCooldown && (groupCooldown.reason === 'quota_exhausted' || groupCooldown.reason === 'usage_threshold')
+        ? extractQuotaFamily(route.modelId)
+        : undefined;
+    if (exhaustedFamily && route.fallbackCandidates) {
+      const hasAlternateFamily = route.fallbackCandidates.some(
+        (cand) => extractQuotaFamily(cand.modelId) !== exhaustedFamily,
+      );
+      if (hasAlternateFamily) {
+        for (const cand of route.fallbackCandidates) {
+          if (extractQuotaFamily(cand.modelId) === exhaustedFamily) {
+            out.add(cand.modelId);
+          }
+        }
+      }
+    }
+    return [...out];
   }
 
   async executeTask(input: ExecuteTaskInput): Promise<ExecuteTaskResult> {
@@ -616,18 +863,35 @@ export class TaskExecutionEngine {
         : this.defaultIsolation;
 
     const tier: TaskTier = input.tier ?? 'medium';
-    const baseRoute = input.harness && input.harness !== 'auto'
-      ? {
-          source: 'default' as const,
-          driver: HARNESS_TO_DRIVER[input.harness],
-          groupId: HARNESS_TO_GROUP[input.harness],
-          provider: input.harness === 'agy' ? 'agy-cli' : HARNESS_TO_DRIVER[input.harness],
-          effectiveTier: tier === 'auto' ? 'medium' : tier,
-        }
-      : await this.resolveRoute(tier, undefined, prompt, {
-          allowEdits,
-          hasAttachments: Boolean(input.extraDirs && input.extraDirs.length > 0),
-        });
+    const hasAttachments = Boolean(input.extraDirs && input.extraDirs.length > 0);
+    const isNonAgyHarness = Boolean(
+      input.harness && input.harness !== 'auto' && input.harness !== 'agy',
+    );
+
+    let baseRoute: RouteDecisionSummary;
+    try {
+      baseRoute = await this.resolveRoute(tier, undefined, prompt, {
+        allowEdits,
+        hasAttachments,
+        ...(input.model?.trim() ? { preferredModel: input.model.trim() } : {}),
+      });
+    } catch (err) {
+      if (isNonAgyHarness && err instanceof AdapterError && err.code === 'QUOTA_EXHAUSTED') {
+        const eff = tier === 'auto' ? 'medium' : tier;
+        baseRoute = {
+          source: 'default',
+          driver: HARNESS_TO_DRIVER[input.harness as 'claude' | 'codex'],
+          groupId: HARNESS_TO_GROUP[input.harness as 'claude' | 'codex'],
+          provider: HARNESS_TO_DRIVER[input.harness as 'claude' | 'codex'],
+          ...(tier === 'auto' ? { requestedTier: 'auto' } : {}),
+          effectiveTier: eff,
+          loadLevel: tierToLoadLevel(eff),
+        };
+      } else {
+        throw err;
+      }
+    }
+
     const routeDecision = this.applyExplicitHarnessOverride(baseRoute, input.harness, input.model);
     const worker = this.resolveWorker(routeDecision);
     const effectiveHarness = this.harnessFromDriver(routeDecision.driver);
@@ -681,29 +945,37 @@ export class TaskExecutionEngine {
     }
     input.onRunCreated?.(runId);
 
-    const buildWorkerTask = (route: RouteDecisionSummary) => {
-      const effectiveModel = input.model?.trim() || route.modelId;
+    const buildWorkerTask = (
+      route: RouteDecisionSummary,
+      overrides?: {
+        prompt?: string;
+        mode?: ExecutionMode;
+        allowEdits?: boolean;
+        conversationId?: string | null;
+      },
+    ) => {
+      const effectiveModel = route.modelId;
       const effectiveEffort = input.effort?.trim() || route.effort;
-      const concreteTier: ConcreteTaskTier =
-        route.effectiveTier === 'fast'
-        || route.effectiveTier === 'low'
-        || route.effectiveTier === 'medium'
-        || route.effectiveTier === 'high'
-          ? route.effectiveTier
-          : 'medium';
+      const concreteTier = toConcreteTier(route.effectiveTier);
+      const stepMode = overrides?.mode ?? effectiveMode;
+      const stepAllowEdits = overrides?.allowEdits ?? allowEdits;
+      const stepConvId =
+        overrides && 'conversationId' in overrides
+          ? (overrides.conversationId ?? undefined)
+          : input.conversationId;
       return {
         runId: runId!,
-        prompt,
+        prompt: overrides?.prompt ?? prompt,
         cwd: effectiveCwd,
         ...(preparedWorktree ? { worktreeBranch: preparedWorktree.branch } : {}),
         ...(input.extraDirs && input.extraDirs.length > 0 ? { extraDirs: input.extraDirs } : {}),
         tier: concreteTier,
         groupId: route.groupId,
-        mode: effectiveMode,
-        allowEdits,
+        mode: stepMode,
+        allowEdits: stepAllowEdits,
         ...(effectiveModel ? { model: effectiveModel } : {}),
         ...(effectiveEffort ? { effort: effectiveEffort } : {}),
-        ...(input.conversationId ? { conversationId: input.conversationId } : {}),
+        ...(stepConvId ? { conversationId: stepConvId } : {}),
         ...(input.disableSlashCommands !== undefined
           ? { disableSlashCommands: input.disableSlashCommands }
           : {}),
@@ -745,51 +1017,330 @@ export class TaskExecutionEngine {
 
     let activeRoute = routeDecision;
     let activeWorker = worker;
+    let activeTaskPrompt = prompt;
+    let phasedSplitUsed = false;
+    let fallbackUsed = false;
+    const phaseTrace: string[] = [];
+
+    const { pinnedModelPolicy } = this.getEffectiveRoutingSettings();
+    const hasPinnedModel = Boolean(input.model?.trim());
+    const strictPinActive = pinnedModelPolicy === 'strict' && hasPinnedModel;
+
+    const effectiveSplit: SplitStrategy = input.splitStrategy ?? 'auto';
+    const shouldRunPhasedSplit =
+      !input.signal?.aborted &&
+      allowEdits &&
+      !input.conversationId &&
+      !strictPinActive &&
+      (effectiveSplit === 'phased' ||
+        (effectiveSplit === 'auto' &&
+          tier === 'auto' &&
+          activeRoute.decomposition?.shouldDecompose === true));
+
+    if (shouldRunPhasedSplit) {
+      const coordTier = toConcreteTier(activeRoute.decomposition?.coordinatorTier, 'high');
+      const targetWorkerTier = toConcreteTier(activeRoute.decomposition?.workerTier, 'medium');
+      let coordRoute = activeRoute;
+      if (toConcreteTier(activeRoute.effectiveTier) !== coordTier && this.coreAdapter) {
+        try {
+          const resolvedCoord = await this.resolveRoute(coordTier, undefined, undefined, {
+            allowEdits: false,
+            hasAttachments,
+          });
+          coordRoute = this.applyExplicitHarnessOverride(resolvedCoord, input.harness);
+        } catch {
+          coordRoute = activeRoute;
+        }
+      }
+      const coordWorker = this.resolveWorker(coordRoute);
+      const coordModelLabel = coordRoute.modelId ?? coordRoute.groupId;
+      input.onProgress?.(
+        `📐 Phase 1/2 [${coordRoute.effectiveTier.toUpperCase()} • ${coordModelLabel}]: Phân tích kiến trúc & lập đặc tả triển khai...`,
+      );
+
+      const architectPrompt = [
+        '[PHASE 1/2 — ARCHITECT BLUEPRINT (READ-ONLY PLAN MODE)]',
+        'Inspect only the essential files, resolve design trade-offs, and produce a concise surgical implementation blueprint (<1800 chars):',
+        '1) Target files & exact changes to make',
+        '2) Edge cases & safety/compatibility invariants',
+        '3) Exact verification commands to run',
+        'Do NOT modify any files in Phase 1.',
+        '',
+        prompt,
+      ].join('\n');
+
+      const phase1Outcome = await this.orchestrator.runStep({
+        runId,
+        worker: coordWorker,
+        task: buildWorkerTask(coordRoute, {
+          prompt: architectPrompt,
+          mode: 'plan',
+          allowEdits: false,
+          conversationId: null,
+        }),
+        signal: input.signal,
+        notifyChannelId: input.notifyChannelId,
+        ...(getWorktreeCardInfo ? { getWorktreeCardInfo } : {}),
+      });
+
+      if (phase1Outcome.outcome === 'cancelled' || phase1Outcome.outcome === 'hitl_required') {
+        const finalCoordRoute = attachResolution(coordRoute, phase1Outcome);
+        return {
+          dryRun: false,
+          runId,
+          workdir: safeWorkdir,
+          effectiveCwd,
+          workerName: coordWorker.name,
+          mode: effectiveMode,
+          isolation: effectiveIsolation,
+          ...(preparedWorktree ? { preparedWorktree } : {}),
+          routeDecision: finalCoordRoute,
+          fallbackUsed: false,
+          stepOutcome: phase1Outcome,
+        };
+      }
+
+      if (phase1Outcome.outcome === 'step_failed') {
+        const phase1NowMs = this.nowFn();
+        const phase1Cooled = this.store
+          .getActiveCooldownGroups(phase1NowMs)
+          .some((item) => item.groupId === coordRoute.groupId);
+        if (phase1Cooled) {
+          if (strictPinActive || !this.coreAdapter) {
+            return {
+              dryRun: false,
+              runId,
+              workdir: safeWorkdir,
+              effectiveCwd,
+              workerName: coordWorker.name,
+              mode: effectiveMode,
+              isolation: effectiveIsolation,
+              ...(preparedWorktree ? { preparedWorktree } : {}),
+              routeDecision: attachResolution(coordRoute, phase1Outcome),
+              fallbackUsed: false,
+              stepOutcome: phase1Outcome,
+            };
+          }
+          const retryTier = toConcreteTier(coordRoute.effectiveTier);
+          const retryExcludedModels = this.collectRetryExcludedModels(coordRoute, phase1NowMs);
+          let phase1Fallback: RouteDecisionSummary | undefined;
+          try {
+            const resolvedFallback = await this.resolveRoute(retryTier, phase1NowMs, prompt, {
+              allowEdits,
+              hasAttachments,
+              ...(retryExcludedModels.length > 0 ? { excludeModels: retryExcludedModels } : {}),
+            });
+            const candidate = this.applyExplicitHarnessOverride(resolvedFallback, input.harness);
+            if (
+              candidate.groupId !== coordRoute.groupId ||
+              (candidate.modelId && candidate.modelId !== coordRoute.modelId)
+            ) {
+              phase1Fallback = candidate;
+            }
+          } catch {
+            phase1Fallback = undefined;
+          }
+          if (!phase1Fallback) {
+            return {
+              dryRun: false,
+              runId,
+              workdir: safeWorkdir,
+              effectiveCwd,
+              workerName: coordWorker.name,
+              mode: effectiveMode,
+              isolation: effectiveIsolation,
+              ...(preparedWorktree ? { preparedWorktree } : {}),
+              routeDecision: attachResolution(coordRoute, phase1Outcome),
+              fallbackUsed: false,
+              stepOutcome: phase1Outcome,
+            };
+          }
+          this.onLog(
+            'warn',
+            'phase1_quota_fallback',
+            `Phase 1 group/model "${coordRoute.groupId}/${coordRoute.modelId ?? 'default'}" entered cooldown; falling back once to "${phase1Fallback.groupId}/${phase1Fallback.modelId ?? 'default'}".`,
+          );
+          activeRoute = phase1Fallback;
+          activeWorker = this.resolveWorker(activeRoute);
+          fallbackUsed = true;
+        }
+      }
+
+      const blueprintText =
+        phase1Outcome.outcome === 'auto_approved'
+          ? (phase1Outcome.reply ?? phase1Outcome.summary ?? '').trim().slice(0, 2400)
+          : '';
+
+      if (blueprintText) {
+        const resolvedPhase1Route = attachResolution(coordRoute, phase1Outcome);
+        phaseTrace.push(
+          `architect:${resolvedPhase1Route.effectiveTier}(${resolvedPhase1Route.resolvedModel ?? resolvedPhase1Route.modelId ?? resolvedPhase1Route.groupId})`,
+        );
+
+        let workerRoute = activeRoute;
+        if (this.coreAdapter) {
+          try {
+            const resolvedWorker = await this.resolveRoute(targetWorkerTier, undefined, undefined, {
+              allowEdits: true,
+              hasAttachments,
+            });
+            workerRoute = this.applyExplicitHarnessOverride(resolvedWorker, input.harness);
+          } catch {
+            workerRoute = this.applyExplicitHarnessOverride(
+              { ...activeRoute, modelId: undefined },
+              input.harness,
+            );
+          }
+        } else {
+          workerRoute = this.applyExplicitHarnessOverride(
+            {
+              ...activeRoute,
+              effectiveTier: targetWorkerTier,
+              loadLevel: tierToLoadLevel(targetWorkerTier),
+              modelId: undefined,
+            },
+            input.harness,
+          );
+        }
+
+        activeRoute = {
+          ...workerRoute,
+          ...(activeRoute.requestedTier ? { requestedTier: activeRoute.requestedTier } : {}),
+          ...(activeRoute.decomposition ? { decomposition: activeRoute.decomposition } : {}),
+          phasedSplitUsed: true,
+        };
+        activeWorker = this.resolveWorker(activeRoute);
+        phasedSplitUsed = true;
+        activeTaskPrompt = [
+          '[PHASE 2/2 — WORKER IMPLEMENTATION FROM ARCHITECT BLUEPRINT]',
+          'Follow the approved Phase-1 blueprint below surgically, apply the edits, and run verification commands:',
+          '<architect_blueprint>',
+          blueprintText,
+          '</architect_blueprint>',
+          '',
+          '[ORIGINAL TASK REQUEST]',
+          prompt,
+        ].join('\n');
+        const workerModelLabel = activeRoute.modelId ?? activeRoute.groupId;
+        input.onProgress?.(
+          `🛠️ Phase 2/2 [${activeRoute.effectiveTier.toUpperCase()} • ${workerModelLabel}]: Triển khai code & chạy kiểm chứng...`,
+        );
+        this.onLog(
+          'info',
+          'LOAD_SPLIT_PHASED',
+          `Phased load split architect=${resolvedPhase1Route.effectiveTier} -> worker=${activeRoute.effectiveTier} (${workerModelLabel}).`,
+        );
+      }
+    }
+
     let stepOutcome = await this.orchestrator.runStep({
       runId,
       worker: activeWorker,
-      task: buildWorkerTask(activeRoute),
+      task: buildWorkerTask(activeRoute, { prompt: activeTaskPrompt }),
       signal: input.signal,
       notifyChannelId: input.notifyChannelId,
       ...(getWorktreeCardInfo ? { getWorktreeCardInfo } : {}),
     });
     activeRoute = attachResolution(activeRoute, stepOutcome);
 
-    let fallbackUsed = false;
-    if (this.coreAdapter && stepOutcome.outcome === 'step_failed' && !input.signal?.aborted) {
+    if (
+      !fallbackUsed &&
+      !strictPinActive &&
+      this.coreAdapter &&
+      stepOutcome.outcome === 'step_failed' &&
+      !input.signal?.aborted
+    ) {
       const nowMs = this.nowFn();
       const cooled = this.store
         .getActiveCooldownGroups(nowMs)
         .some((item) => item.groupId === activeRoute.groupId);
       if (cooled) {
-        const retryTier: TaskTier =
-          activeRoute.effectiveTier === 'fast'
-          || activeRoute.effectiveTier === 'low'
-          || activeRoute.effectiveTier === 'medium'
-          || activeRoute.effectiveTier === 'high'
-            ? activeRoute.effectiveTier
-            : tier;
-        const fallbackRoute = await this.resolveRoute(retryTier, nowMs, prompt);
-        if (fallbackRoute.groupId !== activeRoute.groupId) {
+        const retryTier: TaskTier = toConcreteTier(activeRoute.effectiveTier);
+        const retryExcludedModels = this.collectRetryExcludedModels(activeRoute, nowMs);
+        const resolvedFallback = await this.resolveRoute(retryTier, nowMs, prompt, {
+          allowEdits,
+          hasAttachments,
+          ...(retryExcludedModels.length > 0 ? { excludeModels: retryExcludedModels } : {}),
+        });
+        const fallbackRoute = this.applyExplicitHarnessOverride(resolvedFallback, input.harness);
+        if (
+          fallbackRoute.groupId !== activeRoute.groupId ||
+          (fallbackRoute.modelId && fallbackRoute.modelId !== activeRoute.modelId)
+        ) {
           this.onLog(
             'warn',
             'core_route_fallback',
-            `Group "${activeRoute.groupId}" entered cooldown; retrying once via "${fallbackRoute.groupId}".`,
+            `Group/model "${activeRoute.groupId}/${activeRoute.modelId ?? 'default'}" entered cooldown; retrying once via "${fallbackRoute.groupId}/${fallbackRoute.modelId ?? 'default'}".`,
           );
-          activeRoute = fallbackRoute;
-          activeWorker = this.resolveWorker(fallbackRoute);
+          activeRoute = {
+            ...fallbackRoute,
+            ...(phasedSplitUsed ? { phasedSplitUsed: true } : {}),
+          };
+          activeWorker = this.resolveWorker(activeRoute);
           fallbackUsed = true;
           stepOutcome = await this.orchestrator.runStep({
             runId,
             worker: activeWorker,
-            task: buildWorkerTask(activeRoute),
+            task: buildWorkerTask(activeRoute, { prompt: activeTaskPrompt }),
             signal: input.signal,
             notifyChannelId: input.notifyChannelId,
             ...(getWorktreeCardInfo ? { getWorktreeCardInfo } : {}),
           });
           activeRoute = attachResolution(activeRoute, stepOutcome);
         }
+      } else if (
+        (phasedSplitUsed || (tier === 'auto' && effectiveSplit !== 'single')) &&
+        toConcreteTier(activeRoute.effectiveTier) !== 'high'
+      ) {
+        const prevTier = toConcreteTier(activeRoute.effectiveTier);
+        const nextTier = TIER_ESCALATION_ORDER[prevTier][0];
+        if (nextTier) {
+          try {
+            const escalatedBase = await this.resolveRoute(nextTier, nowMs, undefined, {
+              allowEdits,
+              hasAttachments,
+            });
+            const escalatedRoute = this.applyExplicitHarnessOverride(escalatedBase, input.harness);
+            this.onLog(
+              'warn',
+              'worker_failure_tier_escalated',
+              `Worker failed on tier "${prevTier}"; escalating once to tier "${nextTier}" (${escalatedRoute.modelId ?? escalatedRoute.groupId}).`,
+            );
+            input.onProgress?.(
+              `⬆️ Tự nâng bậc tải ${prevTier.toUpperCase()} -> ${nextTier.toUpperCase()} sau lỗi bước đầu...`,
+            );
+            activeRoute = {
+              ...escalatedRoute,
+              ...(phasedSplitUsed ? { phasedSplitUsed: true } : {}),
+              escalatedFromTier: prevTier,
+            };
+            activeWorker = this.resolveWorker(activeRoute);
+            fallbackUsed = true;
+            stepOutcome = await this.orchestrator.runStep({
+              runId,
+              worker: activeWorker,
+              task: buildWorkerTask(activeRoute, { prompt: activeTaskPrompt }),
+              signal: input.signal,
+              notifyChannelId: input.notifyChannelId,
+              ...(getWorktreeCardInfo ? { getWorktreeCardInfo } : {}),
+            });
+            activeRoute = attachResolution(activeRoute, stepOutcome);
+          } catch {
+            // Keep original stepOutcome if escalation tier is unavailable.
+          }
+        }
       }
+    }
+
+    if (phasedSplitUsed) {
+      phaseTrace.push(
+        `implement:${activeRoute.effectiveTier}(${activeRoute.resolvedModel ?? activeRoute.modelId ?? activeRoute.groupId})`,
+      );
+      activeRoute = {
+        ...activeRoute,
+        phasedSplitUsed: true,
+        phaseTrace,
+      };
     }
 
     let worktreeSummary: WorktreeSummary | undefined;

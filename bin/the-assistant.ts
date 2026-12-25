@@ -120,6 +120,26 @@ function parseTaskTier(raw: string | undefined): TaskTier {
   );
 }
 
+function parsePinnedModelPolicyEnv(env: NodeJS.ProcessEnv): 'flexible' | 'strict' | undefined {
+  const raw = env.THE_ASSISTANT_PINNED_MODEL_POLICY?.trim().toLowerCase();
+  if (!raw) return undefined;
+  if (raw === 'flexible' || raw === 'strict') return raw;
+  throw new ExecutionConfigError(
+    'INVALID_ENV',
+    `THE_ASSISTANT_PINNED_MODEL_POLICY must be "flexible" or "strict", got "${raw}".`,
+  );
+}
+
+function parseCapabilityModeEnv(env: NodeJS.ProcessEnv): 'tier_first' | 'capability_first' | undefined {
+  const raw = env.THE_ASSISTANT_CAPABILITY_MODE?.trim().toLowerCase();
+  if (!raw) return undefined;
+  if (raw === 'tier_first' || raw === 'capability_first') return raw;
+  throw new ExecutionConfigError(
+    'INVALID_ENV',
+    `THE_ASSISTANT_CAPABILITY_MODE must be "tier_first" or "capability_first", got "${raw}".`,
+  );
+}
+
 function parseMaxErrors(env: NodeJS.ProcessEnv): number {
   const raw = env.THE_ASSISTANT_MAX_CONSECUTIVE_ERRORS?.trim();
   if (!raw) return 2;
@@ -306,6 +326,8 @@ function cmdCheckEnv(args: string[]): number {
   const dbPath = process.env.THE_ASSISTANT_DB_PATH?.trim() || './data/the-assistant.sqlite';
   const logDir = process.env.THE_ASSISTANT_LOG_DIR?.trim() || './logs';
   const coreConfigured = Boolean(process.env.THE_CORE_ENTRY?.trim());
+  const defaultPinnedModelPolicy = parsePinnedModelPolicyEnv(process.env);
+  const defaultCapabilityMode = parseCapabilityModeEnv(process.env);
   const autoLearning = parseAutoLearningEnv(process.env);
   const radar = parseRadarSchedulerConfig(process.env);
   const fleet = parseFleetConfig(process.env);
@@ -322,6 +344,12 @@ function cmdCheckEnv(args: string[]): number {
       ...(discordConfig.guildId ? { guildId: discordConfig.guildId } : {}),
     },
     policy: { maxConsecutiveErrors },
+    routingSettings: {
+      pinnedModelPolicy: defaultPinnedModelPolicy ?? 'flexible',
+      pinnedModelPolicySource: defaultPinnedModelPolicy ? 'env' : 'default',
+      capabilityMode: defaultCapabilityMode ?? 'tier_first',
+      capabilityModeSource: defaultCapabilityMode ? 'env' : 'default',
+    },
     hitlScheduler: {
       timeoutSec: hitlScheduler.timeoutSec,
       sweepIntervalSec: hitlScheduler.sweepIntervalSec,
@@ -474,6 +502,8 @@ async function cmdRun(args: string[]): Promise<number> {
     checkExists: codexEnabled,
   }) ?? 'codex';
   const coreEntryPath = process.env.THE_CORE_ENTRY?.trim();
+  const defaultPinnedModelPolicy = parsePinnedModelPolicyEnv(process.env);
+  const defaultCapabilityMode = parseCapabilityModeEnv(process.env);
 
   const store = new AssistantStore({ dbPath: path.resolve(dbPath) });
   try {
@@ -545,6 +575,8 @@ async function cmdRun(args: string[]): Promise<number> {
       claudeCliBin,
       codexCliBin,
       coreAdapter,
+      ...(defaultPinnedModelPolicy ? { defaultPinnedModelPolicy } : {}),
+      ...(defaultCapabilityMode ? { defaultCapabilityMode } : {}),
       skipBinaryExistsCheck: false,
       onLog: logToStore,
     });
@@ -769,6 +801,8 @@ function cmdStart(): number {
   const dbPath = process.env.THE_ASSISTANT_DB_PATH?.trim() || './data/the-assistant.sqlite';
   const logDir = process.env.THE_ASSISTANT_LOG_DIR?.trim() || './logs';
   const coreEntryPath = process.env.THE_CORE_ENTRY?.trim();
+  const defaultPinnedModelPolicy = parsePinnedModelPolicyEnv(process.env);
+  const defaultCapabilityMode = parseCapabilityModeEnv(process.env);
   const agyTimeoutMs = parseAgyTimeoutMs(process.env);
   const disableSlashCommands = parseOptionalBool(process.env.AGY_CLI_DISABLE_SLASH_COMMANDS, false);
   const soulPath = process.env.THE_ASSISTANT_SOUL_PATH?.trim() || undefined;
@@ -815,6 +849,8 @@ function cmdStart(): number {
     coreEntryPath,
     coreBin: process.env.THE_CORE_BIN?.trim() || 'node',
     coreRootDir: process.env.THE_CORE_ROOT?.trim(),
+    ...(defaultPinnedModelPolicy ? { defaultPinnedModelPolicy } : {}),
+    ...(defaultCapabilityMode ? { defaultCapabilityMode } : {}),
   });
 
   let shutdownPromise: Promise<void> | null = null;

@@ -1,4 +1,5 @@
 import { redactSecrets } from '../policy/redact.ts';
+import type { ProjectUsageAnalytics } from '../store/sqlite-store.ts';
 import type { AiSkillImpactReview, StaticSkillImpactReport } from '../context/skill-impact.ts';
 
 export type HitlButtonAction = 'approve' | 'reject' | 'pause';
@@ -45,6 +46,9 @@ export interface TaskProgressCardInput {
   runId?: string | null;
   threadId?: string | null;
   elapsedSec?: number;
+  tierLabel?: string;
+  modelLabel?: string;
+  modeLabel?: string;
 }
 
 export interface WorktreeCardSummary {
@@ -63,6 +67,11 @@ export interface TaskProgressFinishedInput {
   runId?: string | null;
   threadId?: string | null;
   actor?: string;
+  elapsedSec?: number;
+  tierLabel?: string;
+  modelLabel?: string;
+  modeLabel?: string;
+  phaseTrace?: readonly string[];
   worktree?: WorktreeCardSummary;
 }
 
@@ -1232,17 +1241,38 @@ export function buildHotRepoResolvedCardUpdate(input: {
   };
 }
 
+export function formatElapsedDuration(totalSeconds: number): string {
+  const sec = Math.max(0, Math.floor(totalSeconds));
+  if (sec < 60) return `${sec}s`;
+  const mins = Math.floor(sec / 60);
+  const remSec = sec % 60;
+  if (mins < 60) return remSec > 0 ? `${mins}m ${remSec}s` : `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
+}
+
 export function buildTaskProgressCardPayload(input: TaskProgressCardInput): DiscordMessagePayload {
   const badge = input.status.toUpperCase();
+  const statusChip = input.status === 'running' ? '⚡ RUNNING' : '⏳ QUEUED';
   const fields: DiscordEmbedField[] = [
-    { name: 'Task ID', value: truncate(input.taskId, 100), inline: true },
-    { name: 'Status', value: badge, inline: true },
+    { name: 'Task ID', value: truncate(`\`${input.taskId}\``, 100), inline: true },
+    { name: 'Status', value: statusChip, inline: true },
   ];
-  if (input.runId) {
-    fields.push({ name: 'Run ID', value: truncate(input.runId, 100), inline: true });
-  }
   if (typeof input.elapsedSec === 'number' && Number.isFinite(input.elapsedSec) && input.elapsedSec >= 0) {
-    fields.push({ name: 'Elapsed', value: `${Math.floor(input.elapsedSec)}s`, inline: true });
+    fields.push({ name: 'Elapsed', value: formatElapsedDuration(input.elapsedSec), inline: true });
+  }
+  if (input.tierLabel?.trim()) {
+    fields.push({ name: 'Load Tier', value: truncate(input.tierLabel.trim(), 120), inline: true });
+  }
+  if (input.modelLabel?.trim()) {
+    fields.push({ name: 'Model / CLI', value: truncate(input.modelLabel.trim(), 140), inline: true });
+  }
+  if (input.modeLabel?.trim()) {
+    fields.push({ name: 'Mode', value: truncate(input.modeLabel.trim(), 100), inline: true });
+  }
+  if (input.runId) {
+    fields.push({ name: 'Run ID', value: truncate(`\`${input.runId}\``, 100), inline: true });
   }
   const defaultDetail = input.status === 'queued'
     ? 'Queued and waiting for single-flight runner...'
@@ -1255,7 +1285,12 @@ export function buildTaskProgressCardPayload(input: TaskProgressCardInput): Disc
         description: truncate(input.detail ?? defaultDetail, 1000),
         color: input.status === 'running' ? COLOR_RUNNING : COLOR_QUEUED,
         fields,
-        footer: { text: truncate(`Task ID: ${input.taskId}`, DISCORD_EMBED_FOOTER_MAX_LEN) },
+        footer: {
+          text: truncate(
+            `Task ID: ${input.taskId} • /stop hoặc bấm nút bên dưới để dừng an toàn`,
+            DISCORD_EMBED_FOOTER_MAX_LEN,
+          ),
+        },
         timestamp: new Date().toISOString(),
       },
     ],
@@ -1266,7 +1301,7 @@ export function buildTaskProgressCardPayload(input: TaskProgressCardInput): Disc
           {
             type: 2,
             style: 4,
-            label: 'Stop',
+            label: '⏹ Stop',
             custom_id: buildTaskStopCustomId(input.taskId),
           },
         ],
@@ -1301,6 +1336,13 @@ export function buildTaskProgressFinishedPayload(
   input: TaskProgressFinishedInput,
 ): DiscordMessagePayload {
   const badge = input.status.toUpperCase();
+  const statusChip = input.status === 'completed'
+    ? '✅ COMPLETED'
+    : input.status === 'waiting_hitl'
+      ? '🛡️ WAITING HITL'
+      : input.status === 'failed'
+        ? '❌ FAILED'
+        : '⏹️ CANCELLED';
   const color = input.status === 'completed'
     ? COLOR_LOW
     : input.status === 'waiting_hitl'
@@ -1310,11 +1352,29 @@ export function buildTaskProgressFinishedPayload(
         : COLOR_EXPIRED;
 
   const fields: DiscordEmbedField[] = [
-    { name: 'Task ID', value: truncate(input.taskId, 100), inline: true },
-    { name: 'Status', value: badge, inline: true },
+    { name: 'Task ID', value: truncate(`\`${input.taskId}\``, 100), inline: true },
+    { name: 'Status', value: statusChip, inline: true },
   ];
+  if (typeof input.elapsedSec === 'number' && Number.isFinite(input.elapsedSec) && input.elapsedSec >= 0) {
+    fields.push({ name: 'Duration', value: formatElapsedDuration(input.elapsedSec), inline: true });
+  }
+  if (input.tierLabel?.trim()) {
+    fields.push({ name: 'Load Tier', value: truncate(input.tierLabel.trim(), 120), inline: true });
+  }
+  if (input.modelLabel?.trim()) {
+    fields.push({ name: 'Model / CLI', value: truncate(input.modelLabel.trim(), 140), inline: true });
+  }
+  if (input.modeLabel?.trim()) {
+    fields.push({ name: 'Mode', value: truncate(input.modeLabel.trim(), 100), inline: true });
+  }
+  if (input.phaseTrace && input.phaseTrace.length > 0) {
+    fields.push({
+      name: 'Load Split Phases',
+      value: truncate(input.phaseTrace.map((p) => `\`${p}\``).join(' → '), 300),
+    });
+  }
   if (input.runId) {
-    fields.push({ name: 'Run ID', value: truncate(input.runId, 100), inline: true });
+    fields.push({ name: 'Run ID', value: truncate(`\`${input.runId}\``, 100), inline: true });
   }
   if (input.actor) {
     fields.push({ name: 'Actor', value: truncate(input.actor, 60), inline: true });
@@ -1339,7 +1399,7 @@ export function buildTaskProgressFinishedPayload(
           {
             type: 2,
             style: 4,
-            label: 'Stop',
+            label: '⏹ Stop',
             custom_id: buildTaskStopCustomId(input.taskId),
             disabled: true,
           },
@@ -1493,5 +1553,475 @@ export function buildResolvedCardUpdate(input: {
         ],
       },
     ],
+  };
+}
+
+export function renderQuotaBar(remainingPercent: number, slots = 10): string {
+  const clamped = Math.max(0, Math.min(100, remainingPercent));
+  const filled = Math.round((clamped / 100) * slots);
+  return `${'▰'.repeat(filled)}${'▱'.repeat(Math.max(0, slots - filled))}`;
+}
+
+export function buildHelpEmbed(topic?: string, brandLabel = 'the Assistant'): Record<string, unknown> {
+  const norm = (topic ?? 'overview').trim().toLowerCase() || 'overview';
+
+  if (norm === 'routing') {
+    return {
+      title: `🧠 Phân bậc tải • Chọn Model • Chia bậc tải (${brandLabel})`,
+      description: 'Pipeline 3 bước tối ưu quota & tốc độ thực thi đa CLI:',
+      color: COLOR_RUNNING,
+      fields: [
+        {
+          name: '1️⃣ Phân bậc tải (16 chiều EN + VI có/không dấu)',
+          value: [
+            '• `fast` (**NHE**): Hỏi đáp ngắn, status, ping, tra cứu nhanh.',
+            '• `low` (**NHE**): Sửa gọn 1 file, config, description, boilerplate.',
+            '• `medium` (**VUA**): Tính năng nhiều file, UI/UX, Slash command, viết test.',
+            '• `high` (**NANG**): Kiến trúc, gỡ lỗi sâu, bảo mật, điều phối liên-repo.',
+          ].join('\n'),
+        },
+        {
+          name: '2️⃣ Chọn Model & Failover theo họ Quota',
+          value: [
+            '• Tự lọc nhóm theo `capabilities` (`reasoning`, `code`, `text`).',
+            '• Failover nội nhóm theo họ quota (xoay sang họ model dự phòng cùng bậc trước khi hạ tier).',
+            '• Hỗ trợ đa CLI: `agy` (catalog chuẩn hóa), `claude`, `codex`.',
+          ].join('\n'),
+        },
+        {
+          name: '3️⃣ Chia bậc tải đa pha (Architect → Worker)',
+          value: [
+            '• Với tác vụ `NANG` có sửa code (`split:auto` hoặc `split:phased`):',
+            '  **Phase 1 (`high` • `plan`):** Đọc biên & xuất đặc tả phẫu thuật ngắn gọn.',
+            '  **Phase 2 (`low`/`medium` • worker):** Viết code & chạy test theo đặc tả (tiết kiệm ~50–65% quota bậc nặng; tự nâng bậc nếu lỗi).',
+            '• Dùng `/model action:test prompt:...` để xem thử kết quả phân & chia tải (0 tốn token)!',
+          ].join('\n'),
+        },
+        {
+          name: '4️⃣ Cài đặt nhanh (/setting & .env)',
+          value: [
+            '• `pinned_policy`: `flexible` *(mặc định: vẫn cho failover/leo thang/chia pha khi ghim model)* hoặc `strict` *(khóa cứng model ghim, tắt chia pha)*.',
+            '• `capability_mode`: `tier_first` *(mặc định: ưu tiên bậc tải trước, chỉ lọc capability tường minh)* hoặc `capability_first` *(ưu tiên capability & tự suy luận ở `route auto`)*.',
+          ].join('\n'),
+        },
+      ],
+      footer: { text: 'Gợi ý: /setting • /tier tier:auto split:auto • /model action:status • /model action:test' },
+      timestamp: new Date().toISOString(),
+    };
+  }
+
+  if (norm === 'tasks') {
+    return {
+      title: `⚡ Điều khiển Task, Thread & HITL (${brandLabel})`,
+      description: 'Luồng giao việc tự nhiên qua kênh/forum đã gắn project hoặc chạy lệnh lẻ:',
+      color: COLOR_LOW,
+      fields: [
+        {
+          name: 'Chat trực tiếp theo Thread / Forum',
+          value:
+            'Nhắn tin thẳng vào kênh đã `/bind` hoặc tạo bài trong `/forum` → bot tự mở thread riêng, giữ `conversationId` riêng cho từng CLI và cập nhật thẻ tiến độ trực tiếp.',
+        },
+        {
+          name: 'Lệnh điều khiển nhanh',
+          value: [
+            '• `/run prompt:... [tier] [split] [harness] [isolation]` — Xếp hàng task `--mode plan`.',
+            '• `/stop` (hoặc nút **⏹ Stop** trên thẻ) — Dừng ngay task đang chạy.',
+            '• `/new` — Reset ngữ cảnh hội thoại của thread hiện tại.',
+            '• `/busy mode:queue|steer` — Xếp hàng chờ (`queue`) hoặc bẻ lái sang tin mới (`steer`).',
+            '• `/pause` / `/resume` — Tạm dừng hoặc mở lại hàng đợi single-flight.',
+          ].join('\n'),
+        },
+        {
+          name: 'Cổng an toàn HITL (Fail-Closed)',
+          value:
+            'Mọi thao tác chạm secret/lệnh hệ thống/`git push`/xóa file tự dừng chờ duyệt qua thẻ **Approve / Reject / Pause**.',
+        },
+      ],
+      footer: { text: 'Gợi ý: /status • /kanban • /help topic:worktree' },
+      timestamp: new Date().toISOString(),
+    };
+  }
+
+  if (norm === 'worktree') {
+    return {
+      title: `🌿 Git Worktree Cô lập & Chạy song song Đa CLI`,
+      description: 'Giữ nhánh `main` sạch tuyệt đối khi thử nghiệm hoặc chạy nhiều CLI cùng lúc:',
+      color: COLOR_RESOLVED,
+      fields: [
+        {
+          name: 'Cô lập Worktree theo Thread / Project',
+          value:
+            'Bật bằng `/mode isolation:worktree` (hoặc lúc `/bind`, `/forum`). Mỗi thread làm việc trên nhánh git riêng và báo `diff --stat` ngay trên thẻ hoàn tất.',
+        },
+        {
+          name: 'Đối chiếu song song Đa CLI (`harness:all`)',
+          value:
+            'Chạy `/run prompt:... harness:all isolation:worktree` để tự tạo worktree độc lập cho từng CLI đang bật (`agy`, `claude`, `codex`).',
+        },
+        {
+          name: 'Quản lý & Dọn dẹp',
+          value:
+            '`/worktree action:list` • `/worktree action:inspect target:<id>` • `/worktree action:cleanup` • `/worktree action:remove`',
+        },
+      ],
+      footer: { text: 'Gợi ý: /worktree action:list • /mode harness:auto isolation:worktree' },
+      timestamp: new Date().toISOString(),
+    };
+  }
+
+  if (norm === 'memory') {
+    return {
+      title: `📚 Bộ nhớ kép (Dual-Memory) & Dynamic Skills Hub`,
+      description: 'Tách bạch rõ ghi chú cá nhân, thói quen vận hành và bài học kỹ thuật đã kiểm chứng:',
+      color: COLOR_RUNNING,
+      fields: [
+        {
+          name: 'Hồ sơ & Ghi chú cá nhân (Cục bộ)',
+          value: [
+            '• `/remember note:...` & `/user action:view|proposals` — Hồ sơ `USER.md` được bảo vệ.',
+            '• `/memory action:view|add|patch|remove` — Sổ tay `MEMORY.md` cá nhân.',
+            '• `/recall query:... [scope]` — Tìm kiếm toàn văn FTS5 lịch sử phiên & kết quả cũ.',
+          ].join('\n'),
+        },
+        {
+          name: 'Dynamic Skills Hub',
+          value:
+            '`/skills action:list|propose|candidates|review|preview|approve|partial|merge|reject` — Đề xuất & thẩm định `SKILL.md` từ các bài học code đã verify.',
+        },
+      ],
+      footer: { text: 'Gợi ý: /recall query:router • /skills action:list' },
+      timestamp: new Date().toISOString(),
+    };
+  }
+
+  if (norm === 'radar') {
+    return {
+      title: `📡 Hot-Repo Radar v2 (Dual-Sandbox)`,
+      description: 'Săn repo mã nguồn mở nổi bật và thử nghiệm an toàn qua 2 lớp sandbox tách biệt:',
+      color: COLOR_LOW,
+      fields: [
+        {
+          name: 'Quy trình 4 bước trên thẻ tương tác',
+          value: [
+            '1. `/radar action:scan` → Đăng thẻ repo kèm kiểm tra prompt-injection.',
+            '2. **🔍 Khảo sát code (Sandbox 1):** Clone chỉ-đọc cô lập, chat tự do trong thread.',
+            '3. **💡 Plan Ý tưởng / 🧪 Benchmark:** Lập kế hoạch cho project đích đã chọn.',
+            '4. **🚀 Triển khai (Sandbox 2 Worktree):** Code & chạy test trên nhánh tạm, duyệt giữ hoặc dọn sạch.',
+          ].join('\n'),
+        },
+      ],
+      footer: { text: 'Gợi ý: /radar action:status • /radar action:scan dry_run:true' },
+      timestamp: new Date().toISOString(),
+    };
+  }
+
+  return {
+    title: `🧭 Bảng điều khiển Slash (/) — ${brandLabel}`,
+    description:
+      'Gõ `/` trên Discord để chọn nhanh (hỗ trợ mô tả tiếng Việt tự động). Dùng `/help topic:<chuyên-mục>` để xem sâu từng phần:',
+    color: COLOR_RUNNING,
+    fields: [
+      {
+        name: '⚙️ Cài đặt ban đầu & Chính sách Định tuyến (/setting)',
+        value:
+          'Xem/đổi ngay không cần restart: `/setting` (`pinned_policy: flexible|strict` • `capability_mode: tier_first|capability_first` • `reset: defaults`). Giá trị gốc đặt trong `.env` lúc cài đặt.',
+      },
+      {
+        name: '⚡ Task & Luồng hội thoại',
+        value: '`/run` • `/status` • `/stop` • `/new` • `/busy` • `/pause` • `/resume` • `/kanban`',
+      },
+      {
+        name: '🧠 Phân bậc tải & Chọn Model',
+        value: '`/model` _(status / catalog / test 0-token / set / clear)_ • `/tier` _(auto/fast/low/medium/high + split)_ • `/mode`',
+      },
+      {
+        name: '📁 Project & Git Worktree',
+        value: '`/bind` • `/forum` • `/worktree` _(list / inspect / cleanup / remove / prune)_',
+      },
+      {
+        name: '📚 Bộ nhớ, Skills & Radar',
+        value: '`/memory` • `/recall` • `/remember` • `/user` • `/skills` • `/radar`',
+      },
+      {
+        name: '🖥️ Quota & Dàn máy (Fleet)',
+        value: '`/usage` _(limit / project)_ • `/fleet` _(tổng hợp hoặc chi tiết từng node)_',
+      },
+    ],
+    footer: { text: 'Chuyên mục chi tiết: /help topic:routing • tasks • worktree • memory • radar' },
+    timestamp: new Date().toISOString(),
+  };
+}
+
+export function buildUsageQuotaEmbed(input: {
+  title: string;
+  buckets?: ReadonlyArray<{
+    bucket: string;
+    remainingPercent: number;
+    usedPercent: number;
+    resetHint: string | null;
+    resetAtMs: number | null;
+  }>;
+  liveBuckets?: ReadonlyArray<{
+    bucket: string;
+    remainingPercent: number;
+    usedPercent: number;
+    resetHint: string | null;
+    resetAtMs: number | null;
+  }>;
+  projectRows?: ReadonlyArray<{
+    projectName: string;
+    bucket: string;
+    usedPercentTotal: number;
+    runCount: number;
+  }>;
+  projectAnalytics?: ProjectUsageAnalytics;
+}): Record<string, unknown> {
+  const fields: DiscordEmbedField[] = [];
+  let minRemaining = 100;
+  let description = 'Thống kê hạn mức tiêu thụ cộng dồn theo các lượt chạy đã hoàn tất.';
+  let footerText = 'Mẹo: dùng /tier tier:auto split:auto để tiết kiệm 50-65% quota bậc nặng';
+
+  if (input.buckets && input.buckets.length > 0) {
+    description =
+      'Hạn mức trực tiếp từ CLI — bộ định tuyến tự động xoay họ model / hạ bậc khi chạm ngưỡng bảo vệ.';
+    for (const b of input.buckets) {
+      if (b.remainingPercent < minRemaining) minRemaining = b.remainingPercent;
+      const resetLine = b.resetAtMs
+        ? `Reset: <t:${Math.floor(b.resetAtMs / 1000)}:R>`
+        : b.resetHint
+          ? `Reset: ${redactSecrets(b.resetHint)}`
+          : 'Reset: —';
+      fields.push({
+        name: redactSecrets(b.bucket),
+        value: truncate(
+          `\`${renderQuotaBar(b.remainingPercent)}\` **${b.remainingPercent.toFixed(1)}%** còn lại\nĐã dùng: ${b.usedPercent.toFixed(1)}% • ${resetLine}`,
+          300,
+        ),
+        inline: true,
+      });
+    }
+  } else if (input.projectAnalytics) {
+    const a = input.projectAnalytics;
+    const liveMap = new Map<string, { remainingPercent: number; usedPercent: number }>();
+    for (const lb of input.liveBuckets ?? []) {
+      liveMap.set(lb.bucket, { remainingPercent: lb.remainingPercent, usedPercent: lb.usedPercent });
+      if (lb.remainingPercent < minRemaining) minRemaining = lb.remainingPercent;
+    }
+
+    const periodLabel = a.period === '24h' ? '24h gần nhất' : a.period === '7d' ? '7 ngày gần nhất' : 'Toàn thời gian';
+    const updatedTag = a.lastUpdatedAt
+      ? ` • Cập nhật <t:${Math.floor(new Date(a.lastUpdatedAt).getTime() / 1000)}:R>`
+      : '';
+    const focusedRow = a.focusedProjectId
+      ? a.rankings.find((r) => r.projectId === a.focusedProjectId)
+      : undefined;
+
+    if (a.focusedProjectId && focusedRow) {
+      const rankLabel = a.focusedProjectRank ? `#${a.focusedProjectRank}/${a.totalProjects}` : `—/${a.totalProjects}`;
+      description = redactSecrets(
+        `Dự án **${focusedRow.projectName}** chiếm **${focusedRow.sharePercent.toFixed(1)}%** tổng tiêu thụ (hạng **${rankLabel}**) • Kỳ: **${periodLabel}** • **${focusedRow.runCount}** lượt (TB \`${focusedRow.avgPerRunPercent.toFixed(2)}%\`/lượt)${updatedTag}`,
+      );
+    } else if (a.focusedProjectId) {
+      const name = a.focusedProjectName ?? a.focusedProjectId;
+      description = redactSecrets(
+        `Dự án **${name}** • Kỳ: **${periodLabel}** • Tổng ${a.totalProjects} project có dữ liệu${updatedTag}`,
+      );
+    } else {
+      description = redactSecrets(
+        `Tổng hợp **${a.totalProjects}** project • Kỳ: **${periodLabel}** • Tổng **${a.totalRuns}** lượt chạy • Tổng tiêu thụ chính: **${a.totalUsedPercent.toFixed(2)}%** hạn mức${updatedTag}`,
+      );
+    }
+
+    if (a.rankings.length > 0) {
+      const top = a.rankings.slice(0, 10);
+      const displayRows = top.map((r, idx) => ({ r, rank: idx + 1 }));
+      if (
+        a.focusedProjectId
+        && !top.some((r) => r.projectId === a.focusedProjectId)
+        && focusedRow
+        && a.focusedProjectRank
+      ) {
+        displayRows.push({ r: focusedRow, rank: a.focusedProjectRank });
+      }
+      const rankLines = displayRows.map(({ r, rank }) => {
+        const prefix = a.focusedProjectId && r.projectId === a.focusedProjectId ? '👉 ' : '';
+        return `${prefix}**${rank}. ${r.projectName}** — \`${renderQuotaBar(r.sharePercent)}\` **${r.sharePercent.toFixed(1)}%** (\`${r.usedPercentTotal.toFixed(2)}%\` limit • ${r.runCount} lượt • TB \`${r.avgPerRunPercent.toFixed(2)}%\`/lượt)`;
+      });
+      if (a.rankings.length > top.length) {
+        rankLines.push(`_... +${a.rankings.length - top.length} project khác_`);
+      }
+      fields.push({
+        name: '🏆 Tỷ trọng tiêu thụ theo Project',
+        value: truncate(redactSecrets(rankLines.join('\n')), 1000),
+      });
+    }
+
+    if (a.bucketDetails.length > 0) {
+      const bucketLines = a.bucketDetails.slice(0, 10).map((b) => {
+        const parts = [
+          `• **${b.projectName}** (\`${b.bucket}\`): **${b.usedPercentTotal.toFixed(2)}%** limit (**${b.shareOfBucketPercent.toFixed(1)}%** tỷ trọng)`,
+          `**${b.runCount}** lượt`,
+          `TB \`${b.avgPerRunPercent.toFixed(2)}%\``,
+        ];
+        if (b.maxRunPercent !== null) {
+          parts.push(`đỉnh \`${b.maxRunPercent.toFixed(2)}%\``);
+        }
+        if (a.period === 'all' && b.last24hPercent !== null) {
+          parts.push(`24h: \`${b.last24hPercent.toFixed(2)}%\` / 7d: \`${(b.last7dPercent ?? 0).toFixed(2)}%\``);
+        }
+        const live = liveMap.get(b.bucket);
+        if (live) {
+          parts.push(`còn \`${live.remainingPercent.toFixed(1)}%\``);
+        }
+        return parts.join(' • ');
+      });
+      if (a.bucketDetails.length > 10) {
+        bucketLines.push(`_... +${a.bucketDetails.length - 10} dòng bucket khác_`);
+      }
+      fields.push({
+        name: '📊 Chi tiết theo Bucket Quota',
+        value: truncate(redactSecrets(bucketLines.join('\n')), 1000),
+      });
+    }
+
+    if (a.tierBreakdown.length > 0) {
+      const tierLines = a.tierBreakdown.slice(0, 8).map(
+        (t) =>
+          `• \`${t.tier}\`: \`${renderQuotaBar(t.sharePercent, 8)}\` **${t.sharePercent.toFixed(1)}%** (\`${t.usedPercentTotal.toFixed(2)}%\` limit • ${t.runCount} lượt • TB \`${t.avgPerRunPercent.toFixed(2)}%\`)`,
+      );
+      fields.push({
+        name: '⚡ Phân bổ theo Bậc tải (Tier)',
+        value: truncate(redactSecrets(tierLines.join('\n')), 1000),
+      });
+    }
+
+    if (a.modelBreakdown.length > 0 || a.phasedSplitRuns > 0) {
+      const modelLines = a.modelBreakdown.slice(0, 6).map(
+        (m) =>
+          `• \`${m.model}\`${m.harness ? ` (${m.harness})` : ''}: **${m.sharePercent.toFixed(1)}%** (\`${m.usedPercentTotal.toFixed(2)}%\` limit • ${m.runCount} lượt)`,
+      );
+      if (a.phasedSplitRuns > 0) {
+        const scopeRunCount = focusedRow ? focusedRow.runCount : a.totalRuns;
+        modelLines.push(`• Chia pha tự động (\`split\`): **${a.phasedSplitRuns}** / **${scopeRunCount}** lượt`);
+      }
+      fields.push({
+        name: '🤖 Top Model & Chia bậc tải',
+        value: truncate(redactSecrets(modelLines.join('\n')), 1000),
+      });
+    }
+
+    const basisHint =
+      a.primaryBucketBasis === '5h_primary'
+        ? 'Tỷ trọng tổng hợp tính theo bucket 5h chính; chi tiết cả 5h & tuần ở mục Bucket • '
+        : '';
+    footerText = `${basisHint}/usage scope:project period:24h|7d|all target:current|all`;
+  } else if (input.projectRows && input.projectRows.length > 0) {
+    const lines = input.projectRows.slice(0, 15).map(
+      (r) => `• **${r.projectName}** (\`${r.bucket}\`): **${r.usedPercentTotal.toFixed(2)}%** qua **${r.runCount}** lượt chạy`,
+    );
+    fields.push({
+      name: 'Tiêu thụ theo Project',
+      value: truncate(redactSecrets(lines.join('\n')), 1000),
+    });
+  }
+
+  const color =
+    input.projectAnalytics && (!input.liveBuckets || input.liveBuckets.length === 0)
+      ? COLOR_RUNNING
+      : minRemaining <= 10
+        ? COLOR_HIGH
+        : minRemaining <= 25
+          ? COLOR_PAUSED
+          : COLOR_LOW;
+  return {
+    title: truncate(`📊 ${redactSecrets(input.title)}`, 250),
+    description: truncate(description, 4000),
+    color,
+    fields,
+    footer: { text: truncate(footerText, DISCORD_EMBED_FOOTER_MAX_LEN) },
+    timestamp: new Date().toISOString(),
+  };
+}
+
+export function buildKanbanBoardEmbed(
+  projectName: string,
+  items: ReadonlyArray<{ title: string; columnStatus: string }>,
+): Record<string, unknown> {
+  const columnMeta: ReadonlyArray<{ key: string; label: string }> = [
+    { key: 'in_progress', label: '⚡ ĐANG CHẠY (IN PROGRESS)' },
+    { key: 'review', label: '🛡️ CHỜ DUYỆT (REVIEW)' },
+    { key: 'todo', label: '📋 HÀNG ĐỢI (TODO)' },
+    { key: 'blocked', label: '🔴 TẠM DỪNG / LỖI (BLOCKED)' },
+    { key: 'done', label: '✅ HOÀN TẤT (DONE)' },
+  ];
+  const fields: DiscordEmbedField[] = [];
+  for (const col of columnMeta) {
+    const matched = items.filter((i) => i.columnStatus === col.key);
+    if (matched.length === 0) continue;
+    const body = matched
+      .slice(0, 6)
+      .map((i) => `• ${truncate(i.title, 90)}`)
+      .join('\n');
+    const more = matched.length > 6 ? `\n_... +${matched.length - 6} mục khác_` : '';
+    fields.push({
+      name: `${col.label} (${matched.length})`,
+      value: truncate(`${body}${more}`, 900),
+      inline: col.key === 'done' || col.key === 'blocked' ? true : false,
+    });
+  }
+  return {
+    title: truncate(`📋 Kanban — ${projectName} (${items.length} tasks)`, 250),
+    description: fields.length === 0 ? 'Bảng Kanban hiện đang trống.' : 'Trạng thái công việc tự động đồng bộ từ các thread trong kênh:',
+    color: COLOR_RUNNING,
+    fields,
+    timestamp: new Date().toISOString(),
+  };
+}
+
+export function buildRoutingSettingsEmbed(input: {
+  title?: string;
+  pinnedModelPolicy: 'flexible' | 'strict';
+  pinnedModelPolicySource: 'runtime' | 'env' | 'default';
+  capabilityMode: 'tier_first' | 'capability_first';
+  capabilityModeSource: 'runtime' | 'env' | 'default';
+  projectSummary?: string;
+}): Record<string, unknown> {
+  const sourceLabel = (src: 'runtime' | 'env' | 'default'): string =>
+    src === 'runtime' ? 'runtime `/setting`' : src === 'env' ? '`.env` install' : 'default';
+  const pinDesc = input.pinnedModelPolicy === 'strict'
+    ? '**`strict`** — Khóa cứng model ghim (tắt chia pha 2 bước, failover & leo thang khi đang ghim).'
+    : '**`flexible`** — Vẫn cho failover, leo thang & chia pha bỏ qua model ghim khi cần.';
+  const capDesc = input.capabilityMode === 'capability_first'
+    ? '**`capability_first`** — Ưu tiên nhóm khớp capability trước bậc tải & tự suy luận ở `route auto`.'
+    : '**`tier_first`** — Ưu tiên thứ tự bậc tải (`tIdx`) trước; chỉ lọc capability khi truyền tường minh.';
+
+  return {
+    title: truncate(input.title ?? '⚙️ Cài đặt Định tuyến & Chính sách Model (/setting)', 250),
+    description:
+      'Có thể cấu hình sẵn trong `.env` lúc cài đặt hoặc đổi nóng ngay tại đây (lưu trong SQLite `daemon_state`).',
+    color: COLOR_RUNNING,
+    fields: [
+      {
+        name: `1️⃣ Pinned Model Policy (nguồn: ${sourceLabel(input.pinnedModelPolicySource)})`,
+        value: pinDesc,
+      },
+      {
+        name: `2️⃣ Capability Routing Mode (nguồn: ${sourceLabel(input.capabilityModeSource)})`,
+        value: capDesc,
+      },
+      ...(input.projectSummary
+        ? [{ name: 'Project kênh này', value: truncate(input.projectSummary, 400) }]
+        : []),
+      {
+        name: 'Cách dùng nhanh',
+        value: [
+          '• `/setting pinned_policy:flexible|strict`',
+          '• `/setting capability_mode:tier_first|capability_first`',
+          '• `/setting reset:defaults` _(trả về mặc định `.env`)_',
+        ].join('\n'),
+      },
+    ],
+    footer: { text: 'Xem hướng dẫn đầy đủ: /help • /help topic:routing' },
+    timestamp: new Date().toISOString(),
   };
 }

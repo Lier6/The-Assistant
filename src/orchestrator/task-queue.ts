@@ -6,7 +6,7 @@ import {
   formatFleetSummaryEmbed,
   type FleetConfig,
 } from '../fleet/index.ts';
-import type { AgyUsageEvaluation } from '../adapters/quota-classifier.ts';
+import { resolveRelevantUsageBuckets, type AgyUsageEvaluation } from '../adapters/quota-classifier.ts';
 import type { CoreCliAdapter, CoreRadarItem } from '../adapters/core-cli-adapter.ts';
 import {
   cleanupAttachmentDir,
@@ -17,17 +17,22 @@ import {
   type OutboundDiscordAttachment,
 } from '../discord/attachments.ts';
 import {
+  buildHelpEmbed,
   buildHotRepoFollowupCardPayload,
   buildHotRepoPlanReadyCardPayload,
   buildHotRepoProposalCardPayload,
   buildHotRepoResolvedCardUpdate,
   buildHotRepoWorktreeReviewCardPayload,
+  buildKanbanBoardEmbed,
   buildProposalResolvedCardUpdate,
+  buildRoutingSettingsEmbed,
   buildSkillProposalCardPayload,
   buildTaskProgressCardPayload,
   buildTaskProgressFinishedPayload,
+  buildUsageQuotaEmbed,
   splitDiscordMarkdown,
   truncate,
+  type DiscordEmbedField,
   type DiscordMessagePayload,
   type WorktreeCardSummary,
 } from '../discord/cards.ts';
@@ -76,16 +81,23 @@ import {
   type IsolationMode,
 } from '../policy/worktree.ts';
 import {
+  VALID_PINNED_MODEL_POLICIES,
   VALID_PROJECT_HARNESSES,
+  VALID_PROJECT_SPLIT_STRATEGIES,
+  VALID_ROUTING_CAPABILITY_MODES,
   shouldRequeueTaskOnHitlApproval,
   type AssistantStore,
   type BusyInputMode,
+  type PinnedModelPolicy,
   type ProjectDefaultMode,
   type ProjectDefaultTier,
   type ProjectHarness,
   type ProjectIsolationMode,
   type ProjectRecord,
+  type ProjectSplitStrategy,
+  type ProjectUsagePeriod,
   type ProposalRecord,
+  type RoutingCapabilityMode,
   type TaskQueueRecord,
   type ThreadRecord,
 } from '../store/sqlite-store.ts';
@@ -174,6 +186,10 @@ interface ActiveTaskState {
   editTimer: ReturnType<typeof setTimeout> | null;
   editInFlight: Promise<void> | null;
   finalized: boolean;
+  tierLabel?: string;
+  modelLabel?: string;
+  modeLabel?: string;
+  phaseTrace?: readonly string[];
 }
 
 const DEFAULT_PROGRESS_EDIT_THROTTLE_MS = 1_500;
@@ -366,6 +382,9 @@ export class SingleFlightTaskQueue {
     isolation?: IsolationMode;
     harness?: ProjectHarness;
     perHarnessWorktree?: boolean;
+    requestedTier?: ProjectDefaultTier;
+    preferredModel?: string;
+    splitStrategy?: ProjectSplitStrategy;
     source: string;
     requestedBy: string;
     channelId?: string | null;
@@ -393,6 +412,9 @@ export class SingleFlightTaskQueue {
       ...(effectiveIsolation ? { isolationMode: effectiveIsolation } : {}),
       ...(input.harness ? { harness: input.harness } : {}),
       ...(input.perHarnessWorktree ? { perHarnessWorktree: true } : {}),
+      ...(input.requestedTier ? { requestedTier: input.requestedTier } : {}),
+      ...(input.preferredModel?.trim() ? { preferredModel: input.preferredModel.trim() } : {}),
+      ...(input.splitStrategy ? { splitStrategy: input.splitStrategy } : {}),
       source: input.source,
       requestedBy: input.requestedBy,
       channelId: input.channelId ?? null,
@@ -488,6 +510,9 @@ export class SingleFlightTaskQueue {
       runId: active.runId,
       threadId: active.threadId,
       elapsedSec,
+      ...(active.tierLabel ? { tierLabel: active.tierLabel } : {}),
+      ...(active.modelLabel ? { modelLabel: active.modelLabel } : {}),
+      ...(active.modeLabel ? { modeLabel: active.modeLabel } : {}),
     });
 
     const editPromise = this.notifier
@@ -528,6 +553,7 @@ export class SingleFlightTaskQueue {
     if (!targetChannelId || !active.progressMessageId || !this.notifier?.editChannelMessage) {
       return;
     }
+    const elapsedSec = Math.max(0, Math.floor((this.nowFn() - active.startedAtMs) / 1000));
     const payload = buildTaskProgressFinishedPayload({
       taskId: active.taskId,
       title: active.title,
@@ -535,6 +561,11 @@ export class SingleFlightTaskQueue {
       summary,
       runId: active.runId,
       threadId: active.threadId,
+      elapsedSec,
+      ...(active.tierLabel ? { tierLabel: active.tierLabel } : {}),
+      ...(active.modelLabel ? { modelLabel: active.modelLabel } : {}),
+      ...(active.modeLabel ? { modeLabel: active.modeLabel } : {}),
+      ...(active.phaseTrace && active.phaseTrace.length > 0 ? { phaseTrace: active.phaseTrace } : {}),
       ...(actor ? { actor } : {}),
       ...(worktree ? { worktree } : {}),
     });
@@ -1442,8 +1473,297 @@ export class SingleFlightTaskQueue {
   }
 
   async handleSlashCommand(event: SlashCommandEvent): Promise<SlashCommandResponse> {
+    if (event.commandName === 'help') {
+      return {
+        content: '',
+        embeds: [buildHelpEmbed(event.options.topic, 'the Assistant')],
+        ephemeral: true,
+      };
+    }
+
+    if (event.commandName === 'setting') {
+      const rawPin = (event.options.pinned_policy ?? '').trim().toLowerCase();
+      const rawCap = (event.options.capability_mode ?? '').trim().toLowerCase();
+      const rawReset = (event.options.reset ?? '').trim().toLowerCase();
+      const { project: proj } = await this.resolveProjectForChannelAsync(event.channelId);
+      const projectSummary = proj
+        ? `**${proj.name}** • tier=\`${proj.defaultTier}\` • split=\`${proj.splitStrategy}\` • pinned=\`${proj.preferredModel ?? 'none (auto)'}\``
+        : undefined;
+
+      const buildSettingsResponse = (title: string, ephemeral: boolean): SlashCommandResponse => {
+        const eff = this.engine.getEffectiveRoutingSettings
+          ? this.engine.getEffectiveRoutingSettings()
+          : {
+              pinnedModelPolicy: this.store.getPinnedModelPolicyOverride() ?? 'flexible',
+              pinnedModelPolicySource: (this.store.getPinnedModelPolicyOverride() ? 'runtime' : 'default') as 'runtime' | 'env' | 'default',
+              capabilityMode: this.store.getRoutingCapabilityModeOverride() ?? 'tier_first',
+              capabilityModeSource: (this.store.getRoutingCapabilityModeOverride() ? 'runtime' : 'default') as 'runtime' | 'env' | 'default',
+            };
+        return {
+          content: '',
+          embeds: [
+            buildRoutingSettingsEmbed({
+              title,
+              ...eff,
+              ...(projectSummary ? { projectSummary } : {}),
+            }),
+          ],
+          ...(ephemeral ? { ephemeral: true } : {}),
+        };
+      };
+
+      if (rawReset) {
+        if (rawReset !== 'defaults') {
+          return { content: `Invalid \`reset\` value "${rawReset}". Allowed: \`defaults\`.`, ephemeral: true };
+        }
+        this.store.setPinnedModelPolicyOverride(null);
+        this.store.setRoutingCapabilityModeOverride(null);
+        this.onLog('info', 'routing_settings_reset', `Reset routing settings to install defaults by ${event.userId}.`);
+        return buildSettingsResponse('♻️ Đã đặt lại cài đặt định tuyến về mặc định (.env)', false);
+      }
+
+      if (!rawPin && !rawCap) {
+        return buildSettingsResponse('⚙️ Cài đặt Định tuyến & Chính sách Model (/setting)', true);
+      }
+
+      if (rawPin && !VALID_PINNED_MODEL_POLICIES.has(rawPin as PinnedModelPolicy)) {
+        return { content: `Invalid \`pinned_policy\` "${rawPin}". Allowed: \`flexible\`, \`strict\`.`, ephemeral: true };
+      }
+      if (rawCap && !VALID_ROUTING_CAPABILITY_MODES.has(rawCap as RoutingCapabilityMode)) {
+        return { content: `Invalid \`capability_mode\` "${rawCap}". Allowed: \`tier_first\`, \`capability_first\`.`, ephemeral: true };
+      }
+      if (rawPin) {
+        this.store.setPinnedModelPolicyOverride(rawPin as PinnedModelPolicy);
+      }
+      if (rawCap) {
+        this.store.setRoutingCapabilityModeOverride(rawCap as RoutingCapabilityMode);
+      }
+      this.onLog(
+        'info',
+        'routing_settings_updated',
+        `Updated routing settings (pinned_policy=${rawPin || 'unchanged'}, capability_mode=${rawCap || 'unchanged'}) by ${event.userId}.`,
+      );
+      return buildSettingsResponse('✅ Đã cập nhật cài đặt định tuyến (/setting)', false);
+    }
+
+    if (event.commandName === 'model') {
+      const action = (event.options.action ?? 'status').trim().toLowerCase() || 'status';
+      const rawModelArg = (event.options.model ?? '').trim();
+      const rawPromptArg = (event.options.prompt ?? '').trim();
+      const { project: proj } = await this.resolveProjectForChannelAsync(event.channelId);
+
+      if (action === 'set') {
+        if (!proj) {
+          return { content: 'This channel is not bound to a project. Run `/bind` first.', ephemeral: true };
+        }
+        if (!rawModelArg) {
+          return {
+            content: 'Usage: `/model action:set model:<model-slug-or-name>` (hoặc `/model action:clear` để quay về tự động).',
+            ephemeral: true,
+          };
+        }
+        const updated = this.store.updateProjectSettings(proj.id, { preferredModel: rawModelArg })!;
+        this.onLog('info', 'project_model_pinned', `Pinned preferredModel="${rawModelArg}" for project ${proj.id} by ${event.userId}.`);
+        return {
+          content: redactSecrets(
+            `Đã ghim model ưu tiên **\`${updated.preferredModel}\`** cho project **${updated.name}** (dùng \`/model action:clear\` để quay về chọn model tự động theo bậc tải).`,
+          ),
+        };
+      }
+
+      if (action === 'clear') {
+        if (!proj) {
+          return { content: 'This channel is not bound to a project. Run `/bind` first.', ephemeral: true };
+        }
+        const updated = this.store.updateProjectSettings(proj.id, { preferredModel: null })!;
+        this.onLog('info', 'project_model_cleared', `Cleared preferredModel for project ${proj.id} by ${event.userId}.`);
+        return {
+          content: redactSecrets(
+            `Đã gỡ model ghim cho project **${updated.name}** — quay về định tuyến tự động (tier=\`${updated.defaultTier}\`, split=\`${updated.splitStrategy}\`).`,
+          ),
+        };
+      }
+
+      if (action === 'catalog') {
+        const models = await this.engine.inspectAvailableModels();
+        const harnesses = this.engine.listEnabledHarnesses();
+        const fields: DiscordEmbedField[] = [
+          {
+            name: 'CLI Harnesses đang bật',
+            value: harnesses.length > 0 ? harnesses.map((h) => `\`${h}\``).join(', ') : '(không có)',
+            inline: true,
+          },
+          {
+            name: 'Project hiện tại',
+            value: proj
+              ? `**${proj.name}**\ntier=\`${proj.defaultTier}\` • split=\`${proj.splitStrategy}\`\npinned=\`${proj.preferredModel ?? 'none (auto)'}\``
+              : 'Chưa gắn project (`/bind`)',
+            inline: true,
+          },
+        ];
+        if (models.length > 0) {
+          const lines = models
+            .slice(0, 18)
+            .map((m) => `• **${m.displayName}** (\`${m.slug}\`)`);
+          const extra = models.length > 18 ? `\n_... +${models.length - 18} model khác_` : '';
+          fields.push({
+            name: `Danh mục Model CLI (${models.length})`,
+            value: truncate(`${lines.join('\n')}${extra}`, 1000),
+          });
+        } else {
+          fields.push({
+            name: 'Danh mục Model CLI',
+            value: 'Không lấy được danh sách trực tiếp từ `agy models` (sẽ dùng model cấu hình từ Core JSON).',
+          });
+        }
+        return {
+          content: '',
+          embeds: [
+            {
+              title: '🗂️ Model Catalog & CLI Harnesses',
+              description: 'Dùng `/model action:set model:<tên>` để ghim model hoặc giữ `auto` để bộ định tuyến xoay họ model tự động.',
+              color: 0x2563eb,
+              fields,
+              timestamp: new Date().toISOString(),
+            },
+          ],
+          ephemeral: true,
+        };
+      }
+
+      if (action === 'test') {
+        if (!rawPromptArg) {
+          return {
+            content: 'Cách dùng: `/model action:test prompt:<câu lệnh muốn thử phân bậc & chia tải>` (0 tốn token).',
+            ephemeral: true,
+          };
+        }
+        try {
+          const preview = await this.engine.resolveRoute('auto', this.nowFn(), rawPromptArg, {
+            allowEdits: true,
+            dryRun: true,
+          });
+          const fallbackLine = preview.fallbackCandidates && preview.fallbackCandidates.length > 0
+            ? preview.fallbackCandidates.map((c) => `\`${c.groupId}/${c.modelId}\``).join(' → ')
+            : 'Theo cấu hình fallbackTiers';
+          const dec = preview.decomposition;
+          const splitText = dec
+            ? dec.shouldDecompose
+              ? `✅ **Nên chia pha** (\`${dec.strategy}\`)\n• Phase 1 (Architect): \`${dec.coordinatorTier.toUpperCase()}\` (chỉ đọc & lập đặc tả)\n• Phase 2 (Worker): \`${dec.workerTier.toUpperCase()}\` (sửa code & test${dec.escalateToTier ? `, lỗi -> nâng lên \`${dec.escalateToTier.toUpperCase()}\`` : ''})\n_${dec.quotaOptimizationNote ?? ''}_`
+              : `⚡ **Chạy thẳng 1 pha** (\`single_pass\` trên \`${preview.effectiveTier.toUpperCase()}\`)\n_${dec.quotaOptimizationNote ?? ''}_`
+            : 'Chạy 1 pha tiêu chuẩn.';
+          return {
+            content: '',
+            embeds: [
+              {
+                title: '🧪 Kết quả Thử Phân Bậc • Chọn Model • Chia Tải (0 Token)',
+                description: truncate(`**Prompt mẫu:** ${redactSecrets(rawPromptArg)}`, 450),
+                color: preview.loadLevel === 'NANG' ? 0xdc2626 : preview.loadLevel === 'VUA' ? 0x2563eb : 0x16a34a,
+                fields: [
+                  {
+                    name: 'Bậc tải & Mức độ',
+                    value: `**${preview.effectiveTier.toUpperCase()}** (\`${preview.loadLevel ?? 'VUA'}\`)${preview.category ? `\nLoại: \`${preview.category}\`` : ''}`,
+                    inline: true,
+                  },
+                  {
+                    name: 'Điểm & Độ tin cậy',
+                    value: `Score: **${preview.autoScore ?? '—'}**\nConfidence: **${preview.autoConfidence ?? '—'}**`,
+                    inline: true,
+                  },
+                  {
+                    name: 'Model được chọn',
+                    value: `Group: \`${preview.groupId}\`\nModel: **\`${preview.modelId ?? preview.driver}\`**`,
+                    inline: true,
+                  },
+                  {
+                    name: 'Chuỗi Failover dự phòng',
+                    value: truncate(fallbackLine, 500),
+                  },
+                  {
+                    name: 'Quy trình Chia Bậc Tải (Architect → Worker)',
+                    value: truncate(splitText, 900),
+                  },
+                  ...(preview.autoReason
+                    ? [{ name: 'Chi tiết tín hiệu', value: truncate(`\`${preview.autoReason}\``, 400) }]
+                    : []),
+                ],
+                timestamp: new Date().toISOString(),
+              },
+            ],
+            ephemeral: true,
+          };
+        } catch (err) {
+          const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+          return { content: `Lỗi \`/model action:test\`: ${safeMsg}`, ephemeral: true };
+        }
+      }
+
+      if (action !== 'status') {
+        return {
+          content: `Hành động \`/model\` "${action}" không hợp lệ. Hỗ trợ: status, catalog, test, set, clear.`,
+          ephemeral: true,
+        };
+      }
+
+      // action === 'status'
+      const nowMs = this.nowFn();
+      const tierMatrixLines: string[] = [];
+      for (const t of ['high', 'medium', 'low', 'fast'] as const) {
+        try {
+          const r = await this.engine.resolveRoute(t, nowMs, undefined, { dryRun: true });
+          const fb = r.fallbackCandidates?.[0]
+            ? ` _(dự phòng: \`${r.fallbackCandidates[0].modelId}\`)_`
+            : '';
+          tierMatrixLines.push(
+            `• **${t.toUpperCase()}** (\`${r.loadLevel ?? '—'}\`) → \`${r.groupId}\` / **\`${r.modelId ?? r.driver}\`**${fb}`,
+          );
+        } catch (err) {
+          const safeErr = redactSecrets(err instanceof Error ? err.message : String(err));
+          tierMatrixLines.push(`• **${t.toUpperCase()}** → ⚠️ ${truncate(safeErr, 110)}`);
+        }
+      }
+      const cooldowns = this.store.getActiveCooldownGroups(nowMs);
+      const cooldownText = cooldowns.length > 0
+        ? cooldowns
+            .map(
+              (c) =>
+                `• \`${c.groupId}\` (${c.reason}) — mở lại <t:${Math.floor(c.cooldownUntilMs / 1000)}:R>`,
+            )
+            .join('\n')
+        : '✅ Không có nhóm model nào bị khóa cooldown.';
+      const projText = proj
+        ? `**${proj.name}**\nTier: \`${proj.defaultTier}\` • Split: \`${proj.splitStrategy}\` • CLI: \`${proj.defaultHarness}\`\nModel ghim: \`${proj.preferredModel ?? 'none (tự động)'}\``
+        : 'Chưa gắn project cho kênh này (`/bind`).';
+
+      return {
+        content: '',
+        embeds: [
+          {
+            title: '🧭 Bảng Định Tuyến Model & Phân-Chia Bậc Tải',
+            description: 'Ánh xạ thời gian thực từ bậc tải sang nhóm model & chuỗi dự phòng theo họ quota:',
+            color: cooldowns.length > 0 ? 0xd97706 : 0x16a34a,
+            fields: [
+              { name: 'Ma trận Bậc tải → Model hiện hành', value: truncate(tierMatrixLines.join('\n'), 1000) },
+              { name: 'Cấu hình Project kênh này', value: truncate(projText, 500), inline: true },
+              {
+                name: 'CLI đang bật',
+                value: this.engine.listEnabledHarnesses().map((h) => `\`${h}\``).join(', ') || '`agy`',
+                inline: true,
+              },
+              { name: 'Trạng thái Cooldown / Circuit Breaker', value: truncate(cooldownText, 600) },
+            ],
+            footer: { text: 'Thử phân tải 0-token: /model action:test prompt:... • Xem catalog: /model action:catalog' },
+            timestamp: new Date().toISOString(),
+          },
+        ],
+        ephemeral: true,
+      };
+    }
+
     if (event.commandName === 'usage') {
       const scope = (event.options.scope ?? 'limit').trim().toLowerCase() || 'limit';
+      const rawPeriod = (event.options.period ?? 'all').trim().toLowerCase() || 'all';
+      const rawTarget = (event.options.target ?? 'current').trim().toLowerCase() || 'current';
       if (scope === 'limit') {
         if (!this.checkUsage) {
           return {
@@ -1459,16 +1779,14 @@ export class SingleFlightTaskQueue {
               ephemeral: true,
             };
           }
-          const lines = report.buckets.map((b) => {
-            const reset = b.resetHint
-              ? ` (reset: ${b.resetHint})`
-              : b.resetAtMs
-                ? ` (reset: <t:${Math.floor(b.resetAtMs / 1000)}:R>)`
-                : '';
-            return `- **${b.bucket}**: **${b.remainingPercent.toFixed(1)}%** remaining (${b.usedPercent.toFixed(1)}% used)${reset}`;
-          });
           return {
-            content: redactSecrets(`**Account Quota Limits**\n${lines.join('\n')}`),
+            content: '',
+            embeds: [
+              buildUsageQuotaEmbed({
+                title: 'Account Quota Limits',
+                buckets: report.buckets,
+              }),
+            ],
             ephemeral: true,
           };
         } catch (err) {
@@ -1481,29 +1799,55 @@ export class SingleFlightTaskQueue {
       }
 
       if (scope === 'project') {
-        const { project: proj } = await this.resolveProjectForChannelAsync(event.channelId);
-        const rows = this.store.listProjectUsageSummary(proj?.id);
-        if (rows.length === 0) {
+        if (rawPeriod !== 'all' && rawPeriod !== '7d' && rawPeriod !== '24h') {
           return {
-            content: proj
-              ? `No usage recorded yet for project **${proj.name}**. Tracking starts from the next completed run.`
-              : 'No per-project usage recorded yet. Tracking starts from the next completed run.',
+            content: `Unknown \`/usage\` period \`${redactSecrets(rawPeriod)}\`. Use \`all\`, \`7d\`, or \`24h\`.`,
             ephemeral: true,
           };
         }
-        const lines = rows.map(
-          (r) =>
-            `- **${r.projectName}** (\`${r.bucket}\`): **${r.usedPercentTotal.toFixed(2)}%** limit used across ${r.runCount} run(s)`,
-        );
-        const header = proj ? `**Project Usage (${proj.name})**` : '**Project Usage (All Projects)**';
+        if (rawTarget !== 'current' && rawTarget !== 'all') {
+          return {
+            content: `Unknown \`/usage\` target \`${redactSecrets(rawTarget)}\`. Use \`current\` or \`all\`.`,
+            ephemeral: true,
+          };
+        }
+        const { project: channelProj } = rawTarget === 'all'
+          ? { project: null }
+          : await this.resolveProjectForChannelAsync(event.channelId);
+        const analytics = this.store.getProjectUsageAnalytics({
+          projectId: channelProj?.id,
+          period: rawPeriod as ProjectUsagePeriod,
+          nowMs: this.nowFn(),
+        });
+        if (analytics.bucketDetails.length === 0) {
+          const hint = rawPeriod !== 'all' ? ' Try `period:all` for older records.' : '';
+          return {
+            content: channelProj
+              ? `No usage recorded yet for project **${redactSecrets(channelProj.name)}** (${rawPeriod}). Tracking starts from the next completed run.${hint}`
+              : `No per-project usage recorded yet (${rawPeriod}). Tracking starts from the next completed run.${hint}`,
+            ephemeral: true,
+          };
+        }
+        const liveReport = this.checkUsage ? await this.checkUsage().catch(() => null) : null;
+        const periodSuffix = rawPeriod === '24h' ? ' • 24h' : rawPeriod === '7d' ? ' • 7d' : '';
+        const title = channelProj
+          ? `Project Usage (${channelProj.name}${periodSuffix})`
+          : `Project Usage (All Projects${periodSuffix})`;
         return {
-          content: redactSecrets(`${header}\n${lines.join('\n')}`),
+          content: '',
+          embeds: [
+            buildUsageQuotaEmbed({
+              title,
+              projectAnalytics: analytics,
+              ...(liveReport?.buckets?.length ? { liveBuckets: liveReport.buckets } : {}),
+            }),
+          ],
           ephemeral: true,
         };
       }
 
       return {
-        content: `Unknown \`/usage\` scope \`${scope}\`. Use \`limit\` or \`project\`.`,
+        content: `Unknown \`/usage\` scope \`${redactSecrets(scope)}\`. Use \`limit\` or \`project\`.`,
         ephemeral: true,
       };
     }
@@ -1541,7 +1885,7 @@ export class SingleFlightTaskQueue {
       const extras: string[] = [];
       if (proj) {
         extras.push(
-          `Project: **${proj.name}** (mode=\`${proj.defaultMode}\`, isolation=\`${proj.isolationMode}\`, harness=\`${proj.defaultHarness}\`, busy=\`${proj.busyInputMode}\`, tier=\`${proj.defaultTier}\`, workdir=\`${proj.workdir}\`)`,
+          `Project: **${proj.name}** (mode=\`${proj.defaultMode}\`, isolation=\`${proj.isolationMode}\`, harness=\`${proj.defaultHarness}\`, busy=\`${proj.busyInputMode}\`, tier=\`${proj.defaultTier}\`, split=\`${proj.splitStrategy}\`${proj.preferredModel ? `, model=\`${proj.preferredModel}\`` : ''}, workdir=\`${proj.workdir}\`)`,
         );
       }
       const enabledHarnesses = this.engine.listEnabledHarnesses();
@@ -1859,15 +2203,9 @@ export class SingleFlightTaskQueue {
           ephemeral: true,
         };
       }
-      const columns = ['in_progress', 'review', 'todo', 'blocked', 'done'] as const;
-      const lines: string[] = [`**Kanban — ${proj.name}** (${items.length} tasks)`];
-      for (const col of columns) {
-        const colItems = items.filter((i) => i.columnStatus === col).slice(0, 5);
-        if (colItems.length === 0) continue;
-        lines.push(`**${col.toUpperCase()}**: ${colItems.map((i) => i.title).join(' | ')}`);
-      }
       return {
-        content: redactSecrets(lines.join('\n')),
+        content: '',
+        embeds: [buildKanbanBoardEmbed(proj.name, items)],
         ephemeral: true,
       };
     }
@@ -1932,9 +2270,10 @@ export class SingleFlightTaskQueue {
       const rawMode = (event.options.mode ?? '').trim().toLowerCase();
       const rawIsolation = (event.options.isolation ?? '').trim().toLowerCase();
       const rawHarness = (event.options.harness ?? '').trim().toLowerCase();
-      if (!rawMode && !rawIsolation && !rawHarness) {
+      const rawSplit = (event.options.split ?? '').trim().toLowerCase();
+      if (!rawMode && !rawIsolation && !rawHarness && !rawSplit) {
         return {
-          content: 'Provide at least one option: `mode` (turbo|accept-edits|plan), `isolation` (none|worktree), or `harness` (auto|agy|claude|codex).',
+          content: 'Provide at least one option: `mode` (turbo|accept-edits|plan), `isolation` (none|worktree), `harness` (auto|agy|claude|codex), or `split` (auto|single|phased).',
           ephemeral: true,
         };
       }
@@ -1942,6 +2281,7 @@ export class SingleFlightTaskQueue {
         defaultMode?: ProjectDefaultMode;
         isolationMode?: ProjectIsolationMode;
         defaultHarness?: ProjectHarness;
+        splitStrategy?: ProjectSplitStrategy;
       } = {};
       if (rawMode) {
         if (rawMode !== 'plan' && rawMode !== 'accept-edits' && rawMode !== 'turbo') {
@@ -1965,14 +2305,20 @@ export class SingleFlightTaskQueue {
         }
         patch.defaultHarness = rawHarness as ProjectHarness;
       }
+      if (rawSplit) {
+        if (!VALID_PROJECT_SPLIT_STRATEGIES.has(rawSplit as ProjectSplitStrategy)) {
+          return { content: `Invalid split "${rawSplit}". Allowed: auto, single, phased.`, ephemeral: true };
+        }
+        patch.splitStrategy = rawSplit as ProjectSplitStrategy;
+      }
       const updated = this.store.updateProjectSettings(proj.id, patch)!;
       this.onLog(
         'info',
         'project_mode_updated',
-        `Project ${proj.id} mode -> ${updated.defaultMode}, isolation -> ${updated.isolationMode}, harness -> ${updated.defaultHarness} by ${event.userId}.`,
+        `Project ${proj.id} mode -> ${updated.defaultMode}, isolation -> ${updated.isolationMode}, harness -> ${updated.defaultHarness}, split -> ${updated.splitStrategy} by ${event.userId}.`,
       );
       return {
-        content: `Project **${updated.name}** updated: mode=\`${updated.defaultMode}\`, isolation=\`${updated.isolationMode}\`, harness=\`${updated.defaultHarness}\`. (Policy Gate + HITL still protect secrets & destructive ops.)`,
+        content: `Project **${updated.name}** updated: mode=\`${updated.defaultMode}\`, isolation=\`${updated.isolationMode}\`, harness=\`${updated.defaultHarness}\`, split=\`${updated.splitStrategy}\`. (Policy Gate + HITL still protect secrets & destructive ops.)`,
       };
     }
 
@@ -2120,18 +2466,41 @@ export class SingleFlightTaskQueue {
         return { content: 'This channel is not bound to a project. Run `/bind` first.', ephemeral: true };
       }
       const rawTier = (event.options.tier ?? '').trim().toLowerCase();
-      if (
-        rawTier !== 'auto'
-        && rawTier !== 'fast'
-        && rawTier !== 'low'
-        && rawTier !== 'medium'
-        && rawTier !== 'high'
-      ) {
-        return { content: `Invalid tier "${rawTier}". Allowed: auto, fast, low, medium, high.`, ephemeral: true };
+      const rawSplit = (event.options.split ?? '').trim().toLowerCase();
+      if (!rawTier && !rawSplit) {
+        return {
+          content: redactSecrets(
+            `Project **${proj.name}**: tier=\`${proj.defaultTier}\`, split=\`${proj.splitStrategy}\`, harness=\`${proj.defaultHarness}\`, pinned_model=\`${proj.preferredModel ?? 'none (auto)'}\`.\nDùng \`/tier tier:auto split:auto\` để tự động phân bậc & chia bậc tải tối ưu quota, hoặc \`/model action:test\` để xem thử.`,
+          ),
+          ephemeral: true,
+        };
       }
-      const updated = this.store.updateProjectSettings(proj.id, { defaultTier: rawTier as ProjectDefaultTier })!;
+      const patch: {
+        defaultTier?: ProjectDefaultTier;
+        splitStrategy?: ProjectSplitStrategy;
+      } = {};
+      if (rawTier) {
+        if (
+          rawTier !== 'auto'
+          && rawTier !== 'fast'
+          && rawTier !== 'low'
+          && rawTier !== 'medium'
+          && rawTier !== 'high'
+        ) {
+          return { content: `Invalid tier "${rawTier}". Allowed: auto, fast, low, medium, high.`, ephemeral: true };
+        }
+        patch.defaultTier = rawTier as ProjectDefaultTier;
+      }
+      if (rawSplit) {
+        if (!VALID_PROJECT_SPLIT_STRATEGIES.has(rawSplit as ProjectSplitStrategy)) {
+          return { content: `Invalid split "${rawSplit}". Allowed: auto, single, phased.`, ephemeral: true };
+        }
+        patch.splitStrategy = rawSplit as ProjectSplitStrategy;
+      }
+      const updated = this.store.updateProjectSettings(proj.id, patch)!;
+      const splitSuffix = rawSplit ? `, split strategy set to **\`${updated.splitStrategy}\`**` : ` (split=\`${updated.splitStrategy}\`)`;
       return {
-        content: `Project **${updated.name}** routing tier set to **\`${updated.defaultTier}\`**.`,
+        content: `Project **${updated.name}** routing tier set to **\`${updated.defaultTier}\`**${splitSuffix}.`,
       };
     }
 
@@ -2576,6 +2945,7 @@ export class SingleFlightTaskQueue {
       const rawMode = (event.options.mode ?? this.contextOptions?.defaultBoundMode ?? 'turbo').trim().toLowerCase();
       const rawIsolation = event.options.isolation;
       const rawHarness = (event.options.harness ?? 'auto').trim().toLowerCase();
+      const rawTier = (event.options.tier ?? '').trim().toLowerCase();
       const explicitChannelId = event.options.channel?.trim();
       try {
         if (!name) {
@@ -2592,6 +2962,9 @@ export class SingleFlightTaskQueue {
         }
         if (!VALID_PROJECT_HARNESSES.has(rawHarness as ProjectHarness)) {
           throw new Error(`Invalid harness "${rawHarness}". Allowed values: auto, agy, claude, codex.`);
+        }
+        if (rawTier && rawTier !== 'auto' && rawTier !== 'fast' && rawTier !== 'low' && rawTier !== 'medium' && rawTier !== 'high') {
+          throw new Error(`Invalid tier "${rawTier}". Allowed values: auto, fast, low, medium, high.`);
         }
         const isolationMode = parseIsolationMode(rawIsolation, this.defaultIsolation);
         this.assertWorktreeIsolationReady(isolationMode);
@@ -2612,6 +2985,7 @@ export class SingleFlightTaskQueue {
           workdir: safeWorkdir,
           busyInputMode: rawBusyMode as BusyInputMode,
           defaultMode: rawMode as ProjectDefaultMode,
+          ...(rawTier ? { defaultTier: rawTier as ProjectDefaultTier } : {}),
           isolationMode,
           defaultHarness: rawHarness as ProjectHarness,
         });
@@ -2641,6 +3015,7 @@ export class SingleFlightTaskQueue {
       const rawMode = (event.options.mode ?? this.contextOptions?.defaultBoundMode ?? 'turbo').trim().toLowerCase();
       const rawIsolation = event.options.isolation;
       const rawHarness = (event.options.harness ?? 'auto').trim().toLowerCase();
+      const rawTier = (event.options.tier ?? '').trim().toLowerCase();
       const categoryId = event.options.category?.trim() || undefined;
       try {
         if (!name) {
@@ -2657,6 +3032,9 @@ export class SingleFlightTaskQueue {
         }
         if (!VALID_PROJECT_HARNESSES.has(rawHarness as ProjectHarness)) {
           throw new Error(`Invalid harness "${rawHarness}". Allowed values: auto, agy, claude, codex.`);
+        }
+        if (rawTier && rawTier !== 'auto' && rawTier !== 'fast' && rawTier !== 'low' && rawTier !== 'medium' && rawTier !== 'high') {
+          throw new Error(`Invalid tier "${rawTier}". Allowed values: auto, fast, low, medium, high.`);
         }
         const isolationMode = parseIsolationMode(rawIsolation, this.defaultIsolation);
         this.assertWorktreeIsolationReady(isolationMode);
@@ -2676,6 +3054,7 @@ export class SingleFlightTaskQueue {
           workdir: safeWorkdir,
           busyInputMode: rawBusyMode as BusyInputMode,
           defaultMode: rawMode as ProjectDefaultMode,
+          ...(rawTier ? { defaultTier: rawTier as ProjectDefaultTier } : {}),
           isolationMode,
           defaultHarness: rawHarness as ProjectHarness,
         });
@@ -2703,7 +3082,18 @@ export class SingleFlightTaskQueue {
       const workdir = event.options.workdir;
       const rawIsolation = event.options.isolation;
       const rawHarness = (event.options.harness ?? '').trim().toLowerCase();
+      const rawTier = (event.options.tier ?? '').trim().toLowerCase();
+      const rawSplit = (event.options.split ?? '').trim().toLowerCase();
       try {
+        if (rawTier && rawTier !== 'auto' && rawTier !== 'fast' && rawTier !== 'low' && rawTier !== 'medium' && rawTier !== 'high') {
+          throw new Error(`Invalid tier "${rawTier}". Allowed values: auto, fast, low, medium, high.`);
+        }
+        if (rawSplit && !VALID_PROJECT_SPLIT_STRATEGIES.has(rawSplit as ProjectSplitStrategy)) {
+          throw new Error(`Invalid split "${rawSplit}". Allowed values: auto, single, phased.`);
+        }
+        const requestedTier = rawTier ? (rawTier as ProjectDefaultTier) : undefined;
+        const splitStrategy = rawSplit ? (rawSplit as ProjectSplitStrategy) : undefined;
+
         if (rawHarness === 'all') {
           this.assertWorktreeIsolationReady('worktree');
           const enabled = this.engine.listEnabledHarnesses();
@@ -2720,6 +3110,8 @@ export class SingleFlightTaskQueue {
               isolation: 'worktree',
               harness: h,
               perHarnessWorktree: true,
+              ...(requestedTier ? { requestedTier } : {}),
+              ...(splitStrategy ? { splitStrategy } : {}),
               source: 'discord:fanout',
               requestedBy: event.userId,
               channelId: event.channelId,
@@ -2735,7 +3127,7 @@ export class SingleFlightTaskQueue {
           const lines = queuedTasks.map((q) => `- **${q.harness}**: \`${q.taskId}\` (isolated \`assistant/<project>/${q.harness}-*\`)`);
           return {
             content: redactSecrets(
-              `Queued **${queuedTasks.length}** multi-CLI isolated worktree task(s) (mode=\`plan\`):\n${lines.join('\n')}${disabledNote}${pausedNote}`,
+              `Queued **${queuedTasks.length}** multi-CLI isolated worktree task(s) (mode=\`plan\`${requestedTier ? `, tier=\`${requestedTier}\`` : ''}):\n${lines.join('\n')}${disabledNote}${pausedNote}`,
             ),
           };
         }
@@ -2750,6 +3142,8 @@ export class SingleFlightTaskQueue {
           workdir,
           ...(isolation ? { isolation } : {}),
           ...(harness ? { harness } : {}),
+          ...(requestedTier ? { requestedTier } : {}),
+          ...(splitStrategy ? { splitStrategy } : {}),
           source: 'discord',
           requestedBy: event.userId,
           channelId: event.channelId,
@@ -2766,8 +3160,10 @@ export class SingleFlightTaskQueue {
           ? ' Waiting for open HITL decision before running next task.'
           : '';
         const harnessNote = harness ? `, harness=\`${harness}\`` : '';
+        const tierNote = requestedTier ? `, tier=\`${requestedTier}\`` : '';
+        const splitNote = splitStrategy ? `, split=\`${splitStrategy}\`` : '';
         return {
-          content: `Queued task \`${task.id}\` (mode=\`plan\`${harnessNote}, queued=${counts.queued}).${pausedNote}${hitlNote}`,
+          content: `Queued task \`${task.id}\` (mode=\`plan\`${harnessNote}${tierNote}${splitNote}, queued=${counts.queued}).${pausedNote}${hitlNote}`,
         };
       } catch (err) {
         const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
@@ -2800,8 +3196,10 @@ export class SingleFlightTaskQueue {
         ? this.store.getProject(threadRecord.projectId)
         : (task.channelId ? this.store.getProjectByChannelId(task.channelId) : null);
       const projectRecord = matchedByChannel ?? this.findProjectByWorkdir(task.workdir);
-      const effectiveTier: ProjectDefaultTier = projectRecord?.defaultTier ?? 'medium';
+      const effectiveTier: ProjectDefaultTier = task.requestedTier ?? projectRecord?.defaultTier ?? 'medium';
       const effectiveHarness: ProjectHarness = task.harness ?? projectRecord?.defaultHarness ?? 'auto';
+      const effectivePreferredModel = task.preferredModel ?? projectRecord?.preferredModel ?? undefined;
+      const effectiveSplitStrategy: ProjectSplitStrategy = task.splitStrategy ?? projectRecord?.splitStrategy ?? 'auto';
       const radarChatProp = task.source === 'hot_repo_chat' && task.threadId
         ? this.store.findHotRepoProposalByChannelId(task.threadId)
         : null;
@@ -2830,6 +3228,7 @@ export class SingleFlightTaskQueue {
       const taskTitle = deriveTaskTitle(task.prompt);
       const controller = new AbortController();
       const now = this.nowFn();
+      const initialModeLabel = task.source === 'hot_repo_chat' ? 'plan (radar)' : task.mode;
       const active: ActiveTaskState = {
         taskId: task.id,
         threadId: task.threadId,
@@ -2844,6 +3243,11 @@ export class SingleFlightTaskQueue {
         editTimer: null,
         editInFlight: null,
         finalized: false,
+        tierLabel: effectiveTier.toUpperCase(),
+        modelLabel: effectivePreferredModel
+          ? `${effectiveHarness} • ${effectivePreferredModel}`
+          : effectiveHarness.toUpperCase(),
+        modeLabel: initialModeLabel,
       };
       this.activeTask = active;
 
@@ -2872,6 +3276,9 @@ export class SingleFlightTaskQueue {
               status: 'running',
               detail: 'Starting task execution...',
               threadId: task.threadId,
+              tierLabel: active.tierLabel,
+              modelLabel: active.modelLabel,
+              modeLabel: active.modeLabel,
             }),
           );
           active.progressMessageId = sent.messageId;
@@ -2956,7 +3363,8 @@ export class SingleFlightTaskQueue {
           }
         }
 
-        let result: Awaited<ReturnType<TaskExecutionEngine['executeTask']>>;
+        const usageRunStartedAtMs = this.nowFn();
+        let result: Awaited<ReturnType<TaskExecutionEngine['executeTask']>> | undefined;
         try {
           result = await this.engine.executeTask({
           prompt: effectivePrompt,
@@ -2965,6 +3373,8 @@ export class SingleFlightTaskQueue {
           mode: task.source === 'hot_repo_chat' ? 'plan' : task.mode,
           allowEdits: task.source === 'hot_repo_chat' ? false : task.mode !== 'plan',
           tier: effectiveTier,
+          ...(effectivePreferredModel ? { model: effectivePreferredModel } : {}),
+          splitStrategy: effectiveSplitStrategy,
           harness: effectiveHarness,
           perHarnessWorktree: task.perHarnessWorktree,
           isolation: effectiveIsolationForTask,
@@ -3005,11 +3415,45 @@ export class SingleFlightTaskQueue {
             try {
               const usageAfter = await this.checkUsage().catch(() => null);
               if (usageAfter) {
+                const resolvedModel =
+                  result?.routeDecision.resolvedModel
+                  ?? result?.routeDecision.modelId
+                  ?? result?.routeDecision.groupId
+                  ?? effectivePreferredModel
+                  ?? null;
+                const usageMeta = {
+                  taskId: task.id,
+                  runId: active.runId ?? result?.runId ?? null,
+                  tier: result?.routeDecision.effectiveTier ?? effectiveTier ?? null,
+                  model: resolvedModel,
+                  harness: result?.workerName ?? effectiveHarness ?? null,
+                  phasedSplit: Boolean(result?.routeDecision.phasedSplitUsed),
+                  durationMs: Math.max(0, this.nowFn() - usageRunStartedAtMs),
+                };
+                const deltas: Array<{ bucket: string; delta: number }> = [];
                 for (const afterBucket of usageAfter.buckets) {
                   const beforeBucket = usageBefore.buckets.find((b) => b.bucket === afterBucket.bucket);
                   if (beforeBucket) {
                     const delta = Math.max(0, beforeBucket.remainingPercent - afterBucket.remainingPercent);
-                    this.store.recordProjectUsageDelta(projectRecord.id, afterBucket.bucket, delta);
+                    deltas.push({ bucket: afterBucket.bucket, delta });
+                  }
+                }
+                const positive = deltas.filter((d) => d.delta > 0);
+                if (positive.length > 0) {
+                  for (const item of positive) {
+                    this.store.recordProjectUsageDelta(projectRecord.id, item.bucket, item.delta, usageMeta);
+                  }
+                } else if (deltas.length > 0) {
+                  const relevant = new Set<string>(
+                    resolveRelevantUsageBuckets({
+                      modelId: resolvedModel ?? undefined,
+                      groupId: result?.routeDecision.groupId,
+                    }),
+                  );
+                  const matchedRelevant = deltas.filter((d) => relevant.has(d.bucket));
+                  const targets = matchedRelevant.length > 0 ? matchedRelevant : [deltas[0]];
+                  for (const item of targets) {
+                    this.store.recordProjectUsageDelta(projectRecord.id, item.bucket, 0, usageMeta);
                   }
                 }
               }
@@ -3018,6 +3462,21 @@ export class SingleFlightTaskQueue {
               this.onLog('warn', 'project_usage_record_failed', `Failed to record project usage delta for ${task.id}: ${safeMsg}`);
             }
           }
+        }
+        if (!result) {
+          throw new Error('Execution returned no result.');
+        }
+
+        const resolvedModelDisplay =
+          result.routeDecision.resolvedModel ?? result.routeDecision.modelId ?? result.routeDecision.groupId;
+        const resolvedLoadBadge = result.routeDecision.loadLevel ? ` (${result.routeDecision.loadLevel})` : '';
+        active.tierLabel = result.routeDecision.requestedTier === 'auto'
+          ? `AUTO → ${result.routeDecision.effectiveTier.toUpperCase()}${resolvedLoadBadge}`
+          : `${result.routeDecision.effectiveTier.toUpperCase()}${resolvedLoadBadge}`;
+        active.modelLabel = `${result.workerName} • ${resolvedModelDisplay}`;
+        active.modeLabel = result.isolation === 'worktree' ? `${result.mode} • worktree` : result.mode;
+        if (result.routeDecision.phaseTrace && result.routeDecision.phaseTrace.length > 0) {
+          active.phaseTrace = result.routeDecision.phaseTrace;
         }
 
         const worktreeCard = this.toWorktreeCardSummary(result.worktree);

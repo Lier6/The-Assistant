@@ -541,7 +541,10 @@ test('C3: daemon posts full Markdown replies to thread, injects assistant contex
       interactionToken: 't6',
       applicationId: '300000000000000001',
     });
-    assert.match(kanbanRes.content, /DONE/);
+    assert.equal(kanbanRes.content, '');
+    assert.equal(kanbanRes.embeds?.length, 1);
+    const kanbanFields = (kanbanRes.embeds![0] as { fields: Array<{ name: string }> }).fields;
+    assert.ok(kanbanFields.some((f) => /DONE/i.test(f.name)));
 
     assert.equal(runtime.store.getThread('700000000000000001')?.conversationId, 'conv_assistant_99');
     const newRes = await runtime.taskQueue.handleSlashCommand({
