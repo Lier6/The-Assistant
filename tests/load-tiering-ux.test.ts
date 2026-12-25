@@ -658,3 +658,98 @@ test('Regression: pinned model policy (flexible vs strict), Phase 1 cooldown fal
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Pending proposals UX: mixed breakdown on /status, cross-command hints on /skills, and zero-friction defaults on /user, /memory, /radar', async () => {
+  const tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ta-ux-defaults-')));
+  const store = new AssistantStore({ dbPath: ':memory:' });
+  try {
+    const workdirPolicy = loadWorkdirPolicy({ THE_ASSISTANT_WORKDIR: tmpDir });
+    const policyGate = new PolicyGate({ maxConsecutiveErrors: 2 });
+    const orchestrator = new TheAssistantOrchestrator({
+      store,
+      policyGate,
+      hitlNotifier: { async sendHandoffCard() { return { messageId: 'm1', channelId: 'c1' }; } },
+    });
+    const engine = new TaskExecutionEngine({
+      store,
+      orchestrator,
+      adapterRegistry: new AdapterRegistry({ adapters: {} }),
+      workdirPolicy,
+      skipBinaryExistsCheck: true,
+    });
+    const queue = new SingleFlightTaskQueue({
+      store,
+      engine,
+      contextOptions: {
+        userProfilePath: path.join(tmpDir, 'USER.md'),
+        personalMemoryPath: path.join(tmpDir, 'MEMORY.md'),
+      },
+      onLog() {},
+    });
+
+    const baseEvent = {
+      guildId: 'g1',
+      channelId: 'ch1',
+      userId: 'u1',
+      interactionId: 'int1',
+      interactionToken: 'tok1',
+    };
+
+    // 1. Mixed pending proposals show all 3 categories and their list commands in /status
+    store.createProposal({
+      kind: 'skill_candidate',
+      title: 'skill-a',
+      payload: { slug: 'skill-a', lessonCount: 2, checklist: { passed: true } },
+      source: 'test',
+    });
+    store.createProposal({
+      kind: 'user_habit',
+      title: 'Prefer concise replies',
+      payload: { note: 'Prefer concise replies' },
+      source: 'test',
+    });
+    store.createProposal({
+      kind: 'hot_repo',
+      title: 'owner/cool-repo',
+      payload: { stars: 123, matchedProfiles: ['ai'] },
+      source: 'test',
+    });
+
+    const status = queue.formatStatusSummary();
+    assert.match(status, /Pending proposals: 3 \(non-blocking\) — /);
+    assert.match(status, /skill=1/);
+    assert.match(status, /habit=1/);
+    assert.match(status, /radar=1/);
+    assert.match(status, /\/skills action:candidates/);
+    assert.match(status, /\/user action:proposals/);
+    assert.match(status, /\/radar action:list/);
+
+    // 2. When no skill_candidate is pending, /skills action:candidates surfaces other pending kinds
+    const skillProp = store.listProposals({ status: 'pending', kind: 'skill_candidate' })[0]!;
+    store.resolveProposal(skillProp.id, 'rejected', 'test');
+    const candEmpty = await queue.handleSlashCommand({
+      ...baseEvent,
+      commandName: 'skills',
+      options: { action: 'candidates' },
+    });
+    assert.match(candEmpty.content, /không có đề xuất `skill_candidate`/i);
+    assert.match(candEmpty.content, /habit=1/);
+    assert.match(candEmpty.content, /radar=1/);
+    assert.match(candEmpty.content, /\/skills action:propose/);
+
+    // 3. Zero-friction defaults: empty options on /user, /memory, /radar succeed cleanly
+    const userRes = await queue.handleSlashCommand({ ...baseEvent, commandName: 'user', options: {} });
+    assert.match(userRes.content, /USER\.md is empty/);
+    assert.match(userRes.content, /\/user action:proposals/);
+
+    const memRes = await queue.handleSlashCommand({ ...baseEvent, commandName: 'memory', options: {} });
+    assert.match(memRes.content, /MEMORY\.md is empty/);
+
+    const radarRes = await queue.handleSlashCommand({ ...baseEvent, commandName: 'radar', options: {} });
+    assert.match(radarRes.content, /Hot-Repo Radar/);
+    assert.match(radarRes.content, /\/radar action:list/);
+  } finally {
+    store.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

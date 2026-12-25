@@ -497,7 +497,10 @@ test('Stage 2: end-to-end /skills propose -> card -> button approve/reject, dedu
     }
     const afterTask = runtime.store.getTask(queued.id);
     assert.equal(afterTask?.status, 'completed', `lastError=${afterTask?.lastError} hitl=${JSON.stringify(runtime.store.listPendingHitl())}`);
-    assert.match(runtime.taskQueue.formatStatusSummary(), /Pending proposals: 1 \(non-blocking\)/);
+    assert.match(
+      runtime.taskQueue.formatStatusSummary(),
+      /Pending proposals: 1 \(non-blocking\) — skill=1 \(`\/skills action:candidates`\)/,
+    );
 
     // 4. Security guards on proposal button: bot, wrong guild, wrong channel, unauthorized user
     const sendButtonClick = async (overrides: Record<string, unknown>) => {

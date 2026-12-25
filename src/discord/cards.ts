@@ -1678,18 +1678,18 @@ export function buildHelpEmbed(topic?: string, brandLabel = 'the Assistant'): Re
         {
           name: 'Hồ sơ & Ghi chú cá nhân (Cục bộ)',
           value: [
-            '• `/remember note:...` & `/user action:view|proposals` — Hồ sơ `USER.md` được bảo vệ.',
-            '• `/memory action:view|add|patch|remove` — Sổ tay `MEMORY.md` cá nhân.',
+            '• `/remember note:...` & `/user` (mặc định `view`) — Hồ sơ `USER.md`; xem chờ duyệt bằng `/user action:proposals`.',
+            '• `/memory` (mặc định `view`, hỗ trợ `add|patch|remove`) — Sổ tay `MEMORY.md` cá nhân.',
             '• `/recall query:... [scope]` — Tìm kiếm toàn văn FTS5 lịch sử phiên & kết quả cũ.',
           ].join('\n'),
         },
         {
           name: 'Dynamic Skills Hub',
           value:
-            '`/skills action:list|propose|candidates|review|preview|approve|partial|merge|reject` — Đề xuất & thẩm định `SKILL.md` từ các bài học code đã verify.',
+            '`/skills action:list|propose|candidates|review|preview|approve|partial|merge|reject` — Đề xuất & thẩm định `SKILL.md` (xem chờ duyệt bằng `/skills action:candidates`).',
         },
       ],
-      footer: { text: 'Gợi ý: /recall query:router • /skills action:list' },
+      footer: { text: 'Gợi ý: /skills action:candidates • /user action:proposals • /recall query:router' },
       timestamp: new Date().toISOString(),
     };
   }
@@ -1710,7 +1710,7 @@ export function buildHelpEmbed(topic?: string, brandLabel = 'the Assistant'): Re
           ].join('\n'),
         },
       ],
-      footer: { text: 'Gợi ý: /radar action:status • /radar action:scan dry_run:true' },
+      footer: { text: 'Gợi ý: /radar • /radar action:list • /radar action:scan dry_run:true' },
       timestamp: new Date().toISOString(),
     };
   }
