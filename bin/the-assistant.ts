@@ -236,6 +236,7 @@ function printHelp(): void {
 Usage:
   node bin/the-assistant.ts check-env [--json]
   node bin/the-assistant.ts status [--db <path>] [--json]
+  node bin/the-assistant.ts recall --query "<text>" [--project <id>] [--limit <n>] [--db <path>] [--json]
   node bin/the-assistant.ts run --prompt "<text>" [--workdir <dir>] [--mode plan] [--isolation <none|worktree>] [--harness <auto|agy|claude|codex>] [--tier <auto|fast|low|medium|high>] [--db <path>] [--dry-run] [--json]
   node bin/the-assistant.ts worktree <list|inspect|cleanup|remove|prune> [--target <id>] [--force] [--delete-branch] [--all-clean] [--db <path>] [--json]
   node bin/the-assistant.ts cooldown clear [--group <groupId>] [--db <path>] [--json]
@@ -772,6 +773,7 @@ function cmdStart(): number {
   const disableSlashCommands = parseOptionalBool(process.env.AGY_CLI_DISABLE_SLASH_COMMANDS, false);
   const soulPath = process.env.THE_ASSISTANT_SOUL_PATH?.trim() || undefined;
   const userProfilePath = process.env.THE_ASSISTANT_USER_PATH?.trim() || undefined;
+  const personalMemoryPath = process.env.THE_ASSISTANT_MEMORY_PATH?.trim() || undefined;
   const dynamicSkillsDir = process.env.THE_ASSISTANT_SKILLS_DIR?.trim() || undefined;
   const autoLearning = parseAutoLearningEnv(process.env);
   const radarOptions = parseRadarSchedulerConfig(process.env);
@@ -803,6 +805,7 @@ function cmdStart(): number {
     contextOptions: {
       ...(soulPath ? { soulPath } : {}),
       ...(userProfilePath ? { userProfilePath } : {}),
+      ...(personalMemoryPath ? { personalMemoryPath } : {}),
       ...(dynamicSkillsDir ? { dynamicSkillsDir } : {}),
       defaultBoundMode: 'turbo',
       autoLearning,
@@ -906,6 +909,37 @@ function cmdCooldown(args: string[]): number {
   }
 }
 
+function cmdRecall(args: string[]): number {
+  const asJson = args.includes('--json');
+  const dbPath = getFlagValue(args, '--db') ?? process.env.THE_ASSISTANT_DB_PATH ?? DEFAULT_DB_PATH;
+  const query = getFlagValue(args, '--query') ?? '';
+  const projectId = getFlagValue(args, '--project');
+  const limitRaw = getFlagValue(args, '--limit');
+  const parsedLimit = limitRaw ? Number(limitRaw) : 5;
+  const limit = Number.isInteger(parsedLimit) && parsedLimit >= 1 && parsedLimit <= 20 ? parsedLimit : 5;
+
+  const store = new AssistantStore({ dbPath });
+  try {
+    const result = store.searchSessionRecall(query, {
+      ...(projectId ? { projectId } : {}),
+      limit,
+    });
+    if (asJson) {
+      console.log(JSON.stringify({ ok: true, ...result }, null, 2));
+    } else if (result.hits.length === 0) {
+      console.log(`No matching sessions (strategy=${result.strategy}).`);
+    } else {
+      console.log(`RECALL strategy=${result.strategy} hits=${result.hits.length}`);
+      for (const hit of result.hits) {
+        console.log(`- [${hit.entry.createdAt.slice(0, 10)}] ${hit.entry.taskId ?? hit.entry.id}: ${hit.entry.prompt.slice(0, 100)} => ${hit.entry.summary}`);
+      }
+    }
+    return 0;
+  } finally {
+    store.close();
+  }
+}
+
 async function main(): Promise<number> {
   const args = process.argv.slice(2);
   if (args.length === 0 || args[0] === '--help' || args[0] === '-h') {
@@ -920,6 +954,7 @@ async function main(): Promise<number> {
   try {
     if (cmd === 'check-env') return cmdCheckEnv(rest);
     if (cmd === 'status') return cmdStatus(rest);
+    if (cmd === 'recall') return cmdRecall(rest);
     if (cmd === 'run') return await cmdRun(rest);
     if (cmd === 'worktree') return await cmdWorktree(rest);
     if (cmd === 'cooldown') return cmdCooldown(rest);

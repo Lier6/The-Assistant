@@ -11,7 +11,7 @@
 
 Rather than acting as a stateless command runner, **the Assistant + the Core** forms a closed, human-reviewed learning loop that compounds over time:
 
-- **Verified Lessons (Markdown SSOT + FTS5 Search):** **the Core** stores engineering lessons as readable Markdown files and indexes them in a rebuildable `node:sqlite` FTS5 (BM25) database with safe fallback.
+- **Dual-Memory Separation:** **the Assistant** keeps personal preferences (`USER.md`), operational/personal notes (`MEMORY.md`, `/memory`, max 2200 chars), and past conversation search (`session_recall_fts`, `/recall`) strictly local inside `~/.the-assistant/` and SQLite. **the Core** keeps only verified technical/code lessons with `project:<slug>` scoping, temporal decay, and reinforcement scoring.
 - **Dynamic Skills Hub:** Recurring verified lessons can be proposed as draft skills (`/skills propose`), previewed inside a dedicated Discord Forum channel, and manually approved or rejected before installing reusable `SKILL.md` guides.
 - **Dual-Sandbox Hot-Repo Radar:** Opt-in weekly scanning surfaces relevant open-source repositories, inspects them inside an isolated read-only clone first, and only evaluates approved ideas in a separate git worktree.
 - **Multi-CLI Worktree Execution:** Runs `agy` by default and supports opt-in `claude` and `codex` CLI adapters using your own subscriptions or API keys. Each CLI maintains isolated session IDs in `threads.conversations_json` and can run in shared or per-CLI git worktrees (`/run harness:all isolation:worktree`).
@@ -78,6 +78,8 @@ node bin/the-assistant.ts smoke-hitl --timeout 60
 - `/tier <fast|low|medium|high>` — switch routing tier resolved by **the Core**.
 - `/skills [action] [target]` — manage Dynamic Skills (`list`, `propose`, `candidates`, `preview`, `approve`, `reject`) via the non-blocking proposal queue.
 - `/kanban` — view the current project's kanban summary.
+- `/memory <view|add|patch|remove> [text] [match]` — manage personal `MEMORY.md` notes (max 2200 chars, separate from **the Core** code lessons).
+- `/recall query [scope] [limit]` — search past conversations and completed task summaries via local SQLite FTS5.
 - `/new` — reset conversation sessions in the current thread.
 - `/stop` — stop the currently running task.
 

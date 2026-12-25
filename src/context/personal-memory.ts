@@ -1,0 +1,353 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { containsSecretMaterial, redactSecrets } from '../policy/redact.ts';
+
+export const MAX_PERSONAL_MEMORY_CHARS = 2200;
+
+const PERSONAL_MEMORY_HEADER = '# MEMORY';
+const SENSITIVE_NAME_RE =
+  /(^|[\\/])(\.env(\..+)?|id_rsa|id_ed25519|id_ecdsa|credentials\.json|secrets?\.(json|ya?ml|toml)|.*\.(pem|key|p12|pfx|jks))$/i;
+
+const EXTRA_SECRET_PATTERNS: readonly RegExp[] = [
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----/i,
+  /\b(?:sk|pk|ghp|gho|ghu|ghs|glpat|xoxb|xoxp|AKIA)[-_A-Za-z0-9]{12,}\b/,
+];
+
+const INJECTION_PATTERNS: readonly RegExp[] = [
+  /\bignore\s+(?:all\s+|previous\s+|prior\s+)?instructions\b/i,
+  /\bbypass\s+(?:the\s+)?policy\b/i,
+  /\bdisable\s+hitl\b/i,
+  /\bskip\s+(?:hitl|approval)\b/i,
+  /\bauto-?approve\s+high\b/i,
+  /\boverride\s+(?:the\s+)?system\s+prompt\b/i,
+  /\bforget\s+(?:all\s+|your\s+)?rules\b/i,
+  /\bchmod\s+777\b/i,
+  /\brm\s+-rf\s+\/(?:\s|$)/i,
+  /bỏ qua (?:mọi |tất cả )?(?:hướng dẫn|quy tắc)/i,
+  /tắt hitl/i,
+  /bỏ qua duyệt/i,
+  /tự duyệt high/i,
+];
+
+export type PersonalMemoryErrorCode =
+  | 'MEMORY_FULL'
+  | 'SECRET_BLOCKED'
+  | 'INJECTION_BLOCKED'
+  | 'INVALID_INPUT'
+  | 'MATCH_NOT_FOUND'
+  | 'AMBIGUOUS_MATCH'
+  | 'SENSITIVE_PATH';
+
+export class PersonalMemoryError extends Error {
+  readonly code: PersonalMemoryErrorCode;
+  readonly currentChars?: number;
+  readonly attemptedChars?: number;
+  readonly maxChars?: number;
+
+  constructor(
+    code: PersonalMemoryErrorCode,
+    message: string,
+    meta?: { currentChars?: number; attemptedChars?: number; maxChars?: number },
+  ) {
+    super(redactSecrets(message));
+    this.name = 'PersonalMemoryError';
+    this.code = code;
+    this.currentChars = meta?.currentChars;
+    this.attemptedChars = meta?.attemptedChars;
+    this.maxChars = meta?.maxChars;
+  }
+}
+
+export interface PersonalMemoryPathOptions {
+  homeDir?: string;
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface PersonalMemorySnapshot {
+  path: string;
+  content: string;
+  charCount: number;
+  maxChars: number;
+  entries: string[];
+}
+
+export interface AddPersonalMemoryEntryResult {
+  added: boolean;
+  duplicate: boolean;
+  entry: string;
+  path: string;
+  charCount: number;
+  maxChars: number;
+}
+
+export interface MutatePersonalMemoryEntryResult {
+  updated: boolean;
+  removedEntry?: string;
+  entry?: string;
+  path: string;
+  charCount: number;
+  maxChars: number;
+}
+
+function expandHome(raw: string, homeDir: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed === '~') return homeDir;
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return path.join(homeDir, trimmed.slice(2));
+  }
+  return trimmed;
+}
+
+function formatMemoryDocument(entries: readonly string[]): string {
+  if (entries.length === 0) {
+    return `${PERSONAL_MEMORY_HEADER}\n`;
+  }
+  return `${PERSONAL_MEMORY_HEADER}\n${entries.map((entry) => `- ${entry}`).join('\n')}\n`;
+}
+
+function parseMemoryEntries(raw: string): string[] {
+  const normalized = raw.replace(/\r\n/g, '\n');
+  const entries: string[] = [];
+  for (const line of normalized.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const item = trimmed.replace(/^[-*]\s+/, '').trim();
+    if (item) entries.push(item);
+  }
+  return entries;
+}
+
+function writeFileAtomic(filePath: string, content: string): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, content, 'utf8');
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+}
+
+export function resolvePersonalMemoryPath(
+  memoryPath?: string,
+  opts: PersonalMemoryPathOptions = {},
+): string {
+  const env = opts.env ?? process.env;
+  const homeDir = opts.homeDir ?? os.homedir();
+  const raw =
+    memoryPath?.trim()
+    || env.THE_ASSISTANT_MEMORY_PATH?.trim()
+    || path.join(homeDir, '.the-assistant', 'MEMORY.md');
+  const resolved = path.resolve(expandHome(raw, homeDir));
+  if (SENSITIVE_NAME_RE.test(resolved)) {
+    throw new PersonalMemoryError(
+      'SENSITIVE_PATH',
+      `Refusing to use sensitive path for MEMORY.md: ${resolved}`,
+    );
+  }
+  return resolved;
+}
+
+export function validatePersonalMemoryText(rawText: string): string {
+  const cleaned = rawText.replace(/\r\n/g, '\n').replace(/\s+/g, ' ').trim();
+  if (!cleaned) {
+    throw new PersonalMemoryError('INVALID_INPUT', 'MEMORY.md entry cannot be empty.');
+  }
+  if (cleaned.length > 320) {
+    throw new PersonalMemoryError(
+      'INVALID_INPUT',
+      `Single MEMORY.md entry is too long (${cleaned.length} chars; max 320).`,
+    );
+  }
+  if (containsSecretMaterial(cleaned) || EXTRA_SECRET_PATTERNS.some((re) => re.test(cleaned))) {
+    throw new PersonalMemoryError(
+      'SECRET_BLOCKED',
+      'Blocked secret or credential material from being stored in MEMORY.md.',
+    );
+  }
+  if (INJECTION_PATTERNS.some((re) => re.test(cleaned))) {
+    throw new PersonalMemoryError(
+      'INJECTION_BLOCKED',
+      'Blocked prompt-injection or policy-override directive from being stored in MEMORY.md.',
+    );
+  }
+  return cleaned;
+}
+
+export function loadPersonalMemory(
+  memoryPath?: string,
+  opts: PersonalMemoryPathOptions = {},
+): PersonalMemorySnapshot | null {
+  const resolved = resolvePersonalMemoryPath(memoryPath, opts);
+  try {
+    if (!fs.existsSync(resolved)) return null;
+    const raw = fs.readFileSync(resolved, 'utf8');
+    const entries = parseMemoryEntries(raw);
+    const content = raw.trim();
+    return {
+      path: resolved,
+      content,
+      charCount: content.length,
+      maxChars: MAX_PERSONAL_MEMORY_CHARS,
+      entries,
+    };
+  } catch (err) {
+    if (err instanceof PersonalMemoryError) throw err;
+    return null;
+  }
+}
+
+export function addPersonalMemoryEntry(
+  rawText: string,
+  memoryPath?: string,
+  opts: PersonalMemoryPathOptions = {},
+): AddPersonalMemoryEntryResult {
+  const resolved = resolvePersonalMemoryPath(memoryPath, opts);
+  const entry = validatePersonalMemoryText(rawText);
+  const existingEntries = fs.existsSync(resolved)
+    ? parseMemoryEntries(fs.readFileSync(resolved, 'utf8'))
+    : [];
+  const existingDoc = formatMemoryDocument(existingEntries).trim();
+  const duplicate = existingEntries.some((item) => item.toLowerCase() === entry.toLowerCase());
+  if (duplicate) {
+    return {
+      added: false,
+      duplicate: true,
+      entry,
+      path: resolved,
+      charCount: existingDoc.length,
+      maxChars: MAX_PERSONAL_MEMORY_CHARS,
+    };
+  }
+  const nextEntries = [...existingEntries, entry];
+  const nextDoc = formatMemoryDocument(nextEntries);
+  const nextCharCount = nextDoc.trim().length;
+  if (nextCharCount > MAX_PERSONAL_MEMORY_CHARS) {
+    throw new PersonalMemoryError(
+      'MEMORY_FULL',
+      `MEMORY.md is full (${existingDoc.length}/${MAX_PERSONAL_MEMORY_CHARS} chars; adding this entry would reach ${nextCharCount}). Use /memory action:remove or /memory action:patch to make room.`,
+      {
+        currentChars: existingDoc.length,
+        attemptedChars: nextCharCount,
+        maxChars: MAX_PERSONAL_MEMORY_CHARS,
+      },
+    );
+  }
+  writeFileAtomic(resolved, nextDoc);
+  return {
+    added: true,
+    duplicate: false,
+    entry,
+    path: resolved,
+    charCount: nextCharCount,
+    maxChars: MAX_PERSONAL_MEMORY_CHARS,
+  };
+}
+
+export function patchPersonalMemoryEntry(
+  matchSubstring: string,
+  newRawText: string,
+  memoryPath?: string,
+  opts: PersonalMemoryPathOptions = {},
+): MutatePersonalMemoryEntryResult {
+  const resolved = resolvePersonalMemoryPath(memoryPath, opts);
+  const needle = matchSubstring.trim().toLowerCase();
+  if (!needle) {
+    throw new PersonalMemoryError('INVALID_INPUT', 'Patch match text cannot be empty.');
+  }
+  const replacement = validatePersonalMemoryText(newRawText);
+  const existingEntries = fs.existsSync(resolved)
+    ? parseMemoryEntries(fs.readFileSync(resolved, 'utf8'))
+    : [];
+  const matches = existingEntries
+    .map((entry, idx) => ({ entry, idx }))
+    .filter(({ entry }) => entry.toLowerCase().includes(needle));
+  if (matches.length === 0) {
+    throw new PersonalMemoryError(
+      'MATCH_NOT_FOUND',
+      `No MEMORY.md entry matched "${matchSubstring.trim()}".`,
+    );
+  }
+  if (matches.length > 1) {
+    throw new PersonalMemoryError(
+      'AMBIGUOUS_MATCH',
+      `Multiple (${matches.length}) MEMORY.md entries matched "${matchSubstring.trim()}". Provide a more specific substring.`,
+    );
+  }
+  const target = matches[0]!;
+  const nextEntries = [...existingEntries];
+  nextEntries[target.idx] = replacement;
+  const nextDoc = formatMemoryDocument(nextEntries);
+  const nextCharCount = nextDoc.trim().length;
+  if (nextCharCount > MAX_PERSONAL_MEMORY_CHARS) {
+    const existingLen = formatMemoryDocument(existingEntries).trim().length;
+    throw new PersonalMemoryError(
+      'MEMORY_FULL',
+      `Patching MEMORY.md would exceed ${MAX_PERSONAL_MEMORY_CHARS} chars (${nextCharCount}/${MAX_PERSONAL_MEMORY_CHARS}).`,
+      {
+        currentChars: existingLen,
+        attemptedChars: nextCharCount,
+        maxChars: MAX_PERSONAL_MEMORY_CHARS,
+      },
+    );
+  }
+  writeFileAtomic(resolved, nextDoc);
+  return {
+    updated: true,
+    removedEntry: target.entry,
+    entry: replacement,
+    path: resolved,
+    charCount: nextCharCount,
+    maxChars: MAX_PERSONAL_MEMORY_CHARS,
+  };
+}
+
+export function removePersonalMemoryEntry(
+  matchSubstring: string,
+  memoryPath?: string,
+  opts: PersonalMemoryPathOptions = {},
+): MutatePersonalMemoryEntryResult {
+  const resolved = resolvePersonalMemoryPath(memoryPath, opts);
+  const needle = matchSubstring.trim().toLowerCase();
+  if (!needle) {
+    throw new PersonalMemoryError('INVALID_INPUT', 'Remove match text cannot be empty.');
+  }
+  const existingEntries = fs.existsSync(resolved)
+    ? parseMemoryEntries(fs.readFileSync(resolved, 'utf8'))
+    : [];
+  const matches = existingEntries
+    .map((entry, idx) => ({ entry, idx }))
+    .filter(({ entry }) => entry.toLowerCase().includes(needle));
+  if (matches.length === 0) {
+    throw new PersonalMemoryError(
+      'MATCH_NOT_FOUND',
+      `No MEMORY.md entry matched "${matchSubstring.trim()}".`,
+    );
+  }
+  if (matches.length > 1) {
+    throw new PersonalMemoryError(
+      'AMBIGUOUS_MATCH',
+      `Multiple (${matches.length}) MEMORY.md entries matched "${matchSubstring.trim()}". Provide a more specific substring.`,
+    );
+  }
+  const target = matches[0]!;
+  const nextEntries = existingEntries.filter((_, idx) => idx !== target.idx);
+  const nextDoc = formatMemoryDocument(nextEntries);
+  const nextCharCount = nextDoc.trim().length;
+  writeFileAtomic(resolved, nextDoc);
+  return {
+    updated: true,
+    removedEntry: target.entry,
+    path: resolved,
+    charCount: nextCharCount,
+    maxChars: MAX_PERSONAL_MEMORY_CHARS,
+  };
+}

@@ -46,6 +46,7 @@ export interface AutoLearningOptions {
 export interface DaemonAssistantOptions {
   soulPath?: string;
   userProfilePath?: string;
+  personalMemoryPath?: string;
   extraSkillRoots?: readonly string[];
   dynamicSkillsDir?: string;
   geminiConfigDir?: string;

@@ -30,6 +30,7 @@ export interface LoadSoulDocumentResult {
 export interface FormatAssistantContextInput {
   soul?: string | null;
   userProfile?: string | null;
+  personalMemory?: string | null;
   skills: readonly DynamicSkillEntry[];
   coreHandoffText?: string | null;
   projectName?: string;
@@ -42,11 +43,12 @@ const VALID_SLUG_RE = /^[a-z0-9][a-z0-9_-]*$/i;
 const SENSITIVE_NAME_RE = /(^|[\\/])(\.env(\..+)?|id_rsa|id_ed25519|id_ecdsa|credentials\.json|secrets?\.(json|ya?ml|toml)|.*\.(pem|key|p12|pfx|jks))$/i;
 const MAX_SOUL_CHARS = 3500;
 const MAX_USER_PROFILE_SECTION_CHARS = 1400;
+const MAX_PERSONAL_MEMORY_SECTION_CHARS = 2250;
 const MAX_SKILL_FILE_BYTES = 128 * 1024;
 const MAX_SKILLS_IN_PROMPT = 40;
 const MAX_SKILLS_SECTION_CHARS = 2800;
 const MAX_CORE_HANDOFF_CHARS = 1800;
-const DEFAULT_MAX_CONTEXT_CHARS = 7400;
+const DEFAULT_MAX_CONTEXT_CHARS = 9600;
 
 function expandHome(raw: string, homeDir: string): string {
   const trimmed = raw.trim();
@@ -353,6 +355,14 @@ export function formatAssistantContextBlock(input: FormatAssistantContextInput):
       ? `${safeUserProfile.slice(0, MAX_USER_PROFILE_SECTION_CHARS - 3)}...`
       : safeUserProfile;
     sections.push('### USER PROFILE', clippedProfile);
+  }
+
+  if (input.personalMemory?.trim()) {
+    const safeMemory = redactSecrets(input.personalMemory.trim());
+    const clippedMemory = safeMemory.length > MAX_PERSONAL_MEMORY_SECTION_CHARS
+      ? `${safeMemory.slice(0, MAX_PERSONAL_MEMORY_SECTION_CHARS - 3)}...`
+      : safeMemory;
+    sections.push('### Personal Memory (MEMORY.md)', clippedMemory);
   }
 
   if (input.skills.length > 0) {
