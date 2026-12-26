@@ -32,7 +32,7 @@ import {
   buildTaskProgressFinishedPayload,
   buildUsageQuotaEmbed,
   sanitizeDiscordMarkdownLinks,
-  splitDiscordMarkdown,
+  splitDiscordReply,
   truncate,
   type DiscordEmbedField,
   type DiscordMessagePayload,
@@ -1674,9 +1674,13 @@ export class SingleFlightTaskQueue {
       allowedRoots,
     });
     const sanitizedText = sanitizeDiscordMarkdownLinks(rawText);
-    const chunks = splitDiscordMarkdown(sanitizedText, 1900);
+    const chunks = splitDiscordReply(sanitizedText, 1900);
     for (let i = 0; i < chunks.length; i += 1) {
-      const chunk = chunks[i]!;
+      const { content, copyOnly } = chunks[i]!;
+      // Suppress link previews and pings on raw commands (no code fence to shield them).
+      const chunk = copyOnly
+        ? { content, flags: 4, allowed_mentions: { parse: [] } }
+        : content;
       const filesForChunk = i === chunks.length - 1 && outboundImages.length > 0
         ? outboundImages
         : undefined;

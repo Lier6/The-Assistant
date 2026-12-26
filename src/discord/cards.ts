@@ -410,6 +410,68 @@ export function splitDiscordMarkdown(rawText: string, maxLen = 1900): string[] {
   return chunks;
 }
 
+export interface DiscordReplyMessage {
+  content: string;
+  /** Raw command without fences, so mobile "Copy Text" yields exactly the command. */
+  copyOnly: boolean;
+}
+
+const COMMAND_FENCE_LANGS = new Set(['bash', 'sh', 'shell', 'zsh', 'powershell', 'ps1', 'cmd', 'bat']);
+
+/**
+ * Like splitDiscordMarkdown, but moves each command block into its own message.
+ * Discord mobile can only copy a whole message, not a single code block.
+ * Commands are shell-labelled fences, or unlabelled fences holding one line.
+ * Commands too long for one message stay fenced in the surrounding text.
+ */
+export function splitDiscordReply(rawText: string, maxLen = 1900): DiscordReplyMessage[] {
+  const limit = Math.max(100, Math.min(DISCORD_MESSAGE_CONTENT_MAX_LEN, Math.floor(maxLen)));
+  const lines = redactSecrets(rawText.replace(/\r\n/g, '\n')).split('\n');
+  const messages: DiscordReplyMessage[] = [];
+  let prose: string[] = [];
+
+  const flushProse = (): void => {
+    for (const content of splitDiscordMarkdown(prose.join('\n'), limit)) {
+      messages.push({ content, copyOnly: false });
+    }
+    prose = [];
+  };
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const open = lines[i]!.match(/^([ \t]*)(`{3,})[ \t]*([^`]*)$/);
+    if (!open) {
+      prose.push(lines[i]!);
+      continue;
+    }
+    const [, indent, ticks, info] = open;
+    let end = i + 1;
+    while (end < lines.length) {
+      const close = lines[end]!.trim();
+      if (close.startsWith(ticks!) && /^`+$/.test(close)) break;
+      end += 1;
+    }
+    const body = lines
+      .slice(i + 1, end)
+      .map((line) => (line.startsWith(indent!) ? line.slice(indent!.length) : line));
+    const command = body.join('\n').trim();
+    const lang = info!.trim().split(/\s+/)[0]!.toLowerCase();
+    const isCommand =
+      end < lines.length &&
+      command.length > 0 &&
+      command.length <= limit &&
+      (COMMAND_FENCE_LANGS.has(lang) || (lang === '' && !command.includes('\n')));
+    if (isCommand) {
+      flushProse();
+      messages.push({ content: command, copyOnly: true });
+    } else {
+      prose.push(...lines.slice(i, end + 1));
+    }
+    i = end;
+  }
+  flushProse();
+  return messages;
+}
+
 export function buildHitlCustomId(action: HitlButtonAction, hitlId: string): string {
   if (!VALID_ACTIONS.has(action)) {
     throw new Error(`Invalid HITL button action: ${String(action)}`);
