@@ -50,6 +50,7 @@ export {
   parseProposalCustomId,
   parseTaskStopCustomId,
   renderQuotaBar,
+  sanitizeDiscordMarkdownLinks,
   splitDiscordMarkdown,
   truncate,
   type DiscordButtonComponent,

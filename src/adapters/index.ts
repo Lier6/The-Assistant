@@ -3,6 +3,7 @@ export {
   NativeCommandRunner,
   normalizeHandoffObject,
   parseHandoffJson,
+  truncateAtWordBoundary,
   type AdapterErrorCode,
   type CommandRunOptions,
   type CommandRunResult,
@@ -85,6 +86,7 @@ export {
   buildSanitizedCodexEnv,
   normalizeClaudeModel,
   normalizeCodexModel,
+  resolveClaudeModelAndEffort,
   type ClaudeCodeCliAdapterOptions,
   type CodexCliAdapterOptions,
 } from './future-stubs.ts';

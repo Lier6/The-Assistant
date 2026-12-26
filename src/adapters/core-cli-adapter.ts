@@ -29,6 +29,7 @@ export interface CoreRouteOptions {
   excludeGroups?: readonly string[];
   excludeModels?: readonly string[];
   capabilities?: readonly string[];
+  preferredCapabilities?: readonly string[];
   capabilityMode?: 'tier_first' | 'capability_first';
   dryRun?: boolean;
   provider?: string;
@@ -306,6 +307,10 @@ export class CoreCliAdapter implements WorkerAdapter {
     if (capabilities.length > 0) {
       args.push('--capabilities', capabilities.join(','));
     }
+    const preferredCapabilities = (opts.preferredCapabilities ?? []).map((c) => c.trim()).filter(Boolean);
+    if (preferredCapabilities.length > 0) {
+      args.push('--preferred-capabilities', preferredCapabilities.join(','));
+    }
     if (opts.capabilityMode) {
       args.push('--capability-mode', opts.capabilityMode);
     }
@@ -346,6 +351,10 @@ export class CoreCliAdapter implements WorkerAdapter {
     const capabilities = (opts.capabilities ?? []).map((c) => c.trim()).filter(Boolean);
     if (capabilities.length > 0) {
       args.push('--capabilities', capabilities.join(','));
+    }
+    const preferredCapabilities = (opts.preferredCapabilities ?? []).map((c) => c.trim()).filter(Boolean);
+    if (preferredCapabilities.length > 0) {
+      args.push('--preferred-capabilities', preferredCapabilities.join(','));
     }
     if (opts.capabilityMode) {
       args.push('--capability-mode', opts.capabilityMode);
