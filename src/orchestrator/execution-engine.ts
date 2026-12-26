@@ -48,6 +48,8 @@ export interface RouteDecompositionSummary {
   strategy: string;
   coordinatorTier: string;
   workerTier: string;
+  coordinatorCapabilities?: string[];
+  workerCapabilities?: string[];
   escalateToTier?: string;
   quotaOptimizationNote?: string;
 }
@@ -65,6 +67,8 @@ export interface RouteDecisionSummary {
   effectiveTier: string;
   loadLevel?: 'NHE' | 'VUA' | 'NANG';
   category?: string;
+  workloadRole?: string;
+  preferredCapabilities?: string[];
   autoScore?: number;
   autoConfidence?: number;
   autoReason?: string;
@@ -157,6 +161,7 @@ export interface ResolveRouteOptions {
   preferredModel?: string;
   preferredProvider?: string;
   capabilities?: readonly string[];
+  preferredCapabilities?: readonly string[];
   capabilityMode?: RoutingCapabilityMode;
   dryRun?: boolean;
 }
@@ -197,6 +202,16 @@ function formatRemainingDuration(remainingMs: number): string {
   const hours = Math.floor(totalMin / 60);
   const mins = totalMin % 60;
   return mins > 0 ? `${hours}h${mins}m` : `${hours}h`;
+}
+
+const ORCHESTRATOR_MODEL_RE = /\borchestrator\b/i;
+
+export function isNativeAgyOrchestratorModel(modelId?: string, driver?: string): boolean {
+  if (!modelId || !ORCHESTRATOR_MODEL_RE.test(modelId)) {
+    return false;
+  }
+  const normalizedDriver = (driver ?? '').trim().toLowerCase();
+  return !normalizedDriver || normalizedDriver === 'agy' || normalizedDriver === 'agy-cli';
 }
 
 function asNonEmptyString(value: unknown): string | undefined {
@@ -255,6 +270,8 @@ function parseDecomposition(raw: unknown): RouteDecompositionSummary | undefined
   const strategy = asNonEmptyString(rec.strategy) ?? 'single_pass';
   const coordinatorTier = asNonEmptyString(rec.coordinatorTier) ?? 'high';
   const workerTier = asNonEmptyString(rec.workerTier) ?? 'medium';
+  const coordinatorCapabilities = asStringArray(rec.coordinatorCapabilities);
+  const workerCapabilities = asStringArray(rec.workerCapabilities);
   const escalateToTier = asNonEmptyString(rec.escalateToTier);
   const quotaOptimizationNote = asNonEmptyString(rec.quotaOptimizationNote);
   return {
@@ -262,6 +279,10 @@ function parseDecomposition(raw: unknown): RouteDecompositionSummary | undefined
     strategy,
     coordinatorTier,
     workerTier,
+    ...(coordinatorCapabilities && coordinatorCapabilities.length > 0
+      ? { coordinatorCapabilities }
+      : {}),
+    ...(workerCapabilities && workerCapabilities.length > 0 ? { workerCapabilities } : {}),
     ...(escalateToTier ? { escalateToTier } : {}),
     ...(quotaOptimizationNote ? { quotaOptimizationNote } : {}),
   };
@@ -498,6 +519,9 @@ export class TaskExecutionEngine {
       ...(routeOpts?.capabilities && routeOpts.capabilities.length > 0
         ? { capabilities: routeOpts.capabilities }
         : {}),
+      ...(routeOpts?.preferredCapabilities && routeOpts.preferredCapabilities.length > 0
+        ? { preferredCapabilities: routeOpts.preferredCapabilities }
+        : {}),
     };
     const res = targetTier === 'auto'
       ? await this.coreAdapter!.routeAuto(prompt!, coreOpts)
@@ -636,6 +660,8 @@ export class TaskExecutionEngine {
     const autoTaskKind = asNonEmptyString(classification?.taskKind);
     const rawLoadLevel = asNonEmptyString(classification?.loadLevel);
     const autoCategory = asNonEmptyString(classification?.category);
+    const autoWorkloadRole = asNonEmptyString(classification?.workloadRole);
+    const autoPreferredCapabilities = asStringArray(classification?.preferredCapabilities);
 
     let effectiveRouteRes = routeRes;
     let effectiveNestedDecision = nestedDecision;
@@ -667,7 +693,13 @@ export class TaskExecutionEngine {
 
       if (floorTarget) {
         try {
-          const bumpedRes = await this.invokeCoreRoute(floorTarget, nowMs, undefined, opts);
+          const bumpOpts: ResolveRouteOptions = {
+            ...opts,
+            ...(autoPreferredCapabilities && autoPreferredCapabilities.length > 0 && !opts?.preferredCapabilities?.length
+              ? { preferredCapabilities: autoPreferredCapabilities }
+              : {}),
+          };
+          const bumpedRes = await this.invokeCoreRoute(floorTarget, nowMs, undefined, bumpOpts);
           effectiveRouteRes = bumpedRes;
           effectiveNestedDecision = (
             bumpedRes.decision && typeof bumpedRes.decision === 'object' && !Array.isArray(bumpedRes.decision)
@@ -720,6 +752,12 @@ export class TaskExecutionEngine {
       effectiveTier: resolvedEffectiveTier,
       loadLevel,
       ...(autoCategory ? { category: autoCategory } : {}),
+      ...(autoWorkloadRole ? { workloadRole: autoWorkloadRole } : {}),
+      ...(autoPreferredCapabilities && autoPreferredCapabilities.length > 0
+        ? { preferredCapabilities: autoPreferredCapabilities }
+        : opts?.preferredCapabilities && opts.preferredCapabilities.length > 0
+          ? { preferredCapabilities: [...opts.preferredCapabilities] }
+          : {}),
       ...(autoScore !== undefined ? { autoScore } : {}),
       ...(autoConfidence !== undefined ? { autoConfidence } : {}),
       ...(autoReason ? { autoReason } : {}),
@@ -1027,6 +1065,21 @@ export class TaskExecutionEngine {
     const strictPinActive = pinnedModelPolicy === 'strict' && hasPinnedModel;
 
     const effectiveSplit: SplitStrategy = input.splitStrategy ?? 'auto';
+    const nativeOrchestratorActive = isNativeAgyOrchestratorModel(
+      activeRoute.modelId,
+      activeRoute.driver,
+    );
+    if (
+      effectiveSplit === 'auto' &&
+      nativeOrchestratorActive &&
+      activeRoute.decomposition?.shouldDecompose === true
+    ) {
+      this.onLog(
+        'info',
+        'native_orchestrator_single_session',
+        `Skipping external 2-phase split for native orchestrator model "${activeRoute.modelId}".`,
+      );
+    }
     const shouldRunPhasedSplit =
       !input.signal?.aborted &&
       allowEdits &&
@@ -1035,17 +1088,28 @@ export class TaskExecutionEngine {
       (effectiveSplit === 'phased' ||
         (effectiveSplit === 'auto' &&
           tier === 'auto' &&
+          !nativeOrchestratorActive &&
           activeRoute.decomposition?.shouldDecompose === true));
 
     if (shouldRunPhasedSplit) {
       const coordTier = toConcreteTier(activeRoute.decomposition?.coordinatorTier, 'high');
       const targetWorkerTier = toConcreteTier(activeRoute.decomposition?.workerTier, 'medium');
+      const coordCaps =
+        activeRoute.decomposition?.coordinatorCapabilities ??
+        ['architecture', 'agentic_coding', 'reasoning', 'code'];
       let coordRoute = activeRoute;
-      if (toConcreteTier(activeRoute.effectiveTier) !== coordTier && this.coreAdapter) {
+      if (
+        this.coreAdapter &&
+        (toConcreteTier(activeRoute.effectiveTier) !== coordTier ||
+          (!hasPinnedModel &&
+            activeRoute.workloadRole !== 'deep_architect' &&
+            activeRoute.workloadRole !== 'system_architect'))
+      ) {
         try {
           const resolvedCoord = await this.resolveRoute(coordTier, undefined, undefined, {
             allowEdits: false,
             hasAttachments,
+            preferredCapabilities: coordCaps,
           });
           coordRoute = this.applyExplicitHarnessOverride(resolvedCoord, input.harness);
         } catch {
@@ -1178,11 +1242,15 @@ export class TaskExecutionEngine {
         );
 
         let workerRoute = activeRoute;
+        const workerCaps =
+          activeRoute.decomposition?.workerCapabilities ??
+          (targetWorkerTier === 'medium' ? ['agentic_coding', 'code'] : ['code']);
         if (this.coreAdapter) {
           try {
             const resolvedWorker = await this.resolveRoute(targetWorkerTier, undefined, undefined, {
               allowEdits: true,
               hasAttachments,
+              preferredCapabilities: workerCaps,
             });
             workerRoute = this.applyExplicitHarnessOverride(resolvedWorker, input.harness);
           } catch {

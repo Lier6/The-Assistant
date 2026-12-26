@@ -3,6 +3,7 @@ export {
   NativeCommandRunner,
   normalizeHandoffObject,
   parseHandoffJson,
+  truncateAtWordBoundary,
   type AdapterErrorCode,
   type CommandRunOptions,
   type CommandRunResult,

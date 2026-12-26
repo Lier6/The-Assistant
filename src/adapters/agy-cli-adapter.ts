@@ -35,6 +35,8 @@ export interface EffortNormalizationResult {
   effort?: AgyEffort;
   modelHasEffortSuffix: boolean;
   omittedDueToModelSuffix: boolean;
+  isOrchestratorModel?: boolean;
+  omittedDueToOrchestrator?: boolean;
 }
 
 export interface CooldownRecorder {
@@ -229,6 +231,7 @@ export interface AgyCliAdapterOptions {
 const VALID_MODES = new Set<string>(AGY_MODES);
 const VALID_EFFORTS = new Set<string>(AGY_EFFORTS);
 const MODEL_EFFORT_SUFFIX_RE = /(?:-(low|medium|high|xhigh)|\s*\((low|medium|high|xhigh)\))$/i;
+const ORCHESTRATOR_MODEL_RE = /\borchestrator\b/i;
 const DEFAULT_MODELS_CACHE_TTL_MS = 5 * 60_000;
 
 const RETRYABLE_OPTIONAL_BOOLEAN_FLAGS = new Set<string>(['--disable-slash-commands']);
@@ -237,7 +240,7 @@ const PERMISSION_DENIED_ERROR_RE =
   /\b(?:permission\s+denied|access\s+denied|denied\s+permission|unauthorized|forbidden|eacces|eperm)\b/i;
 
 const EFFORT_COMPAT_ERROR_RE =
-  /(?:invalid\s+effort|does\s+not\s+support\s+(?:--)?effort|effort\b.*\bnot\s+supported|unsupported\s+effort|cannot\s+specify\s+--effort)/i;
+  /(?:invalid\s+effort|does\s+not\s+support\s+(?:--)?effort|effort\b.*\b(?:not\s+supported|isn['’]?t\s+adjustable|not\s+adjustable)|unsupported\s+effort|cannot\s+specify\s+--effort)/i;
 
 const UNSUPPORTED_CLI_FLAG_PATTERNS: readonly RegExp[] = [
   /\b(?:unknown|unrecognized|unsupported|invalid)\s+(?:flag|option|argument)\s*:?\s*[`'"]?(--[a-z0-9][a-z0-9-]*)[`'"]?/i,
@@ -470,12 +473,16 @@ export function normalizeAgyEffort(
   const modelHasEffortSuffix = Boolean(
     modelId && MODEL_EFFORT_SUFFIX_RE.test(modelId.trim()),
   );
+  const isOrchestratorModel = Boolean(
+    modelId && ORCHESTRATOR_MODEL_RE.test(modelId.trim()),
+  );
 
   const trimmedEffort = rawEffort?.trim() ?? '';
   if (!trimmedEffort) {
     return {
       modelHasEffortSuffix,
       omittedDueToModelSuffix: false,
+      ...(isOrchestratorModel ? { isOrchestratorModel: true } : {}),
     };
   }
 
@@ -486,6 +493,16 @@ export function normalizeAgyEffort(
       'INVALID_INPUT',
       `Unsupported agy effort "${rawEffort}". Allowed values: ${AGY_EFFORTS.join(', ')}.`,
     );
+  }
+
+  if (isOrchestratorModel) {
+    return {
+      effort: normalized,
+      modelHasEffortSuffix,
+      omittedDueToModelSuffix: false,
+      isOrchestratorModel: true,
+      omittedDueToOrchestrator: true,
+    };
   }
 
   if (modelHasEffortSuffix) {
@@ -1087,7 +1104,11 @@ export class AgyCliAdapter implements WorkerAdapter {
       args.push('--conversation', ctx.conversationId);
     }
     if (ctx.model) args.push('--model', ctx.model);
-    if (ctx.effortInfo.effort && !ctx.effortInfo.omittedDueToModelSuffix) {
+    if (
+      ctx.effortInfo.effort &&
+      !ctx.effortInfo.omittedDueToModelSuffix &&
+      !ctx.effortInfo.omittedDueToOrchestrator
+    ) {
       args.push('--effort', ctx.effortInfo.effort);
     }
 
@@ -1432,7 +1453,9 @@ export class AgyCliAdapter implements WorkerAdapter {
         ...(ctx.model ? { model: ctx.model } : {}),
         mode: acpMode,
         ...(ctx.effectiveMode === 'turbo' ? { dangerouslySkipPermissions: true } : {}),
-        ...(ctx.effortInfo.effort && !ctx.effortInfo.omittedDueToModelSuffix
+        ...(ctx.effortInfo.effort &&
+        !ctx.effortInfo.omittedDueToModelSuffix &&
+        !ctx.effortInfo.omittedDueToOrchestrator
           ? { effort: ctx.effortInfo.effort }
           : {}),
       },
