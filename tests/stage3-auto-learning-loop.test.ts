@@ -1072,7 +1072,9 @@ test('Stage 3: Real cross-repo CLI smoke test auto-records lessonProposals, trig
 
     const pending = runtime.store.listProposals({ status: 'pending', kind: 'skill_candidate' });
     assert.equal(pending.length, 1);
-    assert.equal(pending[0].title, 'xrepo-sqlite-patterns');
+    // Lessons now carry the step cwd as project scope (orchestrator reads input.task.cwd),
+    // and core prefixes project-scoped skill slugs with the project name: workdir is `<tmp>/ws`.
+    assert.equal(pending[0].title, 'ws-xrepo-sqlite-patterns');
 
     // Explicit human approval installs skill & promotes lessons in the-core
     const decision = await runtime.taskQueue.handleProposalDecision({
@@ -1086,7 +1088,7 @@ test('Stage 3: Real cross-repo CLI smoke test auto-records lessonProposals, trig
     });
     assert.equal(decision.accepted, true);
     assert.equal(decision.decision, 'approved');
-    assert.equal(fs.existsSync(path.join(skillsDir, 'xrepo-sqlite-patterns', 'SKILL.md')), true);
+    assert.equal(fs.existsSync(path.join(skillsDir, 'ws-xrepo-sqlite-patterns', 'SKILL.md')), true);
 
     // Confirm the-core learning index is inSync
     const { spawnSync } = await import('node:child_process');

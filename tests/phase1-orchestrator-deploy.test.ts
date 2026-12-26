@@ -103,6 +103,8 @@ test('Prompt injection envelope separates trusted rules from untrusted data and 
   assert.match(wrapped, /prefer the `read_file` tool/i);
   assert.match(wrapped, /Do NOT write, edit, or delete files/i);
   assert.match(wrapped, /Do NOT invoke mutating, deleting, privileged/i);
+  assert.match(wrapped, /NEVER run `find`, `grep`, `rg`, `cat`/i);
+  assert.match(wrapped, /&&/);
 
   const editWrapped = wrapWorkerPrompt({
     runId: 'run_edit_env',

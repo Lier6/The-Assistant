@@ -27,7 +27,19 @@ export interface CooldownSignal {
   usedPercent?: number;
 }
 
+export interface WorkerUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  costUsd: number | null;
+  model?: string;
+}
+
 export class AdapterError extends Error {
+  /** Token/cost consumed before the failure, when the CLI reported it. */
+  usage?: WorkerUsage;
+
   readonly code: AdapterErrorCode;
   readonly exitCode?: number;
   readonly cooldown?: CooldownSignal;
@@ -124,6 +136,7 @@ export interface WorkerExecutionResult {
   conversationId?: string;
   resolvedModel?: string;
   modelResolutionSource?: string;
+  usage?: WorkerUsage;
 }
 
 export interface WorkerAdapter {
