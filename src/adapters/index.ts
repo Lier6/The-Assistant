@@ -86,6 +86,7 @@ export {
   buildSanitizedCodexEnv,
   normalizeClaudeModel,
   normalizeCodexModel,
+  resolveClaudeModelAndEffort,
   type ClaudeCodeCliAdapterOptions,
   type CodexCliAdapterOptions,
 } from './future-stubs.ts';

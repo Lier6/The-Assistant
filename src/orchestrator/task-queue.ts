@@ -1658,6 +1658,16 @@ export class SingleFlightTaskQueue {
             value: 'Không lấy được danh sách trực tiếp từ `agy models` (sẽ dùng model cấu hình từ Core JSON).',
           });
         }
+        if (harnesses.includes('claude')) {
+          fields.push({
+            name: 'Claude Code CLI (Claude Pro)',
+            value: [
+              '• **Opus** (`opus` — audit/kiến trúc sâu)',
+              '• **Sonnet** (`sonnet` — coding cân bằng)',
+              '• **Haiku** (`haiku` — tác vụ nhẹ/nhanh)',
+            ].join('\n'),
+          });
+        }
         return {
           content: '',
           embeds: [

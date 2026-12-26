@@ -1650,7 +1650,8 @@ export function buildHelpEmbed(topic?: string, brandLabel = 'the Assistant'): Re
           value: [
             '• `agentic_coding` (`medium`): Ưu tiên **Native Orchestrator** (planner + executor trong 1 phiên).',
             '• `deep_architect` (`high` trong 1 repo): Ưu tiên model coding frontier (tối ưu chi phí token).',
-            '• `system_architect` / `deep_audit` (`high` đa project / toàn hệ thống / audit bảo mật sâu): Model flagship / Orchestrator flagship / opus.',
+            '• `deep_audit` (`high` audit bảo mật/review sâu): Ưu tiên **Claude Opus/Sonnet** khi bật, dự phòng model flagship.',
+            '• `system_architect` (`high` đa project / toàn hệ thống): Model flagship / Orchestrator flagship.',
             '• `ops_diagnostic` / `targeted_edit`: Model nhẹ & ổn định.',
             '• Failover chống trùng `(provider, modelId)` trước khi hạ bậc tải.',
           ].join('\n'),

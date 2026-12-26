@@ -2,6 +2,7 @@ export {
   ClaudeCodeCliAdapter,
   buildSanitizedClaudeEnv,
   normalizeClaudeModel,
+  resolveClaudeModelAndEffort,
   type ClaudeCodeCliAdapterOptions,
 } from './claude-code-cli-adapter.ts';
 export {

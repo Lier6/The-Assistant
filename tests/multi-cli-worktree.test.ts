@@ -11,20 +11,23 @@ import {
   CodexCliAdapter,
   buildSanitizedClaudeEnv,
   buildSanitizedCodexEnv,
+  classifyQuotaOrRateLimitError,
+  resolveClaudeModelAndEffort,
   type CommandRunOptions,
   type CommandRunner,
 } from '../src/adapters/index.ts';
+import {
+  PolicyGate,
+  loadWorkdirPolicy,
+  loadWorktreePolicy,
+  redactSecrets,
+} from '../src/policy/index.ts';
 import {
   TheAssistantOrchestrator,
   SingleFlightTaskQueue,
   TaskExecutionEngine,
   WorktreeManager,
 } from '../src/orchestrator/index.ts';
-import {
-  PolicyGate,
-  loadWorkdirPolicy,
-  loadWorktreePolicy,
-} from '../src/policy/index.ts';
 import { AssistantStore } from '../src/store/index.ts';
 
 function initTempGitWorkspace(prefix: string): {
@@ -609,6 +612,166 @@ test('read-only plan tasks from radar and skill merge force isolationMode=none e
       assert.equal(t.isolationMode, 'none');
     }
     assert.equal(store.countActiveWorktrees(), 0);
+  } finally {
+    store.close();
+    ws.cleanup();
+  }
+});
+
+test('Claude Pro OAuth env, redaction, model/effort normalization, --effort auto-retry, and quota patterns', async () => {
+  const sanitized = buildSanitizedClaudeEnv({
+    HOME: '/var/lib/test-user',
+    PATH: '/usr/local/bin:/usr/bin',
+    CLAUDE_CODE_OAUTH_TOKEN: 'sk-ant-oat01-secretvalue123456',
+    CLAUDE_CONFIG_DIR: '/var/lib/test-user/.claude',
+    DISCORD_BOT_TOKEN: 'discord-secret',
+    OPENAI_API_KEY: 'sk-openai-secret',
+  });
+  assert.equal(sanitized.CLAUDE_CODE_OAUTH_TOKEN, 'sk-ant-oat01-secretvalue123456');
+  assert.equal(sanitized.CLAUDE_CONFIG_DIR, '/var/lib/test-user/.claude');
+  assert.equal(sanitized.DISABLE_AUTOUPDATER, '1');
+  assert.equal(sanitized.DISCORD_BOT_TOKEN, undefined);
+  assert.equal(sanitized.OPENAI_API_KEY, undefined);
+
+  const redacted = redactSecrets('CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-secretvalue123456 token sk-ant-oat01-othersecret987654');
+  assert.equal(redacted.includes('secretvalue123456'), false);
+  assert.equal(redacted.includes('othersecret987654'), false);
+
+  assert.deepEqual(resolveClaudeModelAndEffort('claude-heavy-high'), { model: 'opus', effort: 'high' });
+  assert.deepEqual(resolveClaudeModelAndEffort('claude-opus-5-5-high'), { model: 'opus', effort: 'high' });
+  assert.deepEqual(resolveClaudeModelAndEffort('sonnet', 'medium'), { model: 'sonnet', effort: 'medium' });
+  assert.deepEqual(resolveClaudeModelAndEffort('haiku'), { model: 'haiku' });
+
+  const calls: Array<{ args: readonly string[] }> = [];
+  const runner: CommandRunner = {
+    async run(_bin, args) {
+      calls.push({ args });
+      if (calls.length === 1) {
+        return { exitCode: 1, stdout: '', stderr: "error: unknown option '--effort'" };
+      }
+      const line = JSON.stringify({ type: 'result', session_id: 's-retry', result: handoffJson('ok after strip') });
+      return { exitCode: 0, stdout: line, stderr: '' };
+    },
+  };
+  const adapter = new ClaudeCodeCliAdapter({ enabled: true, bin: 'claude', runner });
+  const out = await adapter.execute({
+    runId: 'r-effort-retry',
+    prompt: 'review code',
+    mode: 'plan',
+    model: 'claude-opus-5-5-high',
+  });
+  assert.equal(out.handoff.summary, 'ok after strip');
+  assert.equal(out.resolvedModel, 'opus');
+  assert.equal(calls.length, 2);
+  assert.ok(calls[0]!.args.includes('--model'));
+  assert.equal(calls[0]!.args[calls[0]!.args.indexOf('--model') + 1], 'opus');
+  assert.ok(calls[0]!.args.includes('--effort'));
+  assert.equal(calls[0]!.args[calls[0]!.args.indexOf('--effort') + 1], 'high');
+  assert.ok(!calls[1]!.args.includes('--effort'));
+
+  const q1 = classifyQuotaOrRateLimitError({
+    exitCode: 1,
+    stderr: "You've hit your limit · resets 8pm (UTC)",
+    groupId: 'claude-opus',
+    provider: 'claude-cli',
+    nowMs: 1_700_000_000_000,
+  });
+  assert.equal(q1?.reason, 'quota_exhausted');
+
+  const q2 = classifyQuotaOrRateLimitError({
+    exitCode: 1,
+    stderr: '5-hour usage limit reached',
+    groupId: 'claude-opus',
+    provider: 'claude-cli',
+    nowMs: 1_700_000_000_000,
+  });
+  assert.equal(q2?.reason, 'quota_exhausted');
+
+  const q3 = classifyQuotaOrRateLimitError({
+    exitCode: 1,
+    stdout: JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } }),
+    stderr: '',
+    groupId: 'claude-opus',
+    provider: 'claude-cli',
+    nowMs: 1_700_000_000_000,
+  });
+  assert.equal(q3?.reason, '429_rate_limit');
+
+  const q4 = classifyQuotaOrRateLimitError({
+    exitCode: 1,
+    stderr: 'HTTP 529 API is overloaded',
+    groupId: 'claude-opus',
+    provider: 'claude-cli',
+    nowMs: 1_700_000_000_000,
+  });
+  assert.equal(q4?.reason, '429_rate_limit');
+});
+
+test('TaskExecutionEngine passes preferredProvider claude-cli for explicit harness:claude and keeps routed groupId', async () => {
+  const ws = initTempGitWorkspace('ta-claude-provider-');
+  const store = new AssistantStore({ dbPath: ':memory:' });
+  try {
+    const workdirPolicy = loadWorkdirPolicy({ THE_ASSISTANT_WORKDIR: ws.root });
+    const policyGate = new PolicyGate({ maxConsecutiveErrors: 2 });
+    const orchestrator = new TheAssistantOrchestrator({
+      store,
+      policyGate,
+      hitlNotifier: { async sendHandoffCard() {} },
+    });
+    const registry = new AdapterRegistry({
+      claudeOptions: { enabled: true, bin: 'claude' },
+    });
+    const routeCalls: Array<{ method: string; opts?: Record<string, unknown> }> = [];
+    const fakeCore = {
+      async route(_tier: string, opts?: Record<string, unknown>) {
+        routeCalls.push({ method: 'route', opts });
+        return {
+          ok: true,
+          decision: {
+            groupId: 'claude-opus',
+            provider: 'claude-cli',
+            modelId: 'opus',
+            effectiveTier: 'high',
+          },
+        };
+      },
+      async routeAuto(_prompt: string, opts?: Record<string, unknown>) {
+        routeCalls.push({ method: 'routeAuto', opts });
+        return {
+          ok: true,
+          classification: { recommendedTier: 'high', loadLevel: 'NANG', workloadRole: 'deep_audit' },
+          decision: {
+            groupId: 'claude-opus',
+            provider: 'claude-cli',
+            modelId: 'opus',
+            effectiveTier: 'high',
+          },
+        };
+      },
+    };
+    const engine = new TaskExecutionEngine({
+      store,
+      orchestrator,
+      adapterRegistry: registry,
+      workdirPolicy,
+      coreAdapter: fakeCore as unknown as import('../src/adapters/core-cli-adapter.ts').CoreCliAdapter,
+      skipBinaryExistsCheck: true,
+    });
+
+    const dry = await engine.executeTask({
+      prompt: 'security audit auth module',
+      workdir: ws.repoDir,
+      mode: 'plan',
+      tier: 'auto',
+      harness: 'claude',
+      dryRun: true,
+    });
+    assert.equal(routeCalls.length, 1);
+    assert.equal(routeCalls[0]!.method, 'routeAuto');
+    assert.equal(routeCalls[0]!.opts?.provider, 'claude-cli');
+    assert.equal(dry.routeDecision.groupId, 'claude-opus');
+    assert.equal(dry.routeDecision.modelId, 'opus');
+    assert.equal(dry.routeDecision.driver, 'claude-cli');
   } finally {
     store.close();
     ws.cleanup();
