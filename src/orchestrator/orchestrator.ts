@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { CoreCliAdapter, CoreLearningRecordInput } from '../adapters/core-cli-adapter.ts';
 import {
   AdapterError,
+  type WorkerUsage,
   type WorkerAdapter,
   type WorkerHandoff,
   type WorkerTaskInput,
@@ -66,6 +67,7 @@ export type StepOutcome =
       reasons: string[];
       summary?: string;
       reply?: string;
+      verifyFailed?: boolean;
       habitProposals?: string[];
       memoryProposals?: string[];
       learning?: {
@@ -124,6 +126,8 @@ export class TheAssistantOrchestrator {
   }
 
   async runStep(input: {
+    /** Called whenever the worker reports token usage, on success and on failure. */
+    onUsage?: (usage: WorkerUsage, worker: string) => void;
     runId: string;
     worker: WorkerAdapter;
     task: WorkerTaskInput;
@@ -180,7 +184,9 @@ export class TheAssistantOrchestrator {
     let executionResult;
     try {
       executionResult = await input.worker.execute(preparedTask);
+      if (executionResult.usage) input.onUsage?.(executionResult.usage, input.worker.name);
     } catch (err) {
+      if (err instanceof AdapterError && err.usage) input.onUsage?.(err.usage, input.worker.name);
       const isCancelled =
         (err instanceof AdapterError && err.code === 'CANCELLED')
         || (err instanceof Error && err.name === 'AbortError')
@@ -287,7 +293,7 @@ export class TheAssistantOrchestrator {
     const { handoff } = executionResult;
     let consecutiveErrors = this.store.getRun(run.id)?.consecutiveErrors ?? 0;
 
-    if (handoff.status === 'error' || handoff.verifyStatus === 'FAIL') {
+    if (handoff.status === 'error') {
       consecutiveErrors = this.store.incrementConsecutiveErrors(
         run.id,
         handoff.verifySummary ?? handoff.summary,
@@ -313,14 +319,28 @@ export class TheAssistantOrchestrator {
       });
       this.store.updateRunStatus(run.id, handoff.done ? 'completed' : 'approved', null);
       this.logEvent(run.id, 'info', 'step_auto_approved', `Auto-approved LOW risk handoff ${handoffRecord.id}`);
+      const verifyFailed = handoff.verifyStatus === 'FAIL';
+      if (verifyFailed) {
+        this.logEvent(run.id, 'warn', 'verify_failed_no_hitl', 'Worker reported verifyStatus=FAIL; warned without HITL card.');
+      }
+      const warnings = [
+        ...(handoff.status === 'blocked'
+          ? ['⚠️ **Chưa xong (blocked)**: còn bước worker không được phép chạy, xem bên dưới.']
+          : []),
+        ...(verifyFailed ? ['⚠️ **Verify FAIL**: test/build chưa đạt, hãy kiểm tra trước khi dùng kết quả.'] : []),
+      ];
+      const reply = warnings.length > 0
+        ? `${warnings.join('\n')}\n\n${handoff.reply ?? handoff.summary}`
+        : handoff.reply;
       const handoffLessons = extractHandoffLessons(handoff);
       let learningSummary:
         | { newlySavedCount: number; verifiedSavedCount: number; recordedIds: string[] }
         | undefined;
       if (this.coreAdapter && handoffLessons.length > 0) {
-        const inferredScope = input.cwd
+        const stepCwd = input.task.cwd;
+        const inferredScope = stepCwd
           ? (() => {
-              const base = input.cwd.replace(/[\\/]+$/, '').split(/[\\/]/).pop()?.toLowerCase() ?? '';
+              const base = stepCwd.replace(/[\\/]+$/, '').split(/[\\/]/).pop()?.toLowerCase() ?? '';
               const slug = base.replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64);
               return slug ? `project:${slug}` : undefined;
             })()
@@ -347,7 +367,8 @@ export class TheAssistantOrchestrator {
         consecutiveErrors: 0,
         reasons: [],
         summary: handoff.summary,
-        ...(handoff.reply ? { reply: handoff.reply } : {}),
+        ...(reply ? { reply } : {}),
+        ...(verifyFailed ? { verifyFailed } : {}),
         ...(handoff.habitProposals && handoff.habitProposals.length > 0
           ? { habitProposals: handoff.habitProposals }
           : {}),

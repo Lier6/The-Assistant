@@ -1,3 +1,4 @@
+import os from 'node:os';
 import { wrapWorkerPrompt } from '../orchestrator/prompt-envelope.ts';
 import { redactSecrets } from '../policy/redact.ts';
 import type { CooldownRecorder } from './agy-cli-adapter.ts';
@@ -11,6 +12,7 @@ import {
   type WorkerAdapter,
   type WorkerExecutionResult,
   type WorkerTaskInput,
+  type WorkerUsage,
 } from './types.ts';
 
 export interface ClaudeCodeCliAdapterOptions {
@@ -142,6 +144,55 @@ export function buildSanitizedClaudeEnv(
   return sanitized;
 }
 
+function toCount(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+export function parseClaudeUsage(event: Record<string, unknown>): WorkerUsage | undefined {
+  const raw = event.usage && typeof event.usage === 'object'
+    ? (event.usage as Record<string, unknown>)
+    : undefined;
+  const cost = typeof event.total_cost_usd === 'number' && Number.isFinite(event.total_cost_usd)
+    ? Math.max(0, event.total_cost_usd)
+    : null;
+  if (!raw && cost === null) return undefined;
+  return {
+    inputTokens: toCount(raw?.input_tokens),
+    outputTokens: toCount(raw?.output_tokens),
+    cacheReadTokens: toCount(raw?.cache_read_input_tokens),
+    cacheCreationTokens: toCount(raw?.cache_creation_input_tokens),
+    costUsd: cost,
+  };
+}
+
+export interface ClaudePlanLimitBucket {
+  bucket: string;
+  remainingPercent: number;
+  usedPercent: number;
+  resetHint: string | null;
+  resetAtMs: number | null;
+}
+
+/** Parses the "Current session/week: N% used · resets ..." lines of `claude -p /usage`. */
+export function parseClaudePlanLimits(text: string): ClaudePlanLimitBucket[] {
+  const buckets: ClaudePlanLimitBucket[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const match = /^\s*Current (session|week)(?: \(([^)]+)\))?:\s*(\d+(?:\.\d+)?)% used(.*)$/i.exec(line);
+    if (!match) continue;
+    const [, kind, scope, percent, rest] = match;
+    const usedPercent = Math.min(100, Number(percent));
+    const window = kind!.toLowerCase() === 'session' ? '5h' : 'tuần';
+    buckets.push({
+      bucket: `Claude ${window}${scope ? ` (${scope})` : ''}`,
+      remainingPercent: 100 - usedPercent,
+      usedPercent,
+      resetHint: /\bresets\s+(.+)$/i.exec(rest!)?.[1]?.trim() ?? null,
+      resetAtMs: null,
+    });
+  }
+  return buckets;
+}
+
 function parseClaudeStreamLine(
   line: string,
   state: {
@@ -150,6 +201,7 @@ function parseClaudeStreamLine(
     resultText?: string;
     isError: boolean;
     errorObjects: unknown[];
+    usage?: WorkerUsage;
   },
   onProgress?: (detail: string) => void,
 ): void {
@@ -190,6 +242,7 @@ function parseClaudeStreamLine(
   }
 
   if (event.type === 'result') {
+    state.usage = parseClaudeUsage(event) ?? state.usage;
     if (event.is_error === true) {
       state.isError = true;
       state.errorObjects.push(event);
@@ -228,6 +281,40 @@ export class ClaudeCodeCliAdapter implements WorkerAdapter {
     this.runner = options.runner ?? new NativeCommandRunner();
     this.timeoutMs = options.timeoutMs ?? 900_000;
     this.env = options.env;
+  }
+
+  /**
+   * Read-only subscription limit check. `/usage` is a local CLI command (no model turn, no tokens).
+   * Deliberately not named `inspectUsage`: the engine treats that as agy-style quota tracking.
+   */
+  async inspectPlanLimits(): Promise<ClaudePlanLimitBucket[]> {
+    if (!this.enabled) return [];
+    const res = await this.runner.run(
+      this.bin,
+      ['-p', '/usage', '--output-format', 'json', '--no-session-persistence'],
+      {
+        cwd: os.tmpdir(),
+        env: buildSanitizedClaudeEnv(this.env ?? process.env),
+        timeoutMs: 30_000,
+      },
+    );
+    let text = '';
+    try {
+      const parsed = JSON.parse(res.stdout.trim()) as { result?: unknown };
+      if (typeof parsed.result === 'string') text = parsed.result;
+    } catch {
+      // handled below: no parsable limit lines
+    }
+    const buckets = res.exitCode === 0 ? parseClaudePlanLimits(text) : [];
+    if (buckets.length === 0) {
+      const detail = (res.stderr.trim() || text.trim() || res.stdout.trim()).slice(0, 200);
+      throw new AdapterError(
+        'CLI_FAILED',
+        `claude /usage returned no limit data (exit=${res.exitCode}): ${redactSecrets(detail)}`,
+        res.exitCode,
+      );
+    }
+    return buckets;
   }
 
   async execute(task: WorkerTaskInput): Promise<WorkerExecutionResult> {
@@ -304,6 +391,7 @@ export class ClaudeCodeCliAdapter implements WorkerAdapter {
       resultText: undefined as string | undefined,
       isError: false,
       errorObjects: [] as unknown[],
+      usage: undefined as WorkerUsage | undefined,
     });
 
     const sanitizedEnv = buildSanitizedClaudeEnv(this.env ?? process.env);
@@ -350,6 +438,14 @@ export class ClaudeCodeCliAdapter implements WorkerAdapter {
       }
     }
 
+    const usage: WorkerUsage | undefined = streamState.usage
+      ? { ...streamState.usage, ...(resolvedModel ? { model: resolvedModel } : {}) }
+      : undefined;
+    const withUsage = (err: AdapterError): AdapterError => {
+      if (usage) err.usage = usage;
+      return err;
+    };
+
     if (res.exitCode !== 0 || streamState.isError) {
       const combined = [
         res.stderr,
@@ -358,11 +454,11 @@ export class ClaudeCodeCliAdapter implements WorkerAdapter {
       ].filter(Boolean).join('\n');
 
       if (CLAUDE_AUTH_ERROR_RE.test(combined)) {
-        throw new AdapterError(
+        throw withUsage(new AdapterError(
           'AUTH_REQUIRED',
           `Claude Code authentication required: ${redactSecrets(combined.trim().slice(0, 400))}`,
           res.exitCode,
-        );
+        ));
       }
 
       const quota = classifyQuotaOrRateLimitError({
@@ -384,21 +480,21 @@ export class ClaudeCodeCliAdapter implements WorkerAdapter {
           nowMs: this.nowFn(),
         });
         const code = quota.reason === '429_rate_limit' ? 'RATE_LIMITED' : 'QUOTA_EXHAUSTED';
-        throw new AdapterError(
+        throw withUsage(new AdapterError(
           code,
           `Claude Code ${quota.reason}: ${redactSecrets(combined.trim().slice(0, 300))}`,
           res.exitCode,
           quota.cooldown,
-        );
+        ));
       }
 
       const errDetail = (res.stderr.trim() || streamState.resultText?.trim() || res.stdout.trim() || 'non-zero exit')
         .slice(0, 400);
-      throw new AdapterError(
+      throw withUsage(new AdapterError(
         'CLI_FAILED',
         `Claude Code CLI failed (exit=${res.exitCode}): ${redactSecrets(errDetail)}`,
         res.exitCode,
-      );
+      ));
     }
 
     const candidateText = (
@@ -406,15 +502,21 @@ export class ClaudeCodeCliAdapter implements WorkerAdapter {
       || streamState.assistantTextParts.join('\n').trim()
       || res.stdout.trim()
     );
-    const handoff = extractWorkerHandoff(candidateText, this.name, {
-      allowPlainTextChatFallback: task.allowPlainTextChatFallback,
-    });
+    let handoff;
+    try {
+      handoff = extractWorkerHandoff(candidateText, this.name, {
+        allowPlainTextChatFallback: task.allowPlainTextChatFallback,
+      });
+    } catch (err) {
+      throw err instanceof AdapterError ? withUsage(err) : err;
+    }
 
     return {
       adapter: this.name,
       handoff,
       exitCode: res.exitCode,
       durationMs,
+      ...(usage ? { usage } : {}),
       ...(streamState.sessionId ? { conversationId: streamState.sessionId } : {}),
       ...(resolvedModel ? { resolvedModel, modelResolutionSource: 'claude-cli' } : {}),
     };

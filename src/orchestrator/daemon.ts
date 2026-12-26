@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { ClaudeCodeCliAdapter } from '../adapters/claude-code-cli-adapter.ts';
 import {
   AgyCliAdapter,
   CoreCliAdapter,
@@ -259,6 +260,10 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
     cooldownStore: store,
   });
 
+  const claudeLimitAdapter = options.claudeOptions?.enabled
+    ? new ClaudeCodeCliAdapter({ ...options.claudeOptions, bin: options.claudeCliBin || 'claude' })
+    : undefined;
+
   taskQueue = new SingleFlightTaskQueue({
     store,
     engine,
@@ -275,6 +280,7 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
     ...(options.discordConfig.guildId ? { guildId: options.discordConfig.guildId } : {}),
     onHitlApprovedLessons: (runId) => orchestrator.recordHitlApprovedLessons(runId),
     checkUsage: (opts) => usageInspectorAdapter.inspectUsage(opts),
+    ...(claudeLimitAdapter ? { checkClaudeLimits: () => claudeLimitAdapter.inspectPlanLimits() } : {}),
     attachmentsDir: path.join(path.dirname(path.resolve(options.dbPath)), 'attachments'),
     ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
     progressEditThrottleMs: options.progressEditThrottleMs,

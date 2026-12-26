@@ -184,6 +184,7 @@ CREATE TABLE IF NOT EXISTS project_usage_events (
   project_id TEXT NOT NULL,
   task_id TEXT,
   run_id TEXT,
+  thread_id TEXT,
   bucket TEXT NOT NULL,
   used_percent_delta REAL NOT NULL DEFAULT 0,
   tier TEXT,
@@ -198,6 +199,27 @@ CREATE INDEX IF NOT EXISTS idx_project_usage_events_proj_time
   ON project_usage_events(project_id, recorded_at DESC);
 CREATE INDEX IF NOT EXISTS idx_project_usage_events_time
   ON project_usage_events(recorded_at DESC);
+
+CREATE TABLE IF NOT EXISTS claude_usage_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  project_id TEXT NOT NULL,
+  task_id TEXT,
+  run_id TEXT,
+  thread_id TEXT,
+  model TEXT NOT NULL,
+  tier TEXT,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+  cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+  cost_usd REAL,
+  recorded_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_claude_usage_events_proj_time
+  ON claude_usage_events(project_id, recorded_at DESC);
+CREATE INDEX IF NOT EXISTS idx_claude_usage_events_thread_time
+  ON claude_usage_events(thread_id, recorded_at DESC);
 
 CREATE TABLE IF NOT EXISTS fleet_nodes (
   node_id TEXT PRIMARY KEY,

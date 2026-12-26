@@ -1,5 +1,5 @@
 import { redactSecrets } from '../policy/redact.ts';
-import type { ProjectUsageAnalytics } from '../store/sqlite-store.ts';
+import type { ClaudeUsageSummaryRow, ProjectUsageAnalytics, ThreadUsageAnalytics } from '../store/sqlite-store.ts';
 import type { AiSkillImpactReview, StaticSkillImpactReport } from '../context/skill-impact.ts';
 
 export type HitlButtonAction = 'approve' | 'reject' | 'pause';
@@ -51,6 +51,21 @@ export interface TaskProgressCardInput {
   modeLabel?: string;
 }
 
+export interface RunUsageItem {
+  bucket: string;
+  deltaPercent: number;
+  remainingPercent?: number;
+  /** Set for Claude Code steps: billed in tokens/USD, not in `agy` quota percent. */
+  claude?: {
+    model: string;
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens: number;
+    cacheCreationTokens: number;
+    costUsd: number | null;
+  };
+}
+
 export interface WorktreeCardSummary {
   branch: string;
   aheadCommits: number;
@@ -73,6 +88,7 @@ export interface TaskProgressFinishedInput {
   modeLabel?: string;
   phaseTrace?: readonly string[];
   worktree?: WorktreeCardSummary;
+  runUsage?: readonly RunUsageItem[];
 }
 
 export interface HandoffCardInput {
@@ -141,8 +157,10 @@ export interface HotRepoFollowupCardInput {
   suggestedSkillSlug?: string;
   summaryPreview?: string;
   sandboxUsed?: boolean;
+  comparedLocal?: boolean;
   projects?: readonly HotRepoProjectOption[];
   selectedProjectId?: string | null;
+  runUsage?: readonly RunUsageItem[];
 }
 
 export interface HotRepoPlanReadyCardInput {
@@ -153,6 +171,7 @@ export interface HotRepoPlanReadyCardInput {
   planKind: 'idea' | 'benchmark';
   targetProjectName: string;
   summaryPreview?: string;
+  runUsage?: readonly RunUsageItem[];
 }
 
 export interface HotRepoWorktreeReviewCardInput {
@@ -163,6 +182,7 @@ export interface HotRepoWorktreeReviewCardInput {
   targetProjectName: string;
   worktree?: WorktreeCardSummary;
   summaryPreview?: string;
+  runUsage?: readonly RunUsageItem[];
 }
 
 export interface DiscordEmbedField {
@@ -388,6 +408,68 @@ export function splitDiscordMarkdown(rawText: string, maxLen = 1900): string[] {
     chunks.push(finalText.trim());
   }
   return chunks;
+}
+
+export interface DiscordReplyMessage {
+  content: string;
+  /** Raw command without fences, so mobile "Copy Text" yields exactly the command. */
+  copyOnly: boolean;
+}
+
+const COMMAND_FENCE_LANGS = new Set(['bash', 'sh', 'shell', 'zsh', 'powershell', 'ps1', 'cmd', 'bat']);
+
+/**
+ * Like splitDiscordMarkdown, but moves each command block into its own message.
+ * Discord mobile can only copy a whole message, not a single code block.
+ * Commands are shell-labelled fences, or unlabelled fences holding one line.
+ * Commands too long for one message stay fenced in the surrounding text.
+ */
+export function splitDiscordReply(rawText: string, maxLen = 1900): DiscordReplyMessage[] {
+  const limit = Math.max(100, Math.min(DISCORD_MESSAGE_CONTENT_MAX_LEN, Math.floor(maxLen)));
+  const lines = redactSecrets(rawText.replace(/\r\n/g, '\n')).split('\n');
+  const messages: DiscordReplyMessage[] = [];
+  let prose: string[] = [];
+
+  const flushProse = (): void => {
+    for (const content of splitDiscordMarkdown(prose.join('\n'), limit)) {
+      messages.push({ content, copyOnly: false });
+    }
+    prose = [];
+  };
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const open = lines[i]!.match(/^([ \t]*)(`{3,})[ \t]*([^`]*)$/);
+    if (!open) {
+      prose.push(lines[i]!);
+      continue;
+    }
+    const [, indent, ticks, info] = open;
+    let end = i + 1;
+    while (end < lines.length) {
+      const close = lines[end]!.trim();
+      if (close.startsWith(ticks!) && /^`+$/.test(close)) break;
+      end += 1;
+    }
+    const body = lines
+      .slice(i + 1, end)
+      .map((line) => (line.startsWith(indent!) ? line.slice(indent!.length) : line));
+    const command = body.join('\n').trim();
+    const lang = info!.trim().split(/\s+/)[0]!.toLowerCase();
+    const isCommand =
+      end < lines.length &&
+      command.length > 0 &&
+      command.length <= limit &&
+      (COMMAND_FENCE_LANGS.has(lang) || (lang === '' && !command.includes('\n')));
+    if (isCommand) {
+      flushProse();
+      messages.push({ content: command, copyOnly: true });
+    } else {
+      prose.push(...lines.slice(i, end + 1));
+    }
+    i = end;
+  }
+  flushProse();
+  return messages;
 }
 
 export function buildHitlCustomId(action: HitlButtonAction, hitlId: string): string {
@@ -895,9 +977,11 @@ export function buildHotRepoFollowupCardPayload(input: HotRepoFollowupCardInput)
   const safeUrl = input.repoUrl.startsWith('https://github.com/')
     ? input.repoUrl
     : `https://github.com/${input.repoFullName}`;
-  const sandboxNote = input.sandboxUsed
-    ? ' (đã đọc mã nguồn thật trong **Sandbox 1 chỉ-đọc**)'
-    : ' (chỉ đọc từ tóm tắt metadata)';
+  const sandboxNote = input.sandboxUsed && input.comparedLocal
+    ? ' (đã đọc mã nguồn thật trong **Sandbox 1** và **đối chiếu mã nguồn project nội bộ**)'
+    : input.sandboxUsed
+      ? ' (đã đọc mã nguồn thật trong **Sandbox 1 chỉ-đọc**)'
+      : ' (chỉ đọc từ tóm tắt metadata)';
   const descLines = [
     `Đã hoàn tất khảo sát (\`${input.taskId}\`, mode=plan)${sandboxNote} cho **${input.repoFullName}**.`,
     `🔗 ${safeUrl}`,
@@ -924,6 +1008,7 @@ export function buildHotRepoFollowupCardPayload(input: HotRepoFollowupCardInput)
   if (input.suggestedSkillSlug?.trim()) {
     fields.push({ name: 'Slug gợi ý', value: truncate(`\`${input.suggestedSkillSlug.trim()}\``, 120), inline: true });
   }
+  appendRunUsageField(fields, input.runUsage);
 
   return {
     embeds: [
@@ -991,18 +1076,21 @@ export function buildHotRepoPlanReadyCardPayload(input: HotRepoPlanReadyCardInpu
     descLines.push('', truncate(input.summaryPreview.trim(), 500));
   }
 
+  const planFields: DiscordEmbedField[] = [
+    { name: 'Project đích', value: truncate(`**${input.targetProjectName}**`, 120), inline: true },
+    { name: 'Loại Plan', value: kindLabel, inline: true },
+    { name: 'Task Plan', value: truncate(`\`${input.planTaskId}\``, 100), inline: true },
+    { name: 'Mã đề xuất', value: truncate(input.proposalId, 100), inline: true },
+  ];
+  appendRunUsageField(planFields, input.runUsage);
+
   return {
     embeds: [
       {
         title: truncate(`[Hot-Repo Radar — Bước 3/4: Sẵn sàng triển khai] ${input.repoFullName}`, 250),
         description: truncate(descLines.join('\n'), 1000),
         color: COLOR_RESOLVED,
-        fields: [
-          { name: 'Project đích', value: truncate(`**${input.targetProjectName}**`, 120), inline: true },
-          { name: 'Loại Plan', value: kindLabel, inline: true },
-          { name: 'Task Plan', value: truncate(`\`${input.planTaskId}\``, 100), inline: true },
-          { name: 'Mã đề xuất', value: truncate(input.proposalId, 100), inline: true },
-        ],
+        fields: planFields,
         footer: {
           text: truncate(
             `Mã: ${input.proposalId} • Radar v2 (Dual-Sandbox) — Bước 3/4 • Chat trực tiếp trong thread (/new để reset)`,
@@ -1063,6 +1151,7 @@ export function buildHotRepoWorktreeReviewCardPayload(input: HotRepoWorktreeRevi
     { name: 'Mã đề xuất', value: truncate(input.proposalId, 100), inline: true },
   ];
   appendWorktreeEmbedFields(fields, input.worktree);
+  appendRunUsageField(fields, input.runUsage);
 
   return {
     embeds: [
@@ -1396,6 +1485,54 @@ function appendWorktreeEmbedFields(
   );
 }
 
+function formatClaudeTokens(u: {
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  costUsd: number | null;
+}): string {
+  const k = (n: number): string => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+  const cost = u.costUsd === null ? '' : ` • ~$${u.costUsd.toFixed(4)}`;
+  return `in ${k(u.inputTokens)} / out ${k(u.outputTokens)} • cache đọc ${k(u.cacheReadTokens)} / ghi ${k(u.cacheCreationTokens)}${cost}`;
+}
+
+function appendRunUsageField(
+  fields: DiscordEmbedField[],
+  runUsage?: readonly RunUsageItem[],
+): void {
+  if (!runUsage || runUsage.length === 0) return;
+  const agyParts = runUsage
+    .filter((item) => !item.claude)
+    .slice(0, 6)
+    .map((item) => {
+      const safeBucket = redactSecrets(item.bucket);
+      const deltaStr = item.deltaPercent > 0 ? `${item.deltaPercent.toFixed(2)}%` : '<0.01%';
+      const remStr =
+        typeof item.remainingPercent === 'number' && Number.isFinite(item.remainingPercent)
+          ? ` (còn ${item.remainingPercent.toFixed(1)}%)`
+          : '';
+      return `\`${safeBucket}\`: **${deltaStr}** limit${remStr}`;
+    });
+  if (agyParts.length > 0) {
+    fields.push({
+      name: 'Usage (lượt này)',
+      value: truncate(agyParts.join(' • '), 350),
+      inline: false,
+    });
+  }
+  const claudeLines = runUsage.flatMap((item) =>
+    item.claude ? [`\`${redactSecrets(item.claude.model)}\`: ${formatClaudeTokens(item.claude)}`] : [],
+  );
+  if (claudeLines.length > 0) {
+    fields.push({
+      name: 'Usage Claude (lượt này)',
+      value: truncate(claudeLines.slice(0, 6).join('\n'), 500),
+      inline: false,
+    });
+  }
+}
+
 export function buildTaskProgressFinishedPayload(
   input: TaskProgressFinishedInput,
 ): DiscordMessagePayload {
@@ -1444,6 +1581,7 @@ export function buildTaskProgressFinishedPayload(
     fields.push({ name: 'Actor', value: truncate(input.actor, 60), inline: true });
   }
   appendWorktreeEmbedFields(fields, input.worktree);
+  appendRunUsageField(fields, input.runUsage);
 
   return {
     embeds: [
@@ -1489,7 +1627,10 @@ export function buildHandoffCardPayload(input: HandoffCardInput): DiscordMessage
   return {
     embeds: [
       {
-        title: truncate(`[HITL ${input.riskLevel}] ${input.taskTitle}`, 250),
+        title: truncate(
+          `[HITL ${input.riskLevel}] ${input.taskTitle.split('[DISCORD_IMAGE_ATTACHMENTS]')[0]!.trim() || 'Task'}`,
+          250,
+        ),
         description: truncate(input.summary, 1000),
         color: input.riskLevel === 'HIGH' ? COLOR_HIGH : COLOR_LOW,
         fields,
@@ -1773,7 +1914,7 @@ export function buildHelpEmbed(topic?: string, brandLabel = 'the Assistant'): Re
           name: 'Quy trình 4 bước trên thẻ tương tác',
           value: [
             '1. `/radar action:scan` → Đăng thẻ repo kèm kiểm tra prompt-injection.',
-            '2. **🔍 Khảo sát code (Sandbox 1):** Clone chỉ-đọc cô lập, chat tự do trong thread.',
+            '2. **🔍 Khảo sát code (Sandbox 1 → Đối chiếu nội bộ):** Clone chỉ-đọc cô lập để trích xuất repo ngoài, rồi tự đối chiếu với mã nguồn thật của project nội bộ.',
             '3. **💡 Plan Ý tưởng / 🧪 Benchmark:** Lập kế hoạch cho project đích đã chọn.',
             '4. **🚀 Triển khai (Sandbox 2 Worktree):** Code & chạy test trên nhánh tạm, duyệt giữ hoặc dọn sạch.',
           ].join('\n'),
@@ -1844,6 +1985,8 @@ export function buildUsageQuotaEmbed(input: {
     runCount: number;
   }>;
   projectAnalytics?: ProjectUsageAnalytics;
+  threadAnalytics?: ThreadUsageAnalytics;
+  claudeUsage?: readonly ClaudeUsageSummaryRow[];
 }): Record<string, unknown> {
   const fields: DiscordEmbedField[] = [];
   let minRemaining = 100;
@@ -1984,6 +2127,71 @@ export function buildUsageQuotaEmbed(input: {
         ? 'Tỷ trọng tổng hợp tính theo bucket 5h chính; chi tiết cả 5h & tuần ở mục Bucket • '
         : '';
     footerText = `${basisHint}/usage scope:project period:24h|7d|all target:current|all`;
+  } else if (input.threadAnalytics) {
+    const a = input.threadAnalytics;
+    const liveMap = new Map<string, { remainingPercent: number; usedPercent: number }>();
+    for (const lb of input.liveBuckets ?? []) {
+      liveMap.set(lb.bucket, { remainingPercent: lb.remainingPercent, usedPercent: lb.usedPercent });
+      if (lb.remainingPercent < minRemaining) minRemaining = lb.remainingPercent;
+    }
+    const periodLabel = a.period === '24h' ? '24h gần nhất' : a.period === '7d' ? '7 ngày gần nhất' : 'Toàn thời gian';
+    const updatedTag = a.lastUpdatedAt
+      ? ` • Cập nhật <t:${Math.floor(new Date(a.lastUpdatedAt).getTime() / 1000)}:R>`
+      : '';
+    description = redactSecrets(
+      `Thread này đã dùng **${a.totalUsedPercent.toFixed(2)}%** hạn mức chính • Kỳ: **${periodLabel}** • **${a.totalRuns}** lượt chạy${updatedTag}`,
+    );
+
+    if (a.bucketDetails.length > 0) {
+      const bucketLines = a.bucketDetails.slice(0, 10).map((b) => {
+        const parts = [
+          `• \`${b.bucket}\`: **${b.usedPercentTotal.toFixed(2)}%** limit`,
+          `**${b.runCount}** lượt`,
+          `TB \`${b.avgPerRunPercent.toFixed(2)}%\``,
+          `đỉnh \`${b.maxRunPercent.toFixed(2)}%\``,
+        ];
+        const live = liveMap.get(b.bucket);
+        if (live) {
+          parts.push(`còn \`${live.remainingPercent.toFixed(1)}%\``);
+        }
+        return parts.join(' • ');
+      });
+      fields.push({
+        name: '📊 Chi tiết theo Bucket Quota',
+        value: truncate(redactSecrets(bucketLines.join('\n')), 1000),
+      });
+    }
+
+    if (a.tierBreakdown.length > 0) {
+      const tierLines = a.tierBreakdown.slice(0, 8).map(
+        (t) =>
+          `• \`${t.tier}\`: \`${renderQuotaBar(t.sharePercent, 8)}\` **${t.sharePercent.toFixed(1)}%** (\`${t.usedPercentTotal.toFixed(2)}%\` limit • ${t.runCount} lượt • TB \`${t.avgPerRunPercent.toFixed(2)}%\`)`,
+      );
+      fields.push({
+        name: '⚡ Phân bổ theo Bậc tải (Tier)',
+        value: truncate(redactSecrets(tierLines.join('\n')), 1000),
+      });
+    }
+
+    if (a.modelBreakdown.length > 0 || a.phasedSplitRuns > 0) {
+      const modelLines = a.modelBreakdown.slice(0, 6).map(
+        (m) =>
+          `• \`${m.model}\`${m.harness ? ` (${m.harness})` : ''}: **${m.sharePercent.toFixed(1)}%** (\`${m.usedPercentTotal.toFixed(2)}%\` limit • ${m.runCount} lượt)`,
+      );
+      if (a.phasedSplitRuns > 0) {
+        modelLines.push(`• Chia pha tự động (\`split\`): **${a.phasedSplitRuns}** / **${a.totalRuns}** lượt`);
+      }
+      fields.push({
+        name: '🤖 Top Model & Chia bậc tải',
+        value: truncate(redactSecrets(modelLines.join('\n')), 1000),
+      });
+    }
+
+    const basisHint =
+      a.primaryBucketBasis === '5h_primary'
+        ? 'Tổng chính tính theo bucket 5h; chi tiết cả 5h & tuần ở mục Bucket • '
+        : '';
+    footerText = `${basisHint}/usage scope:limit (toàn tài khoản) • /usage target:all (mọi project)`;
   } else if (input.projectRows && input.projectRows.length > 0) {
     const lines = input.projectRows.slice(0, 15).map(
       (r) => `• **${r.projectName}** (\`${r.bucket}\`): **${r.usedPercentTotal.toFixed(2)}%** qua **${r.runCount}** lượt chạy`,
@@ -1994,8 +2202,25 @@ export function buildUsageQuotaEmbed(input: {
     });
   }
 
+  if (input.claudeUsage && input.claudeUsage.length > 0) {
+    // Keep the Claude field even when the agy fields already fill the embed.
+    fields.splice(24);
+    fields.push({
+      name: '🟣 Claude CLI (token / chi phí, không tính vào % limit agy)',
+      value: truncate(
+        redactSecrets(
+          input.claudeUsage
+            .slice(0, 8)
+            .map((row) => `• \`${row.model}\` — **${row.calls}** lượt gọi • ${formatClaudeTokens(row)}`)
+            .join('\n'),
+        ),
+        1000,
+      ),
+    });
+  }
+
   const color =
-    input.projectAnalytics && (!input.liveBuckets || input.liveBuckets.length === 0)
+    (input.projectAnalytics || input.threadAnalytics) && (!input.liveBuckets || input.liveBuckets.length === 0)
       ? COLOR_RUNNING
       : minRemaining <= 10
         ? COLOR_HIGH
