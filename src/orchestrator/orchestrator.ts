@@ -166,6 +166,8 @@ export class TheAssistantOrchestrator {
       ? {
           ...input.task,
           ...(effectiveSignal ? { signal: effectiveSignal } : {}),
+          // Adapters wrap on their own too; mark this prompt as already enveloped.
+          skipPromptEnvelope: true,
           prompt: wrapWorkerPrompt({
             runId: run.id,
             taskInstruction: input.task.prompt,
