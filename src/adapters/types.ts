@@ -481,6 +481,17 @@ function normalizeLessonContentKey(content: string): string {
     .toLowerCase();
 }
 
+export function truncateAtWordBoundary(text: string, maxLen: number): string {
+  if (text.length <= maxLen) return text;
+  if (maxLen <= 1) return text.slice(0, Math.max(0, maxLen));
+  const limit = maxLen - 1;
+  const sliced = text.slice(0, limit);
+  const lastSpace = sliced.lastIndexOf(' ');
+  const base = lastSpace >= Math.floor(maxLen * 0.6) ? sliced.slice(0, lastSpace) : sliced;
+  const cleaned = base.replace(/[,;:\-–—(\[]+$/, '').trimEnd();
+  return `${cleaned || sliced.trimEnd()}…`;
+}
+
 function asLessons(...sources: unknown[]): WorkerLessonCandidate[] {
   const out: WorkerLessonCandidate[] = [];
   const seenContent = new Set<string>();
@@ -497,8 +508,8 @@ function asLessons(...sources: unknown[]): WorkerLessonCandidate[] {
       seenContent.add(key);
       const tags = asStringArray(rec.tags).map((t) => t.trim()).filter(Boolean).slice(0, 10);
       out.push({
-        title: title.slice(0, 160),
-        content: content.slice(0, 2000),
+        title: truncateAtWordBoundary(title, 160),
+        content: truncateAtWordBoundary(content, 2000),
         ...(tags.length > 0 ? { tags } : {}),
         ...(typeof rec.verified === 'boolean' ? { verified: rec.verified } : {}),
         ...(typeof rec.scope === 'string' && rec.scope.trim() ? { scope: rec.scope.trim() } : {}),
@@ -521,7 +532,7 @@ function asProposalStrings(values: unknown[]): string[] {
       const key = cleaned.toLowerCase();
       if (seen.has(key)) continue;
       seen.add(key);
-      out.push(cleaned.slice(0, 240));
+      out.push(truncateAtWordBoundary(cleaned, 300));
       if (out.length >= 3) return out;
     }
   }

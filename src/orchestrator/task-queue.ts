@@ -30,6 +30,7 @@ import {
   buildTaskProgressCardPayload,
   buildTaskProgressFinishedPayload,
   buildUsageQuotaEmbed,
+  sanitizeDiscordMarkdownLinks,
   splitDiscordMarkdown,
   truncate,
   type DiscordEmbedField,
@@ -193,6 +194,7 @@ interface ActiveTaskState {
 }
 
 const DEFAULT_PROGRESS_EDIT_THROTTLE_MS = 1_500;
+const RADAR_RESEARCH_TASK_SOURCES = new Set(['hot-repo-radar', 'hot_repo_compare', 'hot_repo_chat']);
 
 function deriveTaskTitle(rawText: string, maxLen = 80): string {
   const firstLine = rawText
@@ -1470,7 +1472,8 @@ export class SingleFlightTaskQueue {
       text: rawText,
       allowedRoots,
     });
-    const chunks = splitDiscordMarkdown(rawText, 1900);
+    const sanitizedText = sanitizeDiscordMarkdownLinks(rawText);
+    const chunks = splitDiscordMarkdown(sanitizedText, 1900);
     for (let i = 0; i < chunks.length; i += 1) {
       const chunk = chunks[i]!;
       const filesForChunk = i === chunks.length - 1 && outboundImages.length > 0
@@ -1686,11 +1689,26 @@ export class SingleFlightTaskQueue {
             ? preview.fallbackCandidates.map((c) => `\`${c.groupId}/${c.modelId}\``).join(' → ')
             : 'Theo cấu hình fallbackTiers';
           const dec = preview.decomposition;
-          const splitText = dec
-            ? dec.shouldDecompose
-              ? `✅ **Nên chia pha** (\`${dec.strategy}\`)\n• Phase 1 (Architect): \`${dec.coordinatorTier.toUpperCase()}\` (chỉ đọc & lập đặc tả)\n• Phase 2 (Worker): \`${dec.workerTier.toUpperCase()}\` (sửa code & test${dec.escalateToTier ? `, lỗi -> nâng lên \`${dec.escalateToTier.toUpperCase()}\`` : ''})\n_${dec.quotaOptimizationNote ?? ''}_`
-              : `⚡ **Chạy thẳng 1 pha** (\`single_pass\` trên \`${preview.effectiveTier.toUpperCase()}\`)\n_${dec.quotaOptimizationNote ?? ''}_`
-            : 'Chạy 1 pha tiêu chuẩn.';
+          const phase1RoleNote =
+            dec?.coordinatorCapabilities && dec.coordinatorCapabilities.length > 0
+              ? ` • ${dec.coordinatorCapabilities[0]}`
+              : '';
+          const phase2RoleNote =
+            dec?.workerCapabilities && dec.workerCapabilities.length > 0
+              ? ` • ${dec.workerCapabilities[0]}`
+              : '';
+          const isNativeOrchestrator = Boolean(
+            preview.modelId &&
+              /\borchestrator\b/i.test(preview.modelId) &&
+              (preview.driver === 'agy' || preview.provider === 'agy-cli'),
+          );
+          const splitText = isNativeOrchestrator
+            ? `🎼 **Native Orchestrator** (\`${preview.modelId}\`) — Tự điều phối Planner → Executor trong 1 phiên \`agy\` (tự bỏ tách 2 tiến trình thừa).${dec?.quotaOptimizationNote ? `\n*${dec.quotaOptimizationNote}*` : ''}`
+            : dec
+              ? dec.shouldDecompose
+                ? `✅ **Nên chia pha** (\`${dec.strategy}\`)\n• Phase 1 (Architect): \`${dec.coordinatorTier.toUpperCase()}\`${phase1RoleNote} (chỉ đọc & lập đặc tả)\n• Phase 2 (Worker): \`${dec.workerTier.toUpperCase()}\`${phase2RoleNote} (sửa code & test${dec.escalateToTier ? `, lỗi -> nâng lên \`${dec.escalateToTier.toUpperCase()}\`` : ''})${dec.quotaOptimizationNote ? `\n*${dec.quotaOptimizationNote}*` : ''}`
+                : `⚡ **Chạy thẳng 1 pha** (\`single_pass\` trên \`${preview.effectiveTier.toUpperCase()}\`)${dec.quotaOptimizationNote ? `\n*${dec.quotaOptimizationNote}*` : ''}`
+              : 'Chạy 1 pha tiêu chuẩn.';
           return {
             content: '',
             embeds: [
@@ -1700,8 +1718,8 @@ export class SingleFlightTaskQueue {
                 color: preview.loadLevel === 'NANG' ? 0xdc2626 : preview.loadLevel === 'VUA' ? 0x2563eb : 0x16a34a,
                 fields: [
                   {
-                    name: 'Bậc tải & Mức độ',
-                    value: `**${preview.effectiveTier.toUpperCase()}** (\`${preview.loadLevel ?? 'VUA'}\`)${preview.category ? `\nLoại: \`${preview.category}\`` : ''}`,
+                    name: 'Bậc tải & Vai trò',
+                    value: `**${preview.effectiveTier.toUpperCase()}** (\`${preview.loadLevel ?? 'VUA'}\`)${preview.workloadRole ? `\nVai trò: \`${preview.workloadRole}\`` : ''}${preview.category ? `\nLoại: \`${preview.category}\`` : ''}`,
                     inline: true,
                   },
                   {
@@ -1751,7 +1769,7 @@ export class SingleFlightTaskQueue {
         try {
           const r = await this.engine.resolveRoute(t, nowMs, undefined, { dryRun: true });
           const fb = r.fallbackCandidates?.[0]
-            ? ` _(dự phòng: \`${r.fallbackCandidates[0].modelId}\`)_`
+            ? ` *(dự phòng: \`${r.fallbackCandidates[0].modelId}\`)*`
             : '';
           tierMatrixLines.push(
             `• **${t.toUpperCase()}** (\`${r.loadLevel ?? '—'}\`) → \`${r.groupId}\` / **\`${r.modelId ?? r.driver}\`**${fb}`,
@@ -2006,7 +2024,7 @@ export class SingleFlightTaskQueue {
         const summary = [...bySource.entries()].map(([k, v]) => `${k}=${v}`).join(', ');
         const list = skills
           .slice(0, 40)
-          .map((s) => `- \`${s.slug}\`${s.pluginName ? ` _(${s.pluginName})_` : ''}`)
+          .map((s) => `- \`${s.slug}\`${s.pluginName ? ` *(\`${s.pluginName}\`)*` : ''}`)
           .join('\n');
         const more = skills.length > 40 ? `\n... (+${skills.length - 40} skill khác)` : '';
         return {
@@ -2671,7 +2689,7 @@ export class SingleFlightTaskQueue {
             return { content: redactSecrets(`No pending \`user_habit\` proposals.${otherNote}`), ephemeral: true };
           }
           const pending = allPending.slice(0, 20);
-          const lines = pending.map((p) => `- \`${p.id}\`: ${p.title} _(source: ${p.source})_`);
+          const lines = pending.map((p) => `- \`${p.id}\`: ${p.title} *(source: \`${p.source}\`)*`);
           const more = allPending.length > 20 ? `\n... (+${allPending.length - 20} mục khác)` : '';
           const hint = '\nDuyệt: `/user action:approve match:<mã>` • Từ chối: `/user action:reject match:<mã>`';
           return {
@@ -3632,23 +3650,31 @@ export class SingleFlightTaskQueue {
             }
           }
           if (outcome.memoryProposals && outcome.memoryProposals.length > 0) {
-            for (const candidate of outcome.memoryProposals) {
-              try {
-                const added = addPersonalMemoryEntry(candidate, this.contextOptions?.personalMemoryPath);
-                if (added.added) {
+            if (RADAR_RESEARCH_TASK_SOURCES.has(task.source)) {
+              this.onLog(
+                'info',
+                'personal_memory_skipped_radar',
+                `Skipped ${outcome.memoryProposals.length} memoryProposal(s) from Radar/research task ${task.id} (source=${task.source}); research insights belong in lessonProposals.`,
+              );
+            } else {
+              for (const candidate of outcome.memoryProposals) {
+                try {
+                  const added = addPersonalMemoryEntry(candidate, this.contextOptions?.personalMemoryPath);
+                  if (added.added) {
+                    this.onLog(
+                      'info',
+                      'personal_memory_recorded',
+                      `Recorded personal MEMORY.md entry (${added.charCount}/${added.maxChars}) from task ${task.id}.`,
+                    );
+                  }
+                } catch (err) {
+                  const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
                   this.onLog(
-                    'info',
-                    'personal_memory_recorded',
-                    `Recorded personal MEMORY.md entry (${added.charCount}/${added.maxChars}) from task ${task.id}.`,
+                    'warn',
+                    'personal_memory_rejected',
+                    `Blocked invalid memory proposal from task ${task.id}: ${safeMsg}`,
                   );
                 }
-              } catch (err) {
-                const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
-                this.onLog(
-                  'warn',
-                  'personal_memory_rejected',
-                  `Blocked invalid memory proposal from task ${task.id}: ${safeMsg}`,
-                );
               }
             }
           }

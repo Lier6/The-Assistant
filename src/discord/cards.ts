@@ -247,6 +247,70 @@ export function truncate(text: string, maxLen: number): string {
   return `${safe.slice(0, maxLen - 3)}...`;
 }
 
+function formatFileUriLabel(label: string, uri: string): string {
+  const hashIdx = uri.indexOf('#');
+  const rawAnchor = hashIdx >= 0 ? uri.slice(hashIdx + 1) : '';
+  const lineMatch = /^L\d+(?:-L?\d+)?$/i.exec(rawAnchor);
+  const cleanLabel = label.trim().replace(/`/g, '');
+  if (!cleanLabel) {
+    return formatBareFileUri(uri);
+  }
+  if (lineMatch && !/#L\d+/i.test(cleanLabel)) {
+    return `\`${cleanLabel}#${lineMatch[0]}\``;
+  }
+  return `\`${cleanLabel}\``;
+}
+
+function formatBareFileUri(uri: string): string {
+  const hashIdx = uri.indexOf('#');
+  const pathPart = hashIdx >= 0 ? uri.slice(0, hashIdx) : uri;
+  const rawAnchor = hashIdx >= 0 ? uri.slice(hashIdx + 1) : '';
+  const stripped = pathPart.replace(/^file:\/\//i, '');
+  const parts = stripped.split('/').filter(Boolean);
+  const display = parts.length >= 2 ? parts.slice(-2).join('/') : (parts[0] ?? stripped);
+  const lineMatch = /^L\d+(?:-L?\d+)?$/i.exec(rawAnchor);
+  return `\`${display.replace(/`/g, '')}${lineMatch ? `#${lineMatch[0]}` : ''}\``;
+}
+
+function rewriteNonCodeFileLinks(segment: string): string {
+  return segment
+    .replace(/\[([^\]]+)\]\((file:\/\/\/[^)\s]+)\)/gi, (_m, label: string, uri: string) =>
+      formatFileUriLabel(label, uri),
+    )
+    .replace(/<(file:\/\/\/[^>\s]+)>/gi, (_m, uri: string) => formatBareFileUri(uri));
+}
+
+/**
+ * Converts `file:///` Markdown links (which Discord renders as raw text) into inline code,
+ * while preserving fenced code blocks, inline code spans, and normal web URLs verbatim.
+ */
+export function sanitizeDiscordMarkdownLinks(rawText: string): string {
+  if (!rawText || !/file:\/\//i.test(rawText)) return rawText;
+  const lines = rawText.replace(/\r\n/g, '\n').split('\n');
+  let inFence = false;
+  const out: string[] = [];
+
+  for (const line of lines) {
+    const trimmed = line.trimStart();
+    if (trimmed.startsWith('```')) {
+      inFence = !inFence;
+      out.push(line);
+      continue;
+    }
+    if (inFence) {
+      out.push(line);
+      continue;
+    }
+    const parts = line.split(/(`[^`]*`)/g);
+    out.push(
+      parts
+        .map((part, idx) => (idx % 2 === 1 ? part : rewriteNonCodeFileLinks(part)))
+        .join(''),
+    );
+  }
+  return out.join('\n');
+}
+
 /**
  * Splits a Markdown response into Discord-safe chunks (<= maxLen chars),
  * redacting secrets and preserving triple-backtick code fences across chunk breaks.
@@ -1567,41 +1631,45 @@ export function buildHelpEmbed(topic?: string, brandLabel = 'the Assistant'): Re
 
   if (norm === 'routing') {
     return {
-      title: `🧠 Phân bậc tải • Chọn Model • Chia bậc tải (${brandLabel})`,
-      description: 'Pipeline 3 bước tối ưu quota & tốc độ thực thi đa CLI:',
+      title: `🧠 Phân vai trò • Bậc tải • Chia tải (${brandLabel})`,
+      description:
+        'Pipeline 2 chiều (**Vai trò tác vụ × Bậc tải**) tối ưu quota, tốc độ & đúng chuyên môn từng model:',
       color: COLOR_RUNNING,
       fields: [
         {
           name: '1️⃣ Phân bậc tải (16 chiều EN + VI có/không dấu)',
           value: [
             '• `fast` (**NHE**): Hỏi đáp ngắn, status, ping, tra cứu nhanh.',
-            '• `low` (**NHE**): Sửa gọn 1 file, config, description, boilerplate.',
+            '• `low` (**NHE**): Sửa gọn 1 file, `ops_diagnostic` (health-check hệ thống), config.',
             '• `medium` (**VUA**): Tính năng nhiều file, UI/UX, Slash command, viết test.',
-            '• `high` (**NANG**): Kiến trúc, gỡ lỗi sâu, bảo mật, điều phối liên-repo.',
+            '• `high` (**NANG**): Kiến trúc, audit sâu, bảo mật, điều phối liên-repo.',
           ].join('\n'),
         },
         {
-          name: '2️⃣ Chọn Model & Failover theo họ Quota',
+          name: '2️⃣ Chuyên môn hóa theo Vai trò (Coding Frontier > System Flagship)',
           value: [
-            '• Tự lọc nhóm theo `capabilities` (`reasoning`, `code`, `text`).',
-            '• Failover nội nhóm theo họ quota (xoay sang họ model dự phòng cùng bậc trước khi hạ tier).',
-            '• Hỗ trợ đa CLI: `agy` (catalog chuẩn hóa), `claude`, `codex`.',
+            '• `agentic_coding` (`medium`): Ưu tiên **Native Orchestrator** (planner + executor trong 1 phiên).',
+            '• `deep_architect` (`high` trong 1 repo): Ưu tiên model coding frontier (tối ưu chi phí token).',
+            '• `system_architect` / `deep_audit` (`high` đa project / toàn hệ thống / audit bảo mật sâu): Model flagship / Orchestrator flagship / opus.',
+            '• `ops_diagnostic` / `targeted_edit`: Model nhẹ & ổn định.',
+            '• Failover chống trùng `(provider, modelId)` trước khi hạ bậc tải.',
           ].join('\n'),
         },
         {
-          name: '3️⃣ Chia bậc tải đa pha (Architect → Worker)',
+          name: '3️⃣ Chia bậc tải & Native Orchestrator',
           value: [
-            '• Với tác vụ `NANG` có sửa code (`split:auto` hoặc `split:phased`):',
-            '  **Phase 1 (`high` • `plan`):** Đọc biên & xuất đặc tả phẫu thuật ngắn gọn.',
-            '  **Phase 2 (`low`/`medium` • worker):** Viết code & chạy test theo đặc tả (tiết kiệm ~50–65% quota bậc nặng; tự nâng bậc nếu lỗi).',
-            '• Dùng `/model action:test prompt:...` để xem thử kết quả phân & chia tải (0 tốn token)!',
+            '• Khi chọn **Native Orchestrator**: tự điều phối Planner → Executor trong 1 phiên CLI (tự bỏ tách 2 tiến trình thừa).',
+            '• Với model đơn / đa provider (`split:auto` hoặc `split:phased` trên tác vụ `NANG` có sửa code):',
+            '  **Phase 1 (`high` • `plan`):** Đọc biên & xuất đặc tả phẫu thuật.',
+            '  **Phase 2 (`low`/`medium` • `agentic_coding`):** Viết code & chạy test (tự nâng bậc nếu lỗi).',
+            '• Dùng `/model action:test prompt:...` để xem thử kết quả phân vai & chia tải (0 tốn token)!',
           ].join('\n'),
         },
         {
           name: '4️⃣ Cài đặt nhanh (/setting & .env)',
           value: [
             '• `pinned_policy`: `flexible` *(mặc định: vẫn cho failover/leo thang/chia pha khi ghim model)* hoặc `strict` *(khóa cứng model ghim, tắt chia pha)*.',
-            '• `capability_mode`: `tier_first` *(mặc định: ưu tiên bậc tải trước, chỉ lọc capability tường minh)* hoặc `capability_first` *(ưu tiên capability & tự suy luận ở `route auto`)*.',
+            '• `capability_mode`: `tier_first` *(mặc định: ưu tiên bậc tải trước, xếp hạng vai trò cùng bậc)* hoặc `capability_first` *(ưu tiên capability trước bậc tải)*.',
           ].join('\n'),
         },
       ],

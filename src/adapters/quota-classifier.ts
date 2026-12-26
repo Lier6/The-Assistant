@@ -98,7 +98,7 @@ const AGY_AUTH_ERROR_PATTERNS: readonly { label: string; re: RegExp }[] = [
 ];
 
 const THIRD_PARTY_MODEL_RE = /\b(claude|opus|sonnet|haiku|gpt|codex|openai|anthropic|3p|o1|o3)\b/i;
-const GEMINI_NATIVE_MODEL_RE = /\b(gemini|flash|pro|neon|carbon|helium|hydrogen|heavy|light|fast)\b/i;
+const GEMINI_NATIVE_MODEL_RE = /\b(gemini|flash|pro|neon|carbon|helium|hydrogen|orchestrator|heavy|light|fast)\b/i;
 
 export function parseResetsInMs(text: string): { durationMs: number; hint: string } | null {
   if (!text) return null;
