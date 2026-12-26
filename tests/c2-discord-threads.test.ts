@@ -494,8 +494,10 @@ test('C2: /bind workdir validation, thread creation, 1-1 conversation_id reuse, 
       name: 'agy-cli',
       async execute(task) {
         seenTasks.push({ prompt: task.prompt, conversationId: task.conversationId, cwd: task.cwd });
-        const isHitl = task.prompt.includes('TRIGGER_HITL');
-        const isFail = task.prompt.includes('TRIGGER_FAIL');
+        // Match the current request only; thread history may quote earlier triggers.
+        const request = task.prompt.split('[EXTERNAL_DATA')[0]!;
+        const isHitl = request.includes('TRIGGER_HITL');
+        const isFail = request.includes('TRIGGER_FAIL');
         if (isFail) {
           throw new AdapterError('CLI_FAILED', 'Simulated worker error');
         }

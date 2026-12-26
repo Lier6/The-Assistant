@@ -36,6 +36,7 @@ export type ProjectUsagePeriod = 'all' | '7d' | '24h';
 export interface RecordProjectUsageMeta {
   taskId?: string | null;
   runId?: string | null;
+  threadId?: string | null;
   tier?: string | null;
   model?: string | null;
   harness?: string | null;
@@ -81,6 +82,31 @@ export interface ProjectUsageModelRow {
   sharePercent: number;
   runCount: number;
 }
+export interface ClaudeUsageEvent {
+  projectId?: string | null;
+  taskId?: string | null;
+  runId?: string | null;
+  threadId?: string | null;
+  model?: string | null;
+  tier?: string | null;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  costUsd: number | null;
+  recordedAt?: string;
+}
+
+export interface ClaudeUsageSummaryRow {
+  model: string;
+  calls: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  costUsd: number | null;
+}
+
 export interface ProjectUsageAnalytics {
   period: ProjectUsagePeriod;
   focusedProjectId: string | null;
@@ -93,6 +119,26 @@ export interface ProjectUsageAnalytics {
   phasedSplitRuns: number;
   rankings: ProjectUsageRankingRow[];
   bucketDetails: ProjectUsageBucketDetail[];
+  tierBreakdown: ProjectUsageTierRow[];
+  modelBreakdown: ProjectUsageModelRow[];
+  lastUpdatedAt: string | null;
+}
+export interface ThreadUsageBucketDetail {
+  bucket: string;
+  usedPercentTotal: number;
+  runCount: number;
+  avgPerRunPercent: number;
+  maxRunPercent: number;
+  lastUpdatedAt: string;
+}
+export interface ThreadUsageAnalytics {
+  threadId: string;
+  period: ProjectUsagePeriod;
+  totalRuns: number;
+  totalUsedPercent: number;
+  primaryBucketBasis: '5h_primary' | 'all_buckets';
+  phasedSplitRuns: number;
+  bucketDetails: ThreadUsageBucketDetail[];
   tierBreakdown: ProjectUsageTierRow[];
   modelBreakdown: ProjectUsageModelRow[];
   lastUpdatedAt: string | null;
@@ -366,12 +412,10 @@ export function shouldRequeueTaskOnHitlApproval(handoffs: readonly HandoffRecord
   if (!payload || typeof payload !== 'object') return true;
   const record = payload as Record<string, unknown>;
   if (typeof record.error === 'string') return true;
-  if (record.status === 'error') return true;
-  if (typeof record.verifyStatus === 'string' && record.verifyStatus.toUpperCase() === 'FAIL') {
-    return true;
-  }
-  if (record.done !== true) return true;
-  return false;
+  // Only unfinished work is re-run. A finished `ok` handoff (workers often omit `done`) is just
+  // acknowledged; re-running it would raise the same card again.
+  if (record.status === 'error' || record.status === 'blocked') return true;
+  return record.done === false;
 }
 
 export interface HitlQueueRecord {
@@ -904,6 +948,14 @@ function mapSessionRecallRow(row: SessionRecallRow): SessionRecallRecord {
   };
 }
 
+export interface ThreadTurnRecord {
+  prompt: string;
+  status: string;
+  conversationId: string | null;
+  lastError: string | null;
+  reply: string | null;
+}
+
 export class AssistantStore {
   readonly dbPath: string;
   readonly busyTimeoutMs: number;
@@ -932,6 +984,7 @@ export class AssistantStore {
     this.migrateThreadsColumns();
     this.migrateWorktreesColumns();
     this.migrateProposalsColumns();
+    this.migrateProjectUsageEventsColumns();
     this.ensureSessionRecallBackfill();
   }
 
@@ -1006,6 +1059,20 @@ export class AssistantStore {
     if (!existing.has('discord_message_id')) {
       this.db.exec('ALTER TABLE proposals ADD COLUMN discord_message_id TEXT;');
     }
+  }
+
+  private migrateProjectUsageEventsColumns(): void {
+    const columns = this.db
+      .prepare('PRAGMA table_info(project_usage_events)')
+      .all() as unknown as Array<{ name: string }>;
+    const existing = new Set(columns.map((col) => col.name));
+    if (!existing.has('thread_id')) {
+      this.db.exec('ALTER TABLE project_usage_events ADD COLUMN thread_id TEXT;');
+    }
+    this.db.exec(
+      `CREATE INDEX IF NOT EXISTS idx_project_usage_events_thread_time
+       ON project_usage_events(thread_id, recorded_at DESC);`,
+    );
   }
 
   private migrateTaskQueueColumns(): void {
@@ -1515,6 +1582,42 @@ export class AssistantStore {
       .prepare("SELECT * FROM task_queue WHERE status = 'queued' ORDER BY created_at ASC, rowid ASC LIMIT ?")
       .all(safeLimit) as unknown as TaskQueueRow[];
     return rows.map(mapTask);
+  }
+
+  /** Finished turns of a thread, newest first, with the reply from each run's last handoff. */
+  listThreadTurns(threadId: string, excludeTaskId?: string, limit = 8): ThreadTurnRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT t.prompt, t.status, t.conversation_id, t.last_error,
+           (SELECT h.payload_json FROM handoffs h WHERE h.run_id = t.run_id ORDER BY h.step_index DESC LIMIT 1) AS payload_json
+         FROM task_queue t
+         WHERE t.thread_id = ? AND t.id != ? AND t.status IN ('completed', 'waiting_hitl', 'failed')
+         ORDER BY t.created_at DESC, t.rowid DESC LIMIT ?`,
+      )
+      .all(threadId, excludeTaskId ?? '', limit) as unknown as Array<{
+        prompt: string;
+        status: string;
+        conversation_id: string | null;
+        last_error: string | null;
+        payload_json: string | null;
+      }>;
+    return rows.map((row) => {
+      let reply: string | null = null;
+      try {
+        const payload = JSON.parse(row.payload_json ?? 'null') as { reply?: unknown; summary?: unknown } | null;
+        const raw = payload?.reply || payload?.summary;
+        if (typeof raw === 'string') reply = raw;
+      } catch {
+        reply = null;
+      }
+      return {
+        prompt: row.prompt,
+        status: row.status,
+        conversationId: row.conversation_id,
+        lastError: row.last_error,
+        reply,
+      };
+    });
   }
 
   listTasks(limit = 50): TaskQueueRecord[] {
@@ -3426,8 +3529,92 @@ export class AssistantStore {
       )
       .run(projectId, bucket, safeDelta, ts);
 
+    this.insertUsageEventRow(projectId, bucket, safeDelta, ts, meta);
+  }
+
+  recordClaudeUsage(event: ClaudeUsageEvent): void {
+    this.db
+      .prepare(
+        `INSERT INTO claude_usage_events (
+           project_id, task_id, run_id, thread_id, model, tier, input_tokens, output_tokens,
+           cache_read_tokens, cache_creation_tokens, cost_usd, recorded_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        event.projectId?.trim() || '',
+        event.taskId ?? null,
+        event.runId ?? null,
+        event.threadId ?? null,
+        event.model?.trim() || 'claude',
+        event.tier ?? null,
+        Math.floor(event.inputTokens),
+        Math.floor(event.outputTokens),
+        Math.floor(event.cacheReadTokens),
+        Math.floor(event.cacheCreationTokens),
+        event.costUsd,
+        event.recordedAt?.trim() || nowIso(),
+      );
+  }
+
+  /** Claude usage by model, scoped to a thread, a project, or everything. */
+  getClaudeUsageSummary(options: {
+    projectId?: string;
+    threadId?: string;
+    period?: ProjectUsagePeriod;
+    nowMs?: number;
+  } = {}): ClaudeUsageSummaryRow[] {
+    const where: string[] = [];
+    const params: string[] = [];
+    if (options.threadId) {
+      where.push('thread_id = ?');
+      params.push(options.threadId);
+    } else if (options.projectId) {
+      where.push('project_id = ?');
+      params.push(options.projectId);
+    }
+    if (options.period === '24h' || options.period === '7d') {
+      const spanMs = (options.period === '24h' ? 24 : 7 * 24) * 60 * 60_000;
+      where.push('recorded_at >= ?');
+      params.push(new Date((options.nowMs ?? Date.now()) - spanMs).toISOString());
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT model,
+                COUNT(*) AS calls,
+                SUM(input_tokens) AS inputTokens,
+                SUM(output_tokens) AS outputTokens,
+                SUM(cache_read_tokens) AS cacheReadTokens,
+                SUM(cache_creation_tokens) AS cacheCreationTokens,
+                SUM(cost_usd) AS costUsd
+           FROM claude_usage_events
+          ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''}
+          GROUP BY model
+          ORDER BY SUM(output_tokens) DESC, model ASC`,
+      )
+      .all(...params) as unknown as ClaudeUsageSummaryRow[];
+    return rows.map((row) => ({ ...row }));
+  }
+
+  recordRunUsageEvent(
+    bucket: string,
+    usedPercentDelta: number,
+    meta?: RecordProjectUsageMeta,
+  ): void {
+    const safeDelta = Number.isFinite(usedPercentDelta) && usedPercentDelta > 0 ? usedPercentDelta : 0;
+    const ts = meta?.recordedAt?.trim() || nowIso();
+    this.insertUsageEventRow('', bucket, safeDelta, ts, meta);
+  }
+
+  private insertUsageEventRow(
+    projectId: string,
+    bucket: string,
+    safeDelta: number,
+    ts: string,
+    meta?: RecordProjectUsageMeta,
+  ): void {
     const taskId = meta?.taskId?.trim() || null;
     const runId = meta?.runId?.trim() || null;
+    const threadId = meta?.threadId?.trim() || null;
     const tier = meta?.tier?.trim() || null;
     const model = meta?.model?.trim() || null;
     const harness = meta?.harness?.trim() || null;
@@ -3439,10 +3626,10 @@ export class AssistantStore {
     this.db
       .prepare(
         `INSERT INTO project_usage_events (
-           project_id, task_id, run_id, bucket, used_percent_delta, tier, model, harness, phased_split, duration_ms, recorded_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           project_id, task_id, run_id, thread_id, bucket, used_percent_delta, tier, model, harness, phased_split, duration_ms, recorded_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(projectId, taskId, runId, bucket, safeDelta, tier, model, harness, phasedSplit, durationMs, ts);
+      .run(projectId, taskId, runId, threadId, bucket, safeDelta, tier, model, harness, phasedSplit, durationMs, ts);
   }
 
   private selectPrimaryUsageBuckets(buckets: Iterable<string>): {
@@ -3514,6 +3701,7 @@ export class AssistantStore {
                   SUM(CASE WHEN recorded_at >= ? THEN used_percent_delta ELSE 0 END) AS sum_7d,
                   MAX(recorded_at) AS max_recorded_at
            FROM project_usage_events
+           WHERE project_id <> ''
            GROUP BY project_id, bucket`,
         )
         .all(since24hIso, since7dIso) as Array<{
@@ -3559,7 +3747,7 @@ export class AssistantStore {
                   MAX(e.recorded_at) AS last_updated_at
            FROM project_usage_events e
            LEFT JOIN projects p ON p.id = e.project_id
-           WHERE e.recorded_at >= ?
+           WHERE e.project_id <> '' AND e.recorded_at >= ?
            GROUP BY e.project_id, e.bucket`,
         )
         .all(since24hIso, since7dIso, periodSinceIso) as Array<{
@@ -3626,7 +3814,7 @@ export class AssistantStore {
     const distinctRunsByProject = new Map<string, number>();
     if (primaryList.length > 0) {
       const placeholders = primaryList.map(() => '?').join(', ');
-      const whereParts = [`bucket IN (${placeholders})`];
+      const whereParts = [`bucket IN (${placeholders})`, `project_id <> ''`];
       const params: Array<string> = [...primaryList];
       if (periodSinceIso) {
         whereParts.push('recorded_at >= ?');
@@ -3733,7 +3921,7 @@ export class AssistantStore {
 
     if (primaryList.length > 0) {
       const placeholders = primaryList.map(() => '?').join(', ');
-      const whereParts = [`bucket IN (${placeholders})`];
+      const whereParts = [`bucket IN (${placeholders})`, `project_id <> ''`];
       const params: Array<string> = [...primaryList];
       if (focusedProjectId) {
         whereParts.push('project_id = ?');
@@ -3839,6 +4027,208 @@ export class AssistantStore {
       primaryBucketBasis,
       phasedSplitRuns,
       rankings,
+      bucketDetails,
+      tierBreakdown,
+      modelBreakdown,
+      lastUpdatedAt,
+    };
+  }
+
+  getThreadUsageAnalytics(
+    threadId: string,
+    options?: {
+      period?: ProjectUsagePeriod;
+      nowMs?: number;
+    },
+  ): ThreadUsageAnalytics {
+    const cleanThreadId = threadId.trim();
+    const period: ProjectUsagePeriod = options?.period ?? 'all';
+    const nowMs = options?.nowMs !== undefined && Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
+    const since24hIso = new Date(nowMs - 24 * 60 * 60_000).toISOString();
+    const since7dIso = new Date(nowMs - 7 * 24 * 60 * 60_000).toISOString();
+    const periodSinceIso = period === '24h' ? since24hIso : period === '7d' ? since7dIso : null;
+
+    if (!cleanThreadId) {
+      return {
+        threadId: '',
+        period,
+        totalRuns: 0,
+        totalUsedPercent: 0,
+        primaryBucketBasis: 'all_buckets',
+        phasedSplitRuns: 0,
+        bucketDetails: [],
+        tierBreakdown: [],
+        modelBreakdown: [],
+        lastUpdatedAt: null,
+      };
+    }
+
+    const baseWhereParts = [
+      "COALESCE(NULLIF(TRIM(e.thread_id), ''), NULLIF(TRIM(t.thread_id), ''), CASE WHEN t.source IN ('hot-repo-radar', 'hot_repo_compare', 'hot_repo_idea', 'hot_repo_benchmark', 'hot_repo_implement', 'hot_repo_chat') OR EXISTS (SELECT 1 FROM threads th WHERE th.thread_id = t.channel_id) THEN NULLIF(TRIM(t.channel_id), '') ELSE NULL END) = ?",
+    ];
+    const baseParams: string[] = [cleanThreadId];
+    if (periodSinceIso) {
+      baseWhereParts.push('e.recorded_at >= ?');
+      baseParams.push(periodSinceIso);
+    }
+    const baseWhereSql = baseWhereParts.join(' AND ');
+
+    const rows = this.db
+      .prepare(
+        `SELECT e.bucket,
+                SUM(e.used_percent_delta) AS used_percent_total,
+                COUNT(*) AS run_count,
+                MAX(e.used_percent_delta) AS max_delta,
+                MAX(e.recorded_at) AS last_updated_at
+         FROM project_usage_events e
+         LEFT JOIN task_queue t ON t.id = e.task_id
+         WHERE ${baseWhereSql}
+         GROUP BY e.bucket`,
+      )
+      .all(...baseParams) as Array<{
+      bucket: string;
+      used_percent_total: number;
+      run_count: number;
+      max_delta: number;
+      last_updated_at: string;
+    }>;
+
+    const bucketDetails: ThreadUsageBucketDetail[] = rows
+      .map((r) => ({
+        bucket: r.bucket,
+        usedPercentTotal: r.used_percent_total,
+        runCount: r.run_count,
+        avgPerRunPercent: r.run_count > 0 ? r.used_percent_total / r.run_count : 0,
+        maxRunPercent: r.max_delta,
+        lastUpdatedAt: r.last_updated_at,
+      }))
+      .sort((a, b) => b.usedPercentTotal - a.usedPercentTotal || a.bucket.localeCompare(b.bucket));
+
+    const { primary, basis: primaryBucketBasis } = this.selectPrimaryUsageBuckets(bucketDetails.map((b) => b.bucket));
+    const primaryList = [...primary];
+
+    let totalUsedPercent = 0;
+    for (const b of bucketDetails) {
+      if (primary.has(b.bucket)) totalUsedPercent += b.usedPercentTotal;
+    }
+
+    let totalRuns = 0;
+    let tierBreakdown: ProjectUsageTierRow[] = [];
+    let modelBreakdown: ProjectUsageModelRow[] = [];
+    let phasedSplitRuns = 0;
+
+    if (primaryList.length > 0) {
+      const placeholders = primaryList.map(() => '?').join(', ');
+      const pWhereSql = `${baseWhereSql} AND e.bucket IN (${placeholders})`;
+      const pParams = [...baseParams, ...primaryList];
+
+      const distRow = this.db
+        .prepare(
+          `SELECT COUNT(DISTINCT COALESCE(NULLIF(TRIM(e.task_id), ''), 'evt_' || e.id)) AS distinct_runs
+           FROM project_usage_events e
+           LEFT JOIN task_queue t ON t.id = e.task_id
+           WHERE ${pWhereSql}`,
+        )
+        .get(...pParams) as unknown as { distinct_runs: number };
+      totalRuns = distRow.distinct_runs;
+
+      const tierMetaRow = this.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt
+           FROM project_usage_events e
+           LEFT JOIN task_queue t ON t.id = e.task_id
+           WHERE ${pWhereSql} AND e.tier IS NOT NULL AND TRIM(e.tier) <> ''`,
+        )
+        .get(...pParams) as unknown as { cnt: number };
+
+      if (tierMetaRow.cnt > 0) {
+        const tierRows = this.db
+          .prepare(
+            `SELECT COALESCE(NULLIF(TRIM(e.tier), ''), 'unknown') AS tier_key,
+                    SUM(e.used_percent_delta) AS used_total,
+                    COUNT(DISTINCT COALESCE(NULLIF(TRIM(e.task_id), ''), 'evt_' || e.id)) AS run_count
+             FROM project_usage_events e
+             LEFT JOIN task_queue t ON t.id = e.task_id
+             WHERE ${pWhereSql}
+             GROUP BY tier_key`,
+          )
+          .all(...pParams) as Array<{ tier_key: string; used_total: number; run_count: number }>;
+        const tierSum = tierRows.reduce((s, r) => s + r.used_total, 0);
+        tierBreakdown = tierRows
+          .map((r) => ({
+            tier: r.tier_key,
+            usedPercentTotal: r.used_total,
+            sharePercent: tierSum > 0 ? (r.used_total / tierSum) * 100 : 0,
+            runCount: r.run_count,
+            avgPerRunPercent: r.run_count > 0 ? r.used_total / r.run_count : 0,
+          }))
+          .sort((a, b) => b.usedPercentTotal - a.usedPercentTotal || b.runCount - a.runCount || a.tier.localeCompare(b.tier));
+      }
+
+      const modelMetaRow = this.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt
+           FROM project_usage_events e
+           LEFT JOIN task_queue t ON t.id = e.task_id
+           WHERE ${pWhereSql} AND e.model IS NOT NULL AND TRIM(e.model) <> ''`,
+        )
+        .get(...pParams) as unknown as { cnt: number };
+
+      if (modelMetaRow.cnt > 0) {
+        const modelRows = this.db
+          .prepare(
+            `SELECT COALESCE(NULLIF(TRIM(e.model), ''), 'unknown') AS model_key,
+                    NULLIF(TRIM(e.harness), '') AS harness_key,
+                    SUM(e.used_percent_delta) AS used_total,
+                    COUNT(DISTINCT COALESCE(NULLIF(TRIM(e.task_id), ''), 'evt_' || e.id)) AS run_count
+             FROM project_usage_events e
+             LEFT JOIN task_queue t ON t.id = e.task_id
+             WHERE ${pWhereSql}
+             GROUP BY model_key, harness_key`,
+          )
+          .all(...pParams) as Array<{
+          model_key: string;
+          harness_key: string | null;
+          used_total: number;
+          run_count: number;
+        }>;
+        const modelSum = modelRows.reduce((s, r) => s + r.used_total, 0);
+        modelBreakdown = modelRows
+          .map((r) => ({
+            model: r.model_key,
+            harness: r.harness_key,
+            usedPercentTotal: r.used_total,
+            sharePercent: modelSum > 0 ? (r.used_total / modelSum) * 100 : 0,
+            runCount: r.run_count,
+          }))
+          .sort((a, b) => b.usedPercentTotal - a.usedPercentTotal || b.runCount - a.runCount || a.model.localeCompare(b.model));
+      }
+
+      const splitRow = this.db
+        .prepare(
+          `SELECT COUNT(DISTINCT COALESCE(NULLIF(TRIM(e.task_id), ''), 'evt_' || e.id)) AS split_runs
+           FROM project_usage_events e
+           LEFT JOIN task_queue t ON t.id = e.task_id
+           WHERE ${pWhereSql} AND e.phased_split = 1`,
+        )
+        .get(...pParams) as unknown as { split_runs: number };
+      phasedSplitRuns = splitRow.split_runs;
+    }
+
+    let lastUpdatedAt: string | null = null;
+    for (const row of bucketDetails) {
+      if (!lastUpdatedAt || row.lastUpdatedAt > lastUpdatedAt) {
+        lastUpdatedAt = row.lastUpdatedAt;
+      }
+    }
+
+    return {
+      threadId: cleanThreadId,
+      period,
+      totalRuns,
+      totalUsedPercent,
+      primaryBucketBasis,
+      phasedSplitRuns,
       bucketDetails,
       tierBreakdown,
       modelBreakdown,

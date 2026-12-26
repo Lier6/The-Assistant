@@ -778,6 +778,226 @@ test('TaskExecutionEngine passes preferredProvider claude-cli for explicit harne
   }
 });
 
+test('TaskExecutionEngine fails over directly to claude-cli when agy-cli hits quota_exhausted or usage_threshold under harness:auto', async () => {
+  const ws = initTempGitWorkspace('ta-agy-quota-failover-');
+  const store = new AssistantStore({ dbPath: ':memory:' });
+  try {
+    const workdirPolicy = loadWorkdirPolicy({ THE_ASSISTANT_WORKDIR: ws.root });
+    const policyGate = new PolicyGate({ maxConsecutiveErrors: 3 });
+    const orchestrator = new TheAssistantOrchestrator({
+      store,
+      policyGate,
+      hitlNotifier: { async sendHandoffCard() { return { messageId: 'm1', channelId: 'c1' }; } },
+      logDir: path.join(ws.root, 'logs'),
+    });
+    const registry = new AdapterRegistry({
+      adapters: {
+        agy: {
+          name: 'agy-cli',
+          async execute() {
+            store.setCooldown({
+              groupId: 'neon-coding',
+              provider: 'agy-cli',
+              reason: 'usage_threshold',
+              cooldownUntilMs: Date.now() + 600_000,
+            });
+            throw new AdapterError('USAGE_THRESHOLD', 'gemini-weekly remaining 3.27% <= 5%');
+          },
+        },
+        'claude-cli': {
+          name: 'claude-code-cli',
+          async execute() {
+            return {
+              adapter: 'claude-code-cli',
+              exitCode: 0,
+              durationMs: 5,
+              resolvedModel: 'opus',
+              handoff: JSON.parse(handoffJson('completed on claude fallback')),
+            };
+          },
+        },
+      },
+    });
+    const routeCalls: Array<{ method: string; opts?: Record<string, unknown> }> = [];
+    const fakeCore = {
+      async routeAuto(_prompt: string, opts?: Record<string, unknown>) {
+        routeCalls.push({ method: 'routeAuto', opts });
+        return {
+          ok: true,
+          classification: { recommendedTier: 'high', loadLevel: 'NANG' },
+          decision: {
+            groupId: 'neon-coding',
+            provider: 'agy-cli',
+            modelId: 'gemini-4-neon-high',
+            effectiveTier: 'high',
+          },
+        };
+      },
+      async route(_tier: string, opts?: Record<string, unknown>) {
+        routeCalls.push({ method: 'route', opts });
+        if (opts?.provider === 'claude-cli') {
+          return {
+            ok: true,
+            decision: {
+              groupId: 'claude-opus',
+              provider: 'claude-cli',
+              modelId: 'opus',
+              effectiveTier: 'high',
+            },
+          };
+        }
+        return {
+          ok: true,
+          decision: {
+            groupId: 'orchestrator-neon',
+            provider: 'agy-cli',
+            modelId: 'Orchestrator (Neon)',
+            effectiveTier: 'high',
+          },
+        };
+      },
+    };
+    const engine = new TaskExecutionEngine({
+      store,
+      orchestrator,
+      adapterRegistry: registry,
+      workdirPolicy,
+      coreAdapter: fakeCore as unknown as import('../src/adapters/core-cli-adapter.ts').CoreCliAdapter,
+      agyCliBin: 'agy',
+      skipBinaryExistsCheck: true,
+    });
+
+    const result = await engine.executeTask({
+      prompt: 'audit architecture across repo',
+      workdir: ws.repoDir,
+      mode: 'plan',
+      tier: 'auto',
+      harness: 'auto',
+    });
+
+    assert.equal(result.stepOutcome?.outcome, 'auto_approved');
+    assert.equal(result.workerName, 'claude-code-cli');
+    assert.equal(result.fallbackUsed, true);
+    assert.equal(result.routeDecision.groupId, 'claude-opus');
+    assert.equal(routeCalls.length, 2);
+    assert.equal(routeCalls[0]!.method, 'routeAuto');
+    assert.equal(routeCalls[1]!.method, 'route');
+    assert.equal(routeCalls[1]!.opts?.provider, 'claude-cli');
+  } finally {
+    store.close();
+    ws.cleanup();
+  }
+});
+
+test('SingleFlightTaskQueue skips agy checkUsage and usage recording when running on claude-code-cli', async () => {
+  const ws = initTempGitWorkspace('ta-skip-agy-usage-');
+  const store = new AssistantStore({ dbPath: ':memory:' });
+  const workdirPolicy = loadWorkdirPolicy({ THE_ASSISTANT_WORKDIR: ws.root });
+  const project = store.upsertProject({
+    name: 'demo-repo',
+    workdir: ws.repoDir,
+    discordChannelId: '100000000000000099',
+    busyInputMode: 'queue',
+    defaultMode: 'plan',
+    defaultTier: 'auto',
+    isolationMode: 'none',
+  });
+  let checkUsageCalls = 0;
+  let usageSeq = 0;
+  const queue = new SingleFlightTaskQueue({
+    store,
+    workdirPolicy,
+    checkUsage: async () => {
+      checkUsageCalls += 1;
+      usageSeq += 1;
+      const rem = usageSeq === 1 ? 10 : 8;
+      return {
+        ok: true,
+        checkedBuckets: ['gemini-weekly'],
+        buckets: [
+          {
+            bucket: 'gemini-weekly',
+            remainingPercent: rem,
+            usedPercent: 100 - rem,
+            resetHint: null,
+            resetAtMs: null,
+          },
+        ],
+      };
+    },
+    engine: {
+      async executeTask() {
+        return {
+          dryRun: false,
+          runId: 'run_claude_1',
+          workdir: ws.repoDir,
+          effectiveCwd: ws.repoDir,
+          workerName: 'claude-code-cli',
+          mode: 'plan',
+          isolation: 'none',
+          routeDecision: {
+            requestedTier: 'auto',
+            effectiveTier: 'low',
+            groupId: 'claude-sonnet',
+            modelId: 'haiku',
+            driver: 'claude-cli',
+            source: 'core',
+          },
+          fallbackUsed: false,
+          stepOutcome: {
+            outcome: 'auto_approved',
+            runId: 'run_claude_1',
+            summary: 'ok',
+            reply: 'ok',
+            verifyStatus: 'PASS',
+          },
+        };
+      },
+    },
+  });
+
+  try {
+    // 1) Explicit harness: 'claude' must never call checkUsage at all.
+    const explicitTask = store.enqueueTask({
+      prompt: 'hi claude',
+      workdir: ws.repoDir,
+      mode: 'plan',
+      isolationMode: 'none',
+      harness: 'claude',
+      source: 'discord',
+      requestedBy: 'discord:u1',
+      channelId: project.discordChannelId,
+    });
+    queue.start();
+    queue.kick();
+    await waitForTaskDone(store, explicitTask.id);
+    assert.equal(checkUsageCalls, 0);
+
+    // 2) Auto harness that executes on claude-code-cli must not record gemini-weekly usage delta.
+    const autoTask = store.enqueueTask({
+      prompt: 'hi auto failover to claude',
+      workdir: ws.repoDir,
+      mode: 'plan',
+      isolationMode: 'none',
+      harness: 'auto',
+      source: 'discord',
+      requestedBy: 'discord:u1',
+      channelId: project.discordChannelId,
+    });
+    queue.kick();
+    await waitForTaskDone(store, autoTask.id);
+    assert.equal(checkUsageCalls, 1);
+
+    const analytics = store.getProjectUsageAnalytics(project.id, { period: 'all' });
+    assert.equal(analytics.bucketDetails.length, 0);
+    assert.equal(analytics.totalRuns, 0);
+  } finally {
+    queue.stop();
+    store.close();
+    ws.cleanup();
+  }
+});
+
 test('public privacy check: templates and fleet scripts omit personal paths, non-example Tailscale IPs, and legacy names', () => {
   const repoRoot = path.resolve(import.meta.dirname, '..');
   const files = [

@@ -1,4 +1,5 @@
 import type { WorkerHandoff } from '../adapters/types.ts';
+import { isReadOnlyCommand } from './readonly-command.ts';
 
 export type RiskLevel = 'LOW' | 'HIGH';
 export type PolicyDecision = 'AUTO_APPROVE' | 'HITL_REQUIRED';
@@ -75,6 +76,22 @@ const FILE_DELETE_PATTERNS: readonly RegExp[] = [
   /\bdel\s+\S+/i,
   /\berase\s+\S+/i,
 ];
+
+/**
+ * Narrow allowlist: a single, unchained `rm -rf` on ONE literal directory under
+ * /tmp/agy-<name>/... (the verify scratch area). Every path segment must start with
+ * an alphanumeric/underscore, so `.`, `..`, globs, variables, quotes, spaces, and
+ * shell operators (`; && | > $ ( )`) can never match. Trailing slash is rejected so
+ * a symlink at the top level is not followed. Anything else (e.g. `/tmp/foo`) still
+ * requires HITL.
+ */
+const SAFE_TMP_RM_RE =
+  /^rm\s+(?:-rf|-fr|-r\s+-f|-f\s+-r)\s+(\/tmp\/agy-[A-Za-z0-9_][A-Za-z0-9._-]*(?:\/[A-Za-z0-9_][A-Za-z0-9._-]*)*)$/;
+
+export function isSafeTmpScratchRemoval(command: string): boolean {
+  const match = SAFE_TMP_RM_RE.exec(command.trim());
+  return match !== null;
+}
 
 const SYSTEM_COMMAND_PATTERNS: readonly RegExp[] = [
   /\bsudo\b/i,
@@ -154,7 +171,9 @@ export class PolicyGate {
       };
     }
 
-    if (handoff.status === 'error' || handoff.status === 'blocked' || handoff.verifyStatus === 'FAIL') {
+    // verifyStatus=FAIL or status=blocked alone is a report, not an action awaiting approval (Approve
+    // cannot run the blocked step): both are surfaced as warnings instead of pausing the queue.
+    if (handoff.status === 'error') {
       addRule(
         'VERIFICATION_FAILED',
         `Worker handoff status=${handoff.status}, verifyStatus=${handoff.verifyStatus}`,
@@ -197,7 +216,9 @@ export class PolicyGate {
       this.inspectCommand(cmd, addRule);
     }
 
-    const summary = handoff.summary;
+    // A blocked summary names what was NOT run (e.g. "not deployed, needs sudo"), so it is not scanned.
+    // Its commands, actions and touched files are still inspected above.
+    const summary = handoff.status === 'blocked' ? '' : handoff.summary;
     if (matchesAny(summary, SENSITIVE_COMMAND_PATTERNS) && !SAFE_ENV_TEMPLATE_RE.test(summary)) {
       addRule('SENSITIVE_ENV_OR_SECRET', 'Summary references sensitive env/secret file or token command');
     }
@@ -249,10 +270,10 @@ export class PolicyGate {
     if (matchesAny(trimmed, DANGEROUS_GIT_PATTERNS)) {
       addRule('GIT_DANGEROUS_OP', `Dangerous git command: ${trimmed}`);
     }
-    if (matchesAny(trimmed, FILE_DELETE_PATTERNS)) {
+    if (matchesAny(trimmed, FILE_DELETE_PATTERNS) && !isSafeTmpScratchRemoval(trimmed)) {
       addRule('FILE_DELETION', `File deletion command: ${trimmed}`);
     }
-    if (matchesAny(trimmed, SYSTEM_COMMAND_PATTERNS)) {
+    if (matchesAny(trimmed, SYSTEM_COMMAND_PATTERNS) && !isReadOnlyCommand(trimmed)) {
       addRule('SYSTEM_COMMAND', `System/privileged command: ${trimmed}`);
     }
   }

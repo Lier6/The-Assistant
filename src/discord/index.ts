@@ -69,6 +69,7 @@ export {
   type PreservedEmbedInput,
   type ProposalButtonAction,
   type ProposalResolvedDecision,
+  type RunUsageItem,
   type SkillProposalCardInput,
   type TaskProgressCardInput,
   type TaskProgressFinishedInput,

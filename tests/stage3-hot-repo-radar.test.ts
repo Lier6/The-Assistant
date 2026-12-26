@@ -1047,13 +1047,31 @@ test('Radar v2: Dual-Sandbox 4-stage pipeline (Sandbox clone -> Select project -
     assert.equal(observedTasks[0].mode, 'plan');
     assert.ok(observedTasks[0].cwd.startsWith(fs.realpathSync(sandboxRoot)), `Expected cwd in sandboxRoot, got ${observedTasks[0].cwd}`);
     assert.match(observedTasks[0].prompt, /Sandbox 1/);
+    assert.match(observedTasks[0].prompt, /KHÔNG đoán stack/i);
+
+    assert.equal(observedTasks[1].mode, 'plan');
+    assert.equal(observedTasks[1].cwd, fs.realpathSync(projectRepoDir));
+    assert.match(observedTasks[1].prompt, /<untrusted_external_repo_report>/);
+    assert.match(observedTasks[1].prompt, /Báo cáo khảo sát mã nguồn thật/);
 
     const s1Posts = channelMessages.filter((m) => m.channelId === '800000000000000010');
+    assert.ok(s1Posts.some((m) => typeof m.body.content === 'string' && m.body.content.includes('Bước 1A/2 — Sandbox 1')));
     assert.ok(s1Posts.some((m) => typeof m.body.content === 'string' && m.body.content.includes('Báo cáo khảo sát mã nguồn thật')));
     assert.ok(s1Posts.some((m) => {
-      const embeds = m.body.embeds as Array<{ title?: string }> | undefined;
-      return Boolean(embeds?.[0]?.title?.includes('Bước 2/4: Chọn hướng'));
+      const embeds = m.body.embeds as Array<{ title?: string; description?: string }> | undefined;
+      return Boolean(
+        embeds?.[0]?.title?.includes('Bước 2/4: Chọn hướng')
+        && embeds?.[0]?.description?.includes('đối chiếu mã nguồn project nội bộ'),
+      );
     }));
+    const propAAfterS1 = runtime.store.getProposal(propA.id)?.payload as {
+      comparedLocal?: boolean;
+      sandboxSummary?: string;
+      researchSummary?: string;
+    };
+    assert.equal(propAAfterS1.comparedLocal, true);
+    assert.ok(propAAfterS1.sandboxSummary?.includes('Báo cáo khảo sát mã nguồn thật'));
+    assert.ok(propAAfterS1.researchSummary?.includes('Báo cáo khảo sát mã nguồn thật'));
 
     const selRes = await runtime.taskQueue.handleProposalDecision({
       proposalId: propA.id,
@@ -1081,9 +1099,9 @@ test('Radar v2: Dual-Sandbox 4-stage pipeline (Sandbox clone -> Select project -
     assert.equal(ideaOut.accepted, true);
     assert.equal(ideaOut.decision, 'idea_merged');
     await runtime.taskQueue.waitForIdle();
-    assert.equal(observedTasks[1].mode, 'plan');
-    assert.equal(observedTasks[1].cwd, fs.realpathSync(projectRepoDir));
-    assert.match(observedTasks[1].prompt, /TUYỆT ĐỐI KHÔNG gộp cả repo\/project ngoài/);
+    assert.equal(observedTasks[2].mode, 'plan');
+    assert.equal(observedTasks[2].cwd, fs.realpathSync(projectRepoDir));
+    assert.match(observedTasks[2].prompt, /TUYỆT ĐỐI KHÔNG gộp cả repo\/project ngoài/);
     assert.ok(channelMessages.some((m) => {
       const embeds = m.body.embeds as Array<{ title?: string }> | undefined;
       return Boolean(embeds?.[0]?.title?.includes('Bước 3/4: Sẵn sàng triển khai'));
@@ -1111,8 +1129,8 @@ test('Radar v2: Dual-Sandbox 4-stage pipeline (Sandbox clone -> Select project -
     assert.equal(implOut.accepted, true);
     assert.equal(implOut.decision, 'implementing');
     await runtime.taskQueue.waitForIdle();
-    assert.equal(observedTasks[3].mode, 'turbo');
-    assert.ok(observedTasks[3].cwd.startsWith(fs.realpathSync(worktreeRoot)), `Expected cwd in worktreeRoot, got ${observedTasks[3].cwd}`);
+    assert.equal(observedTasks[4].mode, 'turbo');
+    assert.ok(observedTasks[4].cwd.startsWith(fs.realpathSync(worktreeRoot)), `Expected cwd in worktreeRoot, got ${observedTasks[4].cwd}`);
     assert.ok(channelMessages.some((m) => {
       const embeds = m.body.embeds as Array<{ title?: string }> | undefined;
       return Boolean(embeds?.[0]?.title?.includes('Bước 4/4: Review Worktree'));
@@ -1563,8 +1581,8 @@ test('Radar v2 Batch 2: free-form chat in #radar thread with conversationId cont
     assert.equal(observedTasks[2].conversationId, undefined);
     assert.match(observedTasks[2].prompt, /<untrusted_radar_summary>/);
 
-    // 3) Stage 1 -> Chat in Sandbox 1 -> Plan with recentChatNotes -> Stage 3 chat -> Stage 4 chat -> post-confirm fallback.
-    nextConvIds.push('conv_stage1');
+    // 3) Stage 1A (Sandbox 1) -> Stage 1B (local compare) -> Chat in projectRepoDir -> Plan with recentChatNotes -> Stage 3 chat -> Stage 4 chat -> post-confirm fallback.
+    nextConvIds.push('conv_stage1_sandbox', 'conv_stage1_compare');
     const s1 = await runtime.taskQueue.handleProposalDecision({
       proposalId: prop.id,
       action: 'task',
@@ -1575,7 +1593,7 @@ test('Radar v2 Batch 2: free-form chat in #radar thread with conversationId cont
     });
     assert.equal(s1.accepted, true);
     await runtime.taskQueue.waitForIdle();
-    assert.equal((runtime.store.getProposal(prop.id)?.payload as { conversationId?: string }).conversationId, 'conv_stage1');
+    assert.equal((runtime.store.getProposal(prop.id)?.payload as { conversationId?: string }).conversationId, 'conv_stage1_compare');
 
     // Verify task_queue.workdir for hot_repo_chat never stores untrusted sandboxPath.
     nextConvIds.push('conv_stage1_chat');
@@ -1589,8 +1607,8 @@ test('Radar v2 Batch 2: free-form chat in #radar thread with conversationId cont
     await runtime.taskQueue.waitForIdle();
     const s1ChatIdx = observedTasks.length - 1;
     assert.equal(observedTasks[s1ChatIdx].mode, 'plan');
-    assert.equal(observedTasks[s1ChatIdx].conversationId, 'conv_stage1');
-    assert.ok(observedTasks[s1ChatIdx].cwd.startsWith(fs.realpathSync(sandboxRoot)));
+    assert.equal(observedTasks[s1ChatIdx].conversationId, 'conv_stage1_compare');
+    assert.equal(observedTasks[s1ChatIdx].cwd, fs.realpathSync(projectRepoDir));
     const latestChatTask = runtime.store.listTasks(10).find((t) => t.source === 'hot_repo_chat');
     assert.ok(latestChatTask);
     assert.equal(latestChatTask!.workdir.startsWith(fs.realpathSync(sandboxRoot)), false);
@@ -1725,6 +1743,219 @@ test('Radar v2 Batch 2: free-form chat in #radar thread with conversationId cont
         }),
       /outside|not allowed|contained|WORKDIR/i,
     );
+  } finally {
+    await runtime.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Radar v2 Phase 1B: multi-project sibling extraDirs without attachment bump, and graceful fallback when Phase 1B fails', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'radar-v2-p1b-'));
+  const defaultRoot = path.join(tmpDir, 'default-root');
+  const siblingA = path.join(tmpDir, 'proj-a');
+  const siblingB = path.join(tmpDir, 'proj-b');
+  const sandboxRoot = path.join(tmpDir, 'sandboxes');
+  const logDir = path.join(tmpDir, 'logs');
+  const dbPath = path.join(tmpDir, 'test.sqlite');
+  fs.mkdirSync(defaultRoot, { recursive: true });
+  fs.mkdirSync(siblingA, { recursive: true });
+  fs.mkdirSync(siblingB, { recursive: true });
+  fs.mkdirSync(sandboxRoot, { recursive: true });
+  fs.mkdirSync(logDir, { recursive: true });
+
+  const observedWorkerTasks: Array<{
+    cwd: string;
+    mode: string;
+    prompt: string;
+    extraDirs?: readonly string[];
+    tier: string;
+  }> = [];
+  const postedMessages: Array<{ channelId: string; body: Record<string, unknown> }> = [];
+  let failCompareOnce = false;
+  let workerCall = 0;
+
+  const mockRunner: CommandRunner = {
+    async run(cmd, args) {
+      if (cmd === 'git' && args.includes('clone')) {
+        const targetDir = args[args.length - 1];
+        fs.mkdirSync(targetDir, { recursive: true });
+        fs.writeFileSync(path.join(targetDir, 'README.md'), '# external demo\n', 'utf8');
+      }
+      return { exitCode: 0, stdout: '', stderr: '' };
+    },
+  };
+
+  const fakeWorker: WorkerAdapter = {
+    name: 'agy-cli',
+    async execute(task) {
+      workerCall += 1;
+      observedWorkerTasks.push({
+        cwd: task.cwd ?? '',
+        mode: task.mode ?? '',
+        prompt: task.prompt,
+        extraDirs: task.extraDirs,
+        tier: task.tier ?? '',
+      });
+      if (failCompareOnce && task.prompt.includes('<untrusted_external_repo_report>')) {
+        failCompareOnce = false;
+        throw new AdapterError('EXECUTION_FAILED', 'Simulated Phase 1B failure');
+      }
+      const text = workerCall === 1 ? 'Sandbox 1 external summary.' : 'Local compare gap report.';
+      return {
+        adapter: 'agy-cli',
+        exitCode: 0,
+        durationMs: 5,
+        conversationId: `conv_p1b_${workerCall}`,
+        handoff: {
+          schemaVersion: 1,
+          source: 'agy-cli',
+          status: 'ok',
+          summary: text,
+          reply: text,
+          touchedFiles: [],
+          commands: [],
+          actions: [{ kind: 'read', target: 'README.md' }],
+          verifyStatus: 'PASS',
+          done: true,
+        },
+      };
+    },
+  };
+
+  const mockFetch: FetchLike = async (url, init) => {
+    const method = (init?.method ?? 'GET').toUpperCase();
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : {};
+    if (method === 'POST' && url.includes('/messages')) {
+      const m = url.match(/\/channels\/(\d+)\/messages/);
+      postedMessages.push({ channelId: m?.[1] ?? 'unknown', body });
+      return {
+        ok: true,
+        status: 200,
+        async json() { return { id: `p1b_msg_${postedMessages.length}`, channel_id: m?.[1] ?? 'unknown' }; },
+        async text() { return ''; },
+      };
+    }
+    return { ok: true, status: 200, async json() { return { id: 'ok' }; }, async text() { return ''; } };
+  };
+
+  const workdirPolicy = loadWorkdirPolicy({
+    THE_ASSISTANT_WORKDIR: defaultRoot,
+    THE_ASSISTANT_ALLOWED_WORKDIRS: [siblingA, siblingB].join(','),
+  });
+
+  const runtime = createDaemonRuntime({
+    discordConfig: loadDiscordConfig(BASE_DISCORD_ENV),
+    dbPath,
+    logDir,
+    maxConsecutiveErrors: 2,
+    hitlSchedulerConfig: parseHitlSchedulerConfig({}),
+    workdirPolicy,
+    agyCliBin: process.execPath,
+    skipBinaryExistsCheck: true,
+    radarOptions: parseRadarSchedulerConfig({
+      THE_ASSISTANT_RADAR_ENABLED: 'true',
+      THE_ASSISTANT_RADAR_FORUM_NAME: 'radar',
+      THE_ASSISTANT_RADAR_SANDBOX_ENABLED: 'true',
+      THE_ASSISTANT_RADAR_SANDBOX_ROOT: sandboxRoot,
+    }),
+    radarSandboxRunner: mockRunner,
+    contextOptions: { autoLearning: { enabled: false, skillForumName: 'skill' } },
+    adapterOverrides: { agy: fakeWorker },
+    webSocketFactory: () => new MockWebSocket(),
+    fetchImpl: mockFetch,
+    onLogLine: () => {},
+  });
+
+  try {
+    runtime.taskQueue.start();
+    // Register two sibling projects outside defaultRoot so Phase 1B adds siblingB via extraDirs.
+    runtime.store.upsertProject({ name: 'proj-a', discordChannelId: '800000000000000201', workdir: siblingA });
+    runtime.store.upsertProject({ name: 'proj-b', discordChannelId: '800000000000000202', workdir: siblingB });
+
+    // Case 1: Phase 1B receives siblingB in extraDirs and stays at requested tier without attachment bump.
+    const prop1 = runtime.store.createProposal({
+      kind: 'hot_repo',
+      title: 'acme/multi-proj-repo',
+      payload: makeSampleRadarItem({ repoFullName: 'acme/multi-proj-repo' }),
+      source: 'hot-repo-radar',
+      reason: 'test',
+    });
+    runtime.store.attachProposalDiscordMessage(prop1.id, '800000000000000210', 'msg_p1b_1');
+    await runtime.taskQueue.handleProposalDecision({
+      proposalId: prop1.id,
+      action: 'task',
+      channelId: '800000000000000210',
+      userId: BASE_DISCORD_ENV.DISCORD_ALLOWED_USER_IDS,
+      interactionId: 'int_p1b_1',
+      interactionToken: 'tok_p1b_1',
+    });
+    await runtime.taskQueue.waitForIdle();
+
+    assert.equal(observedWorkerTasks.length, 2);
+    const compareTask = observedWorkerTasks[1];
+    assert.equal(compareTask.mode, 'plan');
+    const siblingAReal = fs.realpathSync(siblingA);
+    const siblingBReal = fs.realpathSync(siblingB);
+    assert.ok(compareTask.cwd === siblingAReal || compareTask.cwd === siblingBReal);
+    const expectedExtra = compareTask.cwd === siblingAReal ? siblingBReal : siblingAReal;
+    assert.deepEqual(compareTask.extraDirs, [expectedExtra]);
+    assert.match(compareTask.prompt, /<untrusted_external_repo_report>/);
+    assert.match(compareTask.prompt, /RÀNG BUỘC CÔNG CỤ/);
+    assert.match(compareTask.prompt, /read_file/);
+    assert.match(compareTask.prompt, /TUYỆT ĐỐI KHÔNG chạy `find`, `grep`, `rg`, `cat`/);
+
+    // Direct engine check: extraDirs with hasAttachments=false must NOT bump fast -> low.
+    const dryRes = await runtime.engine.executeTask({
+      prompt: 'Quick dry check',
+      workdir: siblingA,
+      extraDirs: [siblingB],
+      hasAttachments: false,
+      mode: 'plan',
+      tier: 'fast',
+      dryRun: true,
+    });
+    assert.equal(dryRes.routeDecision.effectiveTier, 'fast');
+
+    // Case 2: Graceful fallback when Phase 1B fails -> Bước 2/4 card still posts with Sandbox 1 summary.
+    failCompareOnce = true;
+    workerCall = 0;
+    postedMessages.length = 0;
+    const prop2 = runtime.store.createProposal({
+      kind: 'hot_repo',
+      title: 'acme/compare-fail-repo',
+      payload: makeSampleRadarItem({ repoFullName: 'acme/compare-fail-repo' }),
+      source: 'hot-repo-radar',
+      reason: 'test fallback',
+    });
+    runtime.store.attachProposalDiscordMessage(prop2.id, '800000000000000211', 'msg_p1b_2');
+    await runtime.taskQueue.handleProposalDecision({
+      proposalId: prop2.id,
+      action: 'task',
+      channelId: '800000000000000211',
+      userId: BASE_DISCORD_ENV.DISCORD_ALLOWED_USER_IDS,
+      interactionId: 'int_p1b_2',
+      interactionToken: 'tok_p1b_2',
+    });
+    await runtime.taskQueue.waitForIdle();
+
+    const p2Payload = runtime.store.getProposal(prop2.id)?.payload as {
+      comparedLocal?: boolean;
+      sandboxSummary?: string;
+      researchSummary?: string;
+      compareError?: string;
+    };
+    assert.equal(p2Payload.comparedLocal, false);
+    assert.ok(p2Payload.sandboxSummary?.includes('Sandbox 1 external summary.'));
+    assert.ok(p2Payload.researchSummary?.includes('Sandbox 1 external summary.'));
+    assert.ok(p2Payload.compareError?.includes('Simulated Phase 1B failure'));
+    assert.ok(postedMessages.some((m) => {
+      const embeds = m.body.embeds as Array<{ title?: string; description?: string }> | undefined;
+      return Boolean(
+        embeds?.[0]?.title?.includes('Bước 2/4: Chọn hướng')
+        && embeds?.[0]?.description?.includes('Sandbox 1 chỉ-đọc')
+        && !embeds?.[0]?.description?.includes('đối chiếu mã nguồn project nội bộ'),
+      );
+    }));
   } finally {
     await runtime.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });
