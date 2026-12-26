@@ -172,6 +172,11 @@ const HARNESS_TO_DRIVER: Readonly<Record<'agy' | 'claude' | 'codex', string>> = 
   claude: 'claude-cli',
   codex: 'codex-cli',
 };
+const HARNESS_TO_PROVIDER: Readonly<Record<'agy' | 'claude' | 'codex', string>> = {
+  agy: 'agy-cli',
+  claude: 'claude-cli',
+  codex: 'codex-cli',
+};
 const HARNESS_TO_GROUP: Readonly<Record<'agy' | 'claude' | 'codex', string>> = {
   agy: 'agy-cli',
   claude: 'claude',
@@ -380,6 +385,11 @@ export class TaskExecutionEngine {
   private driverForHarness(harness?: ProjectHarness | null): string | undefined {
     if (!harness || harness === 'auto') return undefined;
     return HARNESS_TO_DRIVER[harness];
+  }
+
+  private providerForHarness(harness?: ProjectHarness | null): string | undefined {
+    if (!harness || harness === 'auto') return undefined;
+    return HARNESS_TO_PROVIDER[harness];
   }
 
   private harnessFromDriver(driver?: string | null): 'agy' | 'claude' | 'codex' {
@@ -905,12 +915,14 @@ export class TaskExecutionEngine {
     const isNonAgyHarness = Boolean(
       input.harness && input.harness !== 'auto' && input.harness !== 'agy',
     );
+    const preferredProvider = this.providerForHarness(input.harness);
 
     let baseRoute: RouteDecisionSummary;
     try {
       baseRoute = await this.resolveRoute(tier, undefined, prompt, {
         allowEdits,
         hasAttachments,
+        ...(preferredProvider ? { preferredProvider } : {}),
         ...(input.model?.trim() ? { preferredModel: input.model.trim() } : {}),
       });
     } catch (err) {
@@ -1109,6 +1121,7 @@ export class TaskExecutionEngine {
           const resolvedCoord = await this.resolveRoute(coordTier, undefined, undefined, {
             allowEdits: false,
             hasAttachments,
+            ...(preferredProvider ? { preferredProvider } : {}),
             preferredCapabilities: coordCaps,
           });
           coordRoute = this.applyExplicitHarnessOverride(resolvedCoord, input.harness);
@@ -1192,6 +1205,7 @@ export class TaskExecutionEngine {
             const resolvedFallback = await this.resolveRoute(retryTier, phase1NowMs, prompt, {
               allowEdits,
               hasAttachments,
+              ...(preferredProvider ? { preferredProvider } : {}),
               ...(retryExcludedModels.length > 0 ? { excludeModels: retryExcludedModels } : {}),
             });
             const candidate = this.applyExplicitHarnessOverride(resolvedFallback, input.harness);
@@ -1250,6 +1264,7 @@ export class TaskExecutionEngine {
             const resolvedWorker = await this.resolveRoute(targetWorkerTier, undefined, undefined, {
               allowEdits: true,
               hasAttachments,
+              ...(preferredProvider ? { preferredProvider } : {}),
               preferredCapabilities: workerCaps,
             });
             workerRoute = this.applyExplicitHarnessOverride(resolvedWorker, input.harness);
@@ -1328,6 +1343,7 @@ export class TaskExecutionEngine {
         const resolvedFallback = await this.resolveRoute(retryTier, nowMs, prompt, {
           allowEdits,
           hasAttachments,
+          ...(preferredProvider ? { preferredProvider } : {}),
           ...(retryExcludedModels.length > 0 ? { excludeModels: retryExcludedModels } : {}),
         });
         const fallbackRoute = this.applyExplicitHarnessOverride(resolvedFallback, input.harness);
@@ -1367,6 +1383,7 @@ export class TaskExecutionEngine {
             const escalatedBase = await this.resolveRoute(nextTier, nowMs, undefined, {
               allowEdits,
               hasAttachments,
+              ...(preferredProvider ? { preferredProvider } : {}),
             });
             const escalatedRoute = this.applyExplicitHarnessOverride(escalatedBase, input.harness);
             this.onLog(
