@@ -44,6 +44,7 @@ Thay vì chỉ là công cụ chạy lệnh không trạng thái, bộ đôi **t
 - **Tốn công thiết lập ban đầu cho chế độ từ xa:** Cần tạo bot/guild Discord, cấu hình allowlist user ID, harden systemd + file env (và cài thêm agent/token trên từng máy nếu bật Fleet).
 - **Tối ưu cho 1 người / nhóm nhỏ tự vận hành:** Dựa trên SQLite cục bộ và hàng đợi single-flight theo dự án (hỗ trợ giám sát cụm máy cá nhân chỉ-đọc qua `/fleet`) — không hướng tới SaaS đa người thuê hay workflow no-code kéo thả.
 - **Bộ nhớ vẫn cần kỷ luật bảo trì:** Dù `scope` theo project, Dual-Memory và temporal decay đã giảm đáng kể nhiễu xuyên dự án, vẫn cần định kỳ `archive`/`supersede`/`promote` bài học và giữ `MEMORY.md` gọn trong trần 2200 ký tự.
+- **Chưa theo dõi usage Claude:** `/usage` chỉ tính quota `agy`; token/chi phí Claude CLI chưa được ghi lại.
 
 ## Kiến trúc 3 lớp
 
@@ -63,7 +64,7 @@ flowchart LR
 - **`src/store/`** — SQLite (`node:sqlite`, WAL mode) lưu `runs`, `handoffs`, `hitl_queue`, `event_logs`, `threads.conversations_json` theo từng CLI, `worktrees` và `consecutive_errors` (tự redact secret trước khi ghi).
 - **`src/policy/`** — Policy Gate fail-closed phân loại rủi ro:
   - `LOW`: tự duyệt (`AUTO_APPROVE`).
-  - `HIGH`: dừng chờ Discord HITL (`HITL_REQUIRED`) khi chạm `.env`/secret (trừ `*.env.example`/`sample`/`template`), `git push`/`merge main`/`reset --hard`, xóa file, lệnh hệ thống (`sudo`, `systemctl`, `chmod`, `apt`, ...), handoff thiếu/lỗi JSON, reviewer reject hoặc `consecutive_errors >= 3` (cấu hình được `>= 2`).
+  - `HIGH`: dừng chờ Discord HITL (`HITL_REQUIRED`) khi chạm `.env`/secret (trừ `*.env.example`/`sample`/`template`), `git push`/`merge main`/`reset --hard`, xóa file, lệnh hệ thống (`sudo`, `systemctl`, `chmod`, `apt`, ...), handoff thiếu/lỗi JSON, reviewer reject hoặc `consecutive_errors >= 2` (mặc định; `THE_ASSISTANT_MAX_CONSECUTIVE_ERRORS`, tối thiểu 2).
 - **`src/adapters/`** — Giao diện `WorkerAdapter` + `parseHandoffJson` fail-closed:
   - `CoreCliAdapter`: gọi **the Core** qua CLI `--json`.
   - `AgyCliAdapter`: wrapper cho `agy` CLI headless (`stream-json` NDJSON hoặc `acp` JSON-RPC).
@@ -112,6 +113,7 @@ Sao chép `.env.example` sang `/etc/the-assistant/the-assistant.env` (`chmod 600
 - **Core & CLI:** `THE_CORE_BIN`, `THE_CORE_ENTRY`, `THE_CORE_ROOT`, `AGY_CLI_BIN`, `AGY_CLI_TIMEOUT_MS` (mặc định `300000`), `AGY_CLI_DISABLE_SLASH_COMMANDS` (mặc định `false`).
 - **Multi-CLI opt-in:** `CLAUDE_CLI_ENABLED` / `CLAUDE_CLI_BIN` và `CODEX_CLI_ENABLED` / `CODEX_CLI_BIN` (mặc định tắt; session tách riêng trong `threads.conversations_json`).
 - **Ghi đè đường dẫn context & skills:** `THE_ASSISTANT_SOUL_PATH` (fallback `~/.the-assistant/SOUL.md` rồi `config/SOUL.example.md`), `THE_ASSISTANT_USER_PATH` (fallback `~/.the-assistant/USER.md`), `THE_ASSISTANT_SKILLS_DIR` (fallback `~/.the-assistant/skills`; với `ProtectHome=true` dùng path ghi được như `/var/lib/the-assistant/skills`).
+- **Claude Pro/Max (headless):** dùng `CLAUDE_CONFIG_DIR` (`claude auth login`) hoặc `CLAUDE_CODE_OAUTH_TOKEN` (`claude setup-token`); không đặt `ANTHROPIC_API_KEY` khi dùng gói thuê bao vì key sẽ ghi đè OAuth và tính tiền theo token.
 
 ## Triển khai Linux (Ubuntu 24.04 + systemd)
 

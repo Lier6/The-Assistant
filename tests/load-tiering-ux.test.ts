@@ -5,8 +5,14 @@ import path from 'node:path';
 import test from 'node:test';
 import {
   AdapterRegistry,
+  AgyCliAdapter,
+  detectUnsupportedCliFlag,
+  evaluateAgyUsageJson,
+  normalizeAgyEffort,
+  normalizeHandoffObject,
   parseAgyModelsOutput,
   resolveAgyModelSelection,
+  truncateAtWordBoundary,
   type CoreCliAdapter,
 } from '../src/adapters/index.ts';
 import {
@@ -14,6 +20,7 @@ import {
   SLASH_COMMAND_NAMES,
   buildTaskProgressCardPayload,
   buildTaskProgressFinishedPayload,
+  sanitizeDiscordMarkdownLinks,
 } from '../src/discord/index.ts';
 import {
   TheAssistantOrchestrator,
@@ -748,6 +755,395 @@ test('Pending proposals UX: mixed breakdown on /status, cross-command hints on /
     const radarRes = await queue.handleSlashCommand({ ...baseEvent, commandName: 'radar', options: {} });
     assert.match(radarRes.content, /Hot-Repo Radar/);
     assert.match(radarRes.content, /\/radar action:list/);
+  } finally {
+    store.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Regression: word-boundary truncation, Discord file:/// sanitization, 2D role UI, phased preferredCapabilities, and Radar memory block', async () => {
+  const longNote =
+    'Personal note about local operations: always keep SQLite backups encrypted outside git workspaces, verify systemd hardening directives before restarting services, maintain separate staging and production environment files, and check disk health before large workspace syncs every week cleanly.';
+  assert.ok(longNote.length > 240 && longNote.length <= 300, `len=${longNote.length}`);
+  const normalized = normalizeHandoffObject(
+    {
+      summary: 'ok',
+      status: 'ok',
+      verifyStatus: 'PASS',
+      touchedFiles: [],
+      commands: [],
+      actions: [],
+      memoryProposals: [longNote, `${longNote} plus extra trailing words beyond three hundred characters to force word boundary truncation cleanly here.`],
+    },
+    'mock',
+  );
+  assert.equal(normalized.memoryProposals![0], longNote);
+  assert.ok(normalized.memoryProposals![1]!.length <= 300);
+  assert.ok(normalized.memoryProposals![1]!.endsWith('…'));
+  assert.equal(truncateAtWordBoundary('alpha beta gamma delta', 15), 'alpha beta…');
+
+  const mdInput = [
+    'Xem [task-queue.ts](file:///mnt/data/workspaces/app/src/orchestrator/task-queue.ts#L1895) và [cards.ts](file:///mnt/data/workspaces/app/src/discord/cards.ts#L1612-L1688).',
+    'Hoặc <file:///mnt/data/workspaces/app/src/adapters/types.ts#L524> và `[raw](file:///keep/in/inline)`.',
+    'Web link [docs](https://example.com/docs).',
+    '```md',
+    '[keep](file:///inside/fence.ts#L1)',
+    '```',
+  ].join('\n');
+  const mdOut = sanitizeDiscordMarkdownLinks(mdInput);
+  assert.match(mdOut, /`task-queue\.ts#L1895`/);
+  assert.match(mdOut, /`cards\.ts#L1612-L1688`/);
+  assert.match(mdOut, /`adapters\/types\.ts#L524`/);
+  assert.match(mdOut, /`\[raw\]\(file:\/\/\/keep\/in\/inline\)`/);
+  assert.match(mdOut, /\[docs\]\(https:\/\/example\.com\/docs\)/);
+  assert.match(mdOut, /\[keep\]\(file:\/\/\/inside\/fence\.ts#L1\)/);
+
+  const tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ta-2d-reg-')));
+  const memPath = path.join(tmpDir, 'MEMORY.md');
+  const store = new AssistantStore({ dbPath: ':memory:' });
+  const routeCalls: Array<{ tier: string; preferredCapabilities?: readonly string[] }> = [];
+
+  try {
+    const workdirPolicy = loadWorkdirPolicy({ THE_ASSISTANT_WORKDIR: tmpDir });
+    const policyGate = new PolicyGate({ maxConsecutiveErrors: 2 });
+    const orchestrator = new TheAssistantOrchestrator({
+      store,
+      policyGate,
+      hitlNotifier: { async sendHandoffCard() { return { messageId: 'm1', channelId: 'c1' }; } },
+    });
+    const mockCore = {
+      async routeAuto() {
+        return {
+          ok: true,
+          groupId: 'agentic-coder',
+          provider: 'agy-cli',
+          modelId: 'agentic-coder-high',
+          effectiveTier: 'high',
+          classification: {
+            recommendedTier: 'high',
+            loadLevel: 'NANG',
+            category: 'architecture_orchestration',
+            workloadRole: 'agentic_coding',
+            preferredCapabilities: ['agentic_coding', 'code'],
+            taskKind: 'code_agent',
+            score: 0.72,
+            confidence: 0.9,
+            reason: 'tier=high load=NANG role=agentic_coding category=quick_lookup',
+            signals: [],
+          },
+          decomposition: {
+            shouldDecompose: true,
+            strategy: 'plan_then_implement',
+            coordinatorTier: 'high',
+            workerTier: 'medium',
+            coordinatorCapabilities: ['architecture', 'agentic_coding', 'reasoning'],
+            workerCapabilities: ['agentic_coding', 'code'],
+            escalateToTier: 'high',
+            quotaOptimizationNote: 'Single-pass note with `quick_lookup` safe backticks.',
+          },
+        };
+      },
+      async route(tier: string, opts?: { preferredCapabilities?: readonly string[] }) {
+        routeCalls.push({ tier, preferredCapabilities: opts?.preferredCapabilities });
+        const isArch = opts?.preferredCapabilities?.includes('architecture');
+        return {
+          ok: true,
+          groupId: isArch ? 'system-architect' : 'agentic-coder',
+          provider: 'agy-cli',
+          modelId: isArch ? 'system-architect-high' : tier === 'medium' ? 'agentic-coder-medium' : 'agentic-coder-high',
+          effectiveTier: tier,
+        };
+      },
+    } as unknown as CoreCliAdapter;
+
+    const adapterRegistry = new AdapterRegistry({
+      adapters: {
+        agy: {
+          name: 'agy-cli',
+          async execute(task) {
+            return {
+              adapter: 'agy-cli',
+              exitCode: 0,
+              durationMs: 5,
+              resolvedModel: task.model,
+              handoff: {
+                ...handoffJson('done'),
+                memoryProposals: ['Research insight from Radar repo should not enter personal MEMORY.md'],
+              },
+            };
+          },
+        },
+      },
+    });
+
+    const engine = new TaskExecutionEngine({
+      store,
+      orchestrator,
+      adapterRegistry,
+      workdirPolicy,
+      coreAdapter: mockCore,
+      agyCliBin: 'agy',
+      skipBinaryExistsCheck: true,
+    });
+
+    await engine.executeTask({
+      prompt: 'Refactor multi-module router and verify tests',
+      workdir: tmpDir,
+      mode: 'turbo',
+      allowEdits: true,
+      tier: 'auto',
+      splitStrategy: 'auto',
+    });
+    assert.ok(routeCalls.length >= 2);
+    assert.equal(routeCalls[0]?.tier, 'high');
+    assert.ok(routeCalls[0]?.preferredCapabilities?.includes('architecture'));
+    assert.equal(routeCalls[1]?.tier, 'medium');
+    assert.ok(routeCalls[1]?.preferredCapabilities?.includes('agentic_coding'));
+
+    const queue = new SingleFlightTaskQueue({
+      store,
+      engine,
+      defaultWorkdir: tmpDir,
+      hermesOptions: { personalMemoryPath: memPath },
+    });
+
+    const testResp = await queue.handleSlashCommand({
+      guildId: 'g1',
+      channelId: 'ch1',
+      userId: 'u1',
+      interactionId: 'int1',
+      interactionToken: 'tok1',
+      commandName: 'model',
+      options: { action: 'test', prompt: 'check lại hệ thống' },
+    });
+    const embedJson = JSON.stringify(testResp.embeds);
+    assert.equal(/orca|hermes/i.test(embedJson), false);
+    assert.match(embedJson, /Vai trò: `agentic_coding`/);
+    assert.equal(embedJson.includes('_Single-pass'), false);
+
+    store.enqueueTask({
+      prompt: 'Extract Radar repo patterns',
+      workdir: tmpDir,
+      mode: 'plan',
+      source: 'hot-repo-radar',
+      requestedBy: 'u1',
+    });
+    queue.kick();
+    await queue.waitForIdle();
+    assert.equal(fs.existsSync(memPath), false, 'Radar task must not write MEMORY.md');
+  } finally {
+    store.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Native Orchestrator: omits --effort, retries effort error, maps gemini quota bucket, skips double-split, and renders UI label', async () => {
+  const neonOrch = normalizeAgyEffort('high', 'Orchestrator (Neon)');
+  assert.equal(neonOrch.isOrchestratorModel, true);
+  assert.equal(neonOrch.omittedDueToOrchestrator, true);
+  assert.equal(neonOrch.omittedDueToModelSuffix, false);
+
+  const proOrch = normalizeAgyEffort('medium', 'gemini-pro-orchestrator');
+  assert.equal(proOrch.isOrchestratorModel, true);
+  assert.equal(proOrch.omittedDueToOrchestrator, true);
+
+  const emptyOrch = normalizeAgyEffort('', 'Orchestrator (Carbon)');
+  assert.equal(emptyOrch.isOrchestratorModel, true);
+
+  const capturedArgs: string[][] = [];
+  const agyAdapter = new AgyCliAdapter({
+    bin: 'agy',
+    defaultEffort: 'high',
+    runner: {
+      async run(_bin, args) {
+        capturedArgs.push([...args]);
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            event: 'result',
+            result: {
+              status: 'SUCCESS',
+              response: JSON.stringify(handoffJson('ok')),
+            },
+          }),
+          stderr: '',
+          durationMs: 5,
+        };
+      },
+    },
+  });
+  await agyAdapter.execute({
+    runId: 'run-orch-1',
+    prompt: 'Implement feature',
+    cwd: os.tmpdir(),
+    tier: 'medium',
+    mode: 'accept-edits',
+    allowEdits: true,
+    model: 'Orchestrator (Neon)',
+  });
+  const streamArgs = capturedArgs.find((a) => a.includes('--input-format'));
+  assert.ok(streamArgs, 'Expected stream-json invocation');
+  assert.ok(streamArgs.includes('--model'));
+  assert.equal(streamArgs.includes('--effort'), false);
+
+  assert.equal(
+    detectUnsupportedCliFlag(
+      "Effort isn't adjustable for Orchestrator (Neon).",
+      '',
+      ['--model', 'Orchestrator (Neon)', '--effort', 'high'],
+    ),
+    '--effort',
+  );
+
+  const usageJson = JSON.stringify({
+    buckets: [
+      { name: 'gemini-5h', remaining_percent: 80, used_percent: 20 },
+      { name: 'gemini-weekly', remaining_percent: 70, used_percent: 30 },
+      { name: '3p-5h', remaining_percent: 0, used_percent: 100 },
+    ],
+  });
+  const evalNeonOrch = evaluateAgyUsageJson(usageJson, {
+    groupId: 'orchestrator-neon',
+    provider: 'agy-cli',
+    modelId: 'Orchestrator (Neon)',
+    minRemainingPercent: 5,
+  });
+  assert.equal(evalNeonOrch.ok, true);
+  assert.deepEqual(evalNeonOrch.checkedBuckets, ['gemini-5h', 'gemini-weekly']);
+
+  const evalGenericOrch = evaluateAgyUsageJson(usageJson, {
+    groupId: 'orch',
+    provider: 'agy-cli',
+    modelId: 'orchestrator',
+    minRemainingPercent: 5,
+  });
+  assert.equal(evalGenericOrch.ok, true);
+  assert.deepEqual(evalGenericOrch.checkedBuckets, ['gemini-5h', 'gemini-weekly']);
+
+  const tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ta-orch-split-')));
+  const store = new AssistantStore({ dbPath: ':memory:' });
+  try {
+    const workdirPolicy = loadWorkdirPolicy({ THE_ASSISTANT_WORKDIR: tmpDir });
+    const policyGate = new PolicyGate({ maxConsecutiveErrors: 2 });
+    const orchestrator = new TheAssistantOrchestrator({
+      store,
+      policyGate,
+      hitlNotifier: { async sendHandoffCard() { return { messageId: 'm1', channelId: 'c1' }; } },
+    });
+
+    let returnedModel = 'Orchestrator (Neon)';
+    const mockCore = {
+      async routeAuto() {
+        return {
+          ok: true,
+          groupId: returnedModel.includes('Orchestrator') ? 'orchestrator-coder' : 'agentic-coder',
+          provider: 'agy-cli',
+          modelId: returnedModel,
+          effectiveTier: 'high',
+          classification: {
+            recommendedTier: 'high',
+            loadLevel: 'NANG',
+            category: 'architecture_orchestration',
+            workloadRole: 'system_architect',
+            preferredCapabilities: ['orchestrator_system', 'system_architecture'],
+            taskKind: 'code_agent',
+            score: 0.81,
+            confidence: 0.92,
+            reason: 'tier=high load=NANG role=system_architect',
+            signals: [],
+          },
+          decomposition: {
+            shouldDecompose: true,
+            strategy: 'plan_then_implement',
+            coordinatorTier: 'high',
+            workerTier: 'medium',
+            coordinatorCapabilities: ['system_architecture', 'deep_reasoning'],
+            workerCapabilities: ['agentic_coding', 'code'],
+            escalateToTier: 'high',
+            quotaOptimizationNote: 'Coordinator-worker split.',
+          },
+        };
+      },
+      async route(tier: string) {
+        return {
+          ok: true,
+          groupId: tier === 'high' ? 'system-architect' : 'agentic-coder',
+          provider: 'agy-cli',
+          modelId: tier === 'high' ? 'system-architect-high' : 'agentic-coder-medium',
+          effectiveTier: tier,
+        };
+      },
+    } as unknown as CoreCliAdapter;
+
+    let executeCalls = 0;
+    const engine = new TaskExecutionEngine({
+      store,
+      orchestrator,
+      adapterRegistry: new AdapterRegistry({
+        adapters: {
+          agy: {
+            name: 'agy-cli',
+            async execute(task) {
+              executeCalls++;
+              return {
+                adapter: 'agy-cli',
+                exitCode: 0,
+                durationMs: 5,
+                resolvedModel: task.model,
+                handoff: handoffJson('done'),
+              };
+            },
+          },
+        },
+      }),
+      workdirPolicy,
+      coreAdapter: mockCore,
+      agyCliBin: 'agy',
+      skipBinaryExistsCheck: true,
+    });
+
+    executeCalls = 0;
+    returnedModel = 'Orchestrator (Neon)';
+    await engine.executeTask({
+      prompt: 'Refactor all repos and implement',
+      workdir: tmpDir,
+      mode: 'turbo',
+      allowEdits: true,
+      tier: 'auto',
+      splitStrategy: 'auto',
+    });
+    assert.equal(executeCalls, 1, 'Native Orchestrator must skip external 2-phase split');
+
+    executeCalls = 0;
+    returnedModel = 'gemini-4-neon-high';
+    await engine.executeTask({
+      prompt: 'Refactor module router and implement',
+      workdir: tmpDir,
+      mode: 'turbo',
+      allowEdits: true,
+      tier: 'auto',
+      splitStrategy: 'auto',
+    });
+    assert.equal(executeCalls, 2, 'Single model must still run external 2-phase split');
+
+    returnedModel = 'Orchestrator (Neon)';
+    const queue = new SingleFlightTaskQueue({
+      store,
+      engine,
+      defaultWorkdir: tmpDir,
+    });
+    const testResp = await queue.handleSlashCommand({
+      guildId: 'g1',
+      channelId: 'ch1',
+      userId: 'u1',
+      interactionId: 'int1',
+      interactionToken: 'tok1',
+      commandName: 'model',
+      options: { action: 'test', prompt: 'Thêm lệnh /usage với SQLite WAL' },
+    });
+    const embedJson = JSON.stringify(testResp.embeds);
+    assert.match(embedJson, /Native Orchestrator/);
+    assert.match(embedJson, /Orchestrator \(Neon\)/);
   } finally {
     store.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

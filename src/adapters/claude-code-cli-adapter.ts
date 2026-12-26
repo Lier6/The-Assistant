@@ -27,13 +27,24 @@ export interface ClaudeCodeCliAdapterOptions {
 
 const VALID_MODES = new Set(['plan', 'auto', 'accept-edits', 'turbo']);
 const CLAUDE_AUTH_ERROR_RE =
-  /\b(?:not\s+logged\s+in|authentication|invalid\s+api\s+key|unauthorized|login\s+required)\b/i;
+  /\b(?:not\s+logged\s+in|please\s+log\s+in|authentication|invalid\s+api\s+key|unauthorized|login\s+required|setup-token|claude\s+(?:auth\s+)?login|oauth\s+(?:token\s+)?(?:expired|invalid|revoked|failed))\b/i;
 
-const CLAUDE_MODEL_ALIAS_MAP: Readonly<Record<string, string>> = {
-  'claude-heavy-high': 'opus',
-  'claude-heavy-medium': 'sonnet',
-  'claude-light-low': 'haiku',
+const CLAUDE_EFFORT_LEVELS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
+
+const CLAUDE_UNSUPPORTED_EFFORT_RE =
+  /(?:unknown|unrecognized|invalid)\s+(?:option|flag|argument)[^\r\n]*--effort/i;
+
+const CLAUDE_MODEL_ALIAS_MAP: Readonly<Record<string, { model: string; effort?: string }>> = {
+  'claude-heavy-high': { model: 'opus', effort: 'high' },
+  'claude-heavy-medium': { model: 'sonnet', effort: 'medium' },
+  'claude-light-low': { model: 'haiku', effort: 'low' },
 };
+
+const CLAUDE_SYNTHETIC_SLUG_RE =
+  /^claude-(opus|sonnet|haiku)(?:-[\w.-]+)?-(xhigh|high|medium|low|max)$/i;
+
+const CLAUDE_BARE_ALIAS_RE =
+  /^(opus|sonnet|haiku|opusplan)(?:-(xhigh|high|medium|low|max))?$/i;
 
 const AGY_SYNTHETIC_MODEL_RE = /^(?:heavy|light|fast)-(?:high|medium|low|lite)$/i;
 
@@ -42,7 +53,15 @@ export function normalizeClaudeModel(raw?: string): string | undefined {
   if (!trimmed) return undefined;
   const lower = trimmed.toLowerCase();
   if (lower in CLAUDE_MODEL_ALIAS_MAP) {
-    return CLAUDE_MODEL_ALIAS_MAP[lower];
+    return CLAUDE_MODEL_ALIAS_MAP[lower]!.model;
+  }
+  const slugMatch = CLAUDE_SYNTHETIC_SLUG_RE.exec(lower);
+  if (slugMatch) {
+    return slugMatch[1];
+  }
+  const bareMatch = CLAUDE_BARE_ALIAS_RE.exec(lower);
+  if (bareMatch) {
+    return bareMatch[1];
   }
   if (AGY_SYNTHETIC_MODEL_RE.test(lower)) {
     return undefined;
@@ -50,9 +69,59 @@ export function normalizeClaudeModel(raw?: string): string | undefined {
   return trimmed;
 }
 
+export function resolveClaudeModelAndEffort(
+  rawModel?: string,
+  rawEffort?: string,
+): { model?: string; effort?: string } {
+  const model = normalizeClaudeModel(rawModel);
+  const explicitEffort = rawEffort?.trim().toLowerCase();
+  if (explicitEffort && CLAUDE_EFFORT_LEVELS.has(explicitEffort)) {
+    return { ...(model ? { model } : {}), effort: explicitEffort };
+  }
+
+  const trimmedModel = rawModel?.trim().toLowerCase();
+  if (trimmedModel) {
+    if (trimmedModel in CLAUDE_MODEL_ALIAS_MAP) {
+      const mapped = CLAUDE_MODEL_ALIAS_MAP[trimmedModel]!;
+      return {
+        ...(model ? { model } : {}),
+        ...(mapped.effort ? { effort: mapped.effort } : {}),
+      };
+    }
+    const slugMatch = CLAUDE_SYNTHETIC_SLUG_RE.exec(trimmedModel);
+    if (slugMatch?.[2] && CLAUDE_EFFORT_LEVELS.has(slugMatch[2])) {
+      return { ...(model ? { model } : {}), effort: slugMatch[2] };
+    }
+    const bareMatch = CLAUDE_BARE_ALIAS_RE.exec(trimmedModel);
+    if (bareMatch?.[2] && CLAUDE_EFFORT_LEVELS.has(bareMatch[2])) {
+      return { ...(model ? { model } : {}), effort: bareMatch[2] };
+    }
+  }
+
+  return model ? { model } : {};
+}
+
+function stripEffortArg(args: readonly string[]): string[] | null {
+  const out: string[] = [];
+  let stripped = false;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--effort') {
+      stripped = true;
+      i += 1;
+      continue;
+    }
+    if (args[i]!.startsWith('--effort=')) {
+      stripped = true;
+      continue;
+    }
+    out.push(args[i]!);
+  }
+  return stripped ? out : null;
+}
+
 /**
  * Builds a minimal subprocess environment for Claude Code CLI.
- * Preserves HOME/XDG/CLAUDE_CONFIG_DIR (for BYO Claude Pro/Max subscription)
+ * Preserves HOME/XDG/CLAUDE_CONFIG_DIR/CLAUDE_CODE_OAUTH_TOKEN (for BYO Claude Pro/Max subscription)
  * and optional ANTHROPIC_API_KEY, while stripping DISCORD_BOT_TOKEN and OPENAI_API_KEY.
  */
 export function buildSanitizedClaudeEnv(
@@ -60,8 +129,14 @@ export function buildSanitizedClaudeEnv(
 ): NodeJS.ProcessEnv {
   const sanitized = buildSanitizedSubprocessEnv(sourceEnv, [
     'ANTHROPIC_API_KEY',
+    'CLAUDE_CODE_OAUTH_TOKEN',
     'CLAUDE_CONFIG_DIR',
+    'DISABLE_AUTOUPDATER',
+    'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
   ]);
+  if (!sanitized.DISABLE_AUTOUPDATER) {
+    sanitized.DISABLE_AUTOUPDATER = '1';
+  }
   sanitized.CI = '1';
   sanitized.TERM = 'dumb';
   return sanitized;
@@ -177,7 +252,10 @@ export class ClaudeCodeCliAdapter implements WorkerAdapter {
       );
     }
 
-    const resolvedModel = normalizeClaudeModel(task.model ?? this.defaultModel);
+    const { model: resolvedModel, effort: resolvedEffort } = resolveClaudeModelAndEffort(
+      task.model ?? this.defaultModel,
+      task.effort,
+    );
     const args: string[] = ['-p', '--output-format', 'stream-json', '--verbose'];
 
     if (mode === 'plan') {
@@ -190,6 +268,10 @@ export class ClaudeCodeCliAdapter implements WorkerAdapter {
 
     if (resolvedModel) {
       args.push('--model', resolvedModel);
+    }
+
+    if (resolvedEffort) {
+      args.push('--effort', resolvedEffort);
     }
 
     const conversationId = task.conversationId?.trim();
@@ -216,29 +298,44 @@ export class ClaudeCodeCliAdapter implements WorkerAdapter {
           ...(task.untrustedInputs ? { untrustedInputs: task.untrustedInputs } : {}),
         });
 
-    const streamState: {
-      sessionId?: string;
-      assistantTextParts: string[];
-      resultText?: string;
-      isError: boolean;
-      errorObjects: unknown[];
-    } = {
-      assistantTextParts: [],
+    const makeStreamState = () => ({
+      sessionId: undefined as string | undefined,
+      assistantTextParts: [] as string[],
+      resultText: undefined as string | undefined,
       isError: false,
-      errorObjects: [],
-    };
+      errorObjects: [] as unknown[],
+    });
 
+    const sanitizedEnv = buildSanitizedClaudeEnv(this.env ?? process.env);
     const startMs = this.nowFn();
-    const res = await this.runner.run(this.bin, args, {
+    let streamState = makeStreamState();
+    let res = await this.runner.run(this.bin, args, {
       cwd: task.cwd,
       stdin: promptPayload,
-      env: buildSanitizedClaudeEnv(this.env ?? process.env),
+      env: sanitizedEnv,
       timeoutMs: task.timeoutMs ?? this.timeoutMs,
       signal: task.signal,
       onStdoutLine: (line) => {
         parseClaudeStreamLine(line, streamState, task.onProgress);
       },
     });
+
+    if (res.exitCode !== 0 && CLAUDE_UNSUPPORTED_EFFORT_RE.test(`${res.stderr}\n${res.stdout}`)) {
+      const argsWithoutEffort = stripEffortArg(args);
+      if (argsWithoutEffort) {
+        streamState = makeStreamState();
+        res = await this.runner.run(this.bin, argsWithoutEffort, {
+          cwd: task.cwd,
+          stdin: promptPayload,
+          env: sanitizedEnv,
+          timeoutMs: task.timeoutMs ?? this.timeoutMs,
+          signal: task.signal,
+          onStdoutLine: (line) => {
+            parseClaudeStreamLine(line, streamState, task.onProgress);
+          },
+        });
+      }
+    }
     const durationMs = Math.max(0, this.nowFn() - startMs);
 
     // Ensure lines emitted by mock runners that don't invoke onStdoutLine are also parsed.

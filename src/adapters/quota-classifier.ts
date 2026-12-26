@@ -70,6 +70,8 @@ const QUOTA_EXHAUSTED_PATTERNS: readonly { label: string; re: RegExp }[] = [
   { label: 'insufficient_quota', re: /\binsufficient[\s_-]*quota\b/i },
   { label: 'out_of_quota', re: /\bout\s+of\s+quota\b/i },
   { label: 'usage_limit_reached', re: /\busage\s+limit\s+(?:reached|exceeded)\b/i },
+  { label: 'hit_your_limit', re: /\bhit\s+your\s+(?:usage\s+|5[- ]?hour\s+|weekly\s+|session\s+)?limit\b/i },
+  { label: 'claude_window_limit', re: /\b(?:5[- ]?hour|weekly|claude(?:\s+ai)?)\s+(?:usage\s+)?limit(?:\s+(?:reached|exceeded))?\b/i },
   { label: 'model_capacity_exhausted', re: /\bmodel[\s_-]*capacity[\s_-]*exhausted\b/i },
 ];
 
@@ -78,6 +80,7 @@ const RATE_LIMIT_PATTERNS: readonly { label: string; re: RegExp }[] = [
   { label: 'standalone_429', re: /\b429\b/ },
   { label: 'too_many_requests', re: /\btoo\s+many\s+requests\b/i },
   { label: 'rate_limit', re: /\brate[\s_-]*limit(?:ed|s|ing)?\b/i },
+  { label: 'overloaded_529', re: /\b(?:overloaded_error|api\s+is\s+overloaded|(?:http(?:\/[\d.]+)?\s+|status(?:code)?["']?\s*[:=]\s*|\berror\s+)529)\b/i },
 ];
 
 const AGY_AUTH_ERROR_PATTERNS: readonly { label: string; re: RegExp }[] = [
@@ -98,7 +101,7 @@ const AGY_AUTH_ERROR_PATTERNS: readonly { label: string; re: RegExp }[] = [
 ];
 
 const THIRD_PARTY_MODEL_RE = /\b(claude|opus|sonnet|haiku|gpt|codex|openai|anthropic|3p|o1|o3)\b/i;
-const GEMINI_NATIVE_MODEL_RE = /\b(gemini|flash|pro|neon|carbon|helium|hydrogen|heavy|light|fast)\b/i;
+const GEMINI_NATIVE_MODEL_RE = /\b(gemini|flash|pro|neon|carbon|helium|hydrogen|orchestrator|heavy|light|fast)\b/i;
 
 export function parseResetsInMs(text: string): { durationMs: number; hint: string } | null {
   if (!text) return null;

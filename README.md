@@ -44,6 +44,7 @@ Rather than acting as a stateless command runner, **the Assistant + the Core** f
 - **Initial remote setup overhead:** Full remote operation requires creating a Discord bot/guild, setting allowlisted user IDs, hardening a systemd service + env file (and deploying node agents/tokens if enabling Fleet).
 - **Single-operator / small-team focus:** Built around local SQLite and a single-flight queue per project (with read-only `/fleet` health monitoring for personal nodes) — not multi-tenant SaaS or visual no-code workflows.
 - **Memory still benefits from periodic curation:** While `project:<slug>` scoping, Dual-Memory separation, and temporal decay curb cross-project noise, keeping recall sharp still relies on periodic `archive` / `supersede` / `promote` maintenance and keeping personal `MEMORY.md` concise within its 2200-char cap.
+- **Claude usage not tracked:** `/usage` accounting covers `agy` quota; Claude CLI token/cost is not recorded yet.
 
 ## 3-Layer Architecture
 
@@ -63,7 +64,7 @@ flowchart LR
 - **`src/store/`** — SQLite (`node:sqlite`, WAL mode) tracking `runs`, `handoffs`, `hitl_queue`, `event_logs`, per-CLI `threads.conversations_json`, `worktrees`, and `consecutive_errors` with secret redaction before writes.
 - **`src/policy/`** — Fail-closed Policy Gate classifying risk:
   - `LOW`: auto-approved (`AUTO_APPROVE`).
-  - `HIGH`: pauses for Discord HITL (`HITL_REQUIRED`) when touching `.env`/secrets (except `*.env.example`/`sample`/`template`), `git push`/`merge main`/`reset --hard`, deletions, system commands (`sudo`, `systemctl`, `chmod`, `apt`, ...), malformed/missing handoff JSON, reviewer rejection, or `consecutive_errors >= 3` (configurable `>= 2`).
+  - `HIGH`: pauses for Discord HITL (`HITL_REQUIRED`) when touching `.env`/secrets (except `*.env.example`/`sample`/`template`), `git push`/`merge main`/`reset --hard`, deletions, system commands (`sudo`, `systemctl`, `chmod`, `apt`, ...), malformed/missing handoff JSON, reviewer rejection, or `consecutive_errors >= 2` (default; `THE_ASSISTANT_MAX_CONSECUTIVE_ERRORS`, minimum 2).
 - **`src/adapters/`** — `WorkerAdapter` interface + fail-closed `parseHandoffJson`:
   - `CoreCliAdapter`: invokes **the Core** solely through CLI `--json`.
   - `AgyCliAdapter`: headless `agy` CLI wrapper (`stream-json` NDJSON or `acp` JSON-RPC).
@@ -112,6 +113,7 @@ Copy `.env.example` to `/etc/the-assistant/the-assistant.env` (`chmod 600`). Key
 - **Core & CLI workers:** `THE_CORE_BIN`, `THE_CORE_ENTRY`, `THE_CORE_ROOT`, `AGY_CLI_BIN`, `AGY_CLI_TIMEOUT_MS` (default `300000`), `AGY_CLI_DISABLE_SLASH_COMMANDS` (default `false`).
 - **Opt-in multi-CLI adapters:** `CLAUDE_CLI_ENABLED` / `CLAUDE_CLI_BIN` and `CODEX_CLI_ENABLED` / `CODEX_CLI_BIN` (disabled by default; separate sessions stored per CLI in `threads.conversations_json`).
 - **Context & skill path overrides:** `THE_ASSISTANT_SOUL_PATH` (fallback `~/.the-assistant/SOUL.md` then `config/SOUL.example.md`), `THE_ASSISTANT_USER_PATH` (fallback `~/.the-assistant/USER.md`), `THE_ASSISTANT_SKILLS_DIR` (fallback `~/.the-assistant/skills`; set a writable path such as `/var/lib/the-assistant/skills` when `ProtectHome=true`).
+- **Claude Pro/Max (headless):** use `CLAUDE_CONFIG_DIR` (`claude auth login`) or `CLAUDE_CODE_OAUTH_TOKEN` (`claude setup-token`); do not set `ANTHROPIC_API_KEY` with a subscription, it overrides OAuth and bills per token.
 
 ## Linux Deployment (Ubuntu 24.04 + systemd)
 

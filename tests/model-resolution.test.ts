@@ -153,7 +153,7 @@ test('AgyCliAdapter resolves direct core model slugs via cached catalog, passes 
   assert.equal(calls.length, 6);
   assert.deepEqual(calls[4].args, ['models']);
   assert.equal(calls[5].args[calls[5].args.indexOf('--model') + 1], 'Gamma Orchestrator');
-  assert.equal(calls[5].args[calls[5].args.indexOf('--effort') + 1], 'high');
+  assert.ok(!calls[5].args.includes('--effort'), 'Orchestrator model must omit --effort');
 });
 
 test('resolveAgyModelSelection and AgyCliAdapter pass through non-catalog models verbatim and fail closed on real agy errors', async () => {
@@ -295,11 +295,20 @@ test('normalizeAgyEffort handles parenthesized suffixes, hyphenated suffixes, an
     assert.equal(out.omittedDueToModelSuffix, false);
   }
 
-  const kept = normalizeAgyEffort('  HIGH ', 'Gamma Orchestrator');
+  const kept = normalizeAgyEffort('  HIGH ', 'Gamma Model');
   assert.deepEqual(kept, {
     effort: 'high',
     modelHasEffortSuffix: false,
     omittedDueToModelSuffix: false,
+  });
+
+  const orchOmitted = normalizeAgyEffort('  HIGH ', 'Gamma Orchestrator');
+  assert.deepEqual(orchOmitted, {
+    effort: 'high',
+    modelHasEffortSuffix: false,
+    omittedDueToModelSuffix: false,
+    isOrchestratorModel: true,
+    omittedDueToOrchestrator: true,
   });
 
   // Ensure whitespace-only effort is never forwarded to stream-json CLI args.

@@ -589,9 +589,10 @@ test('Stage 3 Radar: Real cross-repo CLI smoke test (radar scan --fixture -> sta
   fs.mkdirSync(path.join(fakeCoreRoot, 'config'), { recursive: true });
   fs.mkdirSync(path.join(fakeCoreRoot, 'data', 'memory'), { recursive: true });
   fs.mkdirSync(path.join(fakeCoreRoot, 'data', 'skill-candidates'), { recursive: true });
-  fs.copyFileSync(
-    radarExamplePath,
+  // Not copyFileSync: hardened hosts' seccomp filter kills it with SIGSYS.
+  fs.writeFileSync(
     path.join(fakeCoreRoot, 'config', 'radar.example.json'),
+    fs.readFileSync(radarExamplePath),
   );
   fs.writeFileSync(
     path.join(fakeCoreRoot, 'fixture.json'),
