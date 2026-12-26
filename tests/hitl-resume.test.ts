@@ -29,6 +29,7 @@ function createTestHarness(opts: {
   const postedMessages: Array<{ channelId: string; messageId: string; payload: unknown }> = [];
   const editedMessages: Array<{ channelId: string; messageId: string; payload: DiscordMessagePayload }> = [];
   const hitlCards: Array<{ hitlId: string; runId: string }> = [];
+  const sentTexts: string[] = [];
   let nextMsgId = 1;
 
   const notifier = {
@@ -45,7 +46,8 @@ function createTestHarness(opts: {
       editedMessages.push({ channelId, messageId, payload });
       return true;
     },
-    async sendChannelMessage() {
+    async sendChannelMessage(...args: unknown[]) {
+      sentTexts.push(JSON.stringify(args));
       return true;
     },
   };
@@ -85,7 +87,7 @@ function createTestHarness(opts: {
     ...(opts.checkUsage ? { checkUsage: opts.checkUsage as never } : {}),
   });
 
-  return { store, orchestrator, taskQueue, postedMessages, editedMessages, hitlCards };
+  return { store, orchestrator, taskQueue, postedMessages, editedMessages, hitlCards, sentTexts };
 }
 
 test('HITL approve after consecutive execution errors (hitl_enqueued_errors) re-queues and completes task', async () => {
@@ -524,3 +526,78 @@ test('Startup reconciliation resolves orphaned waiting_hitl tasks while keeping 
     fs.rmSync(workdir, { recursive: true, force: true });
   }
 });
+
+for (const early of [false, true]) {
+  test(`HITL reject ${early ? 'before the reply is sent' : 'from the card'} keeps the work and shows cancelled`, async () => {
+    const workdir = fs.mkdtempSync(path.join(os.tmpdir(), 'ca-hitl-reject-'));
+    let usageCalls = 0;
+    let h!: ReturnType<typeof createTestHarness>;
+    const adapter: WorkerAdapter = {
+      name: 'agy-cli',
+      async execute() {
+        return {
+          adapter: 'agy-cli',
+          exitCode: 0,
+          durationMs: 5,
+          handoff: {
+            schemaVersion: 1,
+            source: 'agy-cli',
+            status: 'ok',
+            summary: 'git push origin main',
+            reply: 'REPLY_BODY_MARKER',
+            touchedFiles: ['.env'],
+            commands: ['git push origin main'],
+            actions: [],
+            verifyStatus: 'PASS',
+            done: true,
+          },
+        };
+      },
+    };
+    const reject = () =>
+      h.orchestrator.handleHitlDecision({
+        hitlId: h.store.listPendingHitl()[0].id,
+        action: 'reject',
+        userId: '987654321098765432',
+        username: 'owner',
+        interactionId: 'int_reject',
+        interactionToken: 'tok_reject',
+      });
+    h = createTestHarness({
+      workdir,
+      adapter,
+      checkUsage: async () => {
+        usageCalls += 1;
+        if (early && usageCalls === 2 && h.store.listPendingHitl().length > 0) await reject();
+        return { buckets: [{ bucket: 'gemini_5h', remainingPercent: 80 }] };
+      },
+    });
+
+    try {
+      h.taskQueue.start();
+      const task = h.taskQueue.enqueueFromCommand({
+        prompt: 'HIGH_RISK deploy',
+        source: 'discord:thread',
+        requestedBy: 'user_1',
+        channelId: '123456789012345678',
+        threadId: '223456789012345678',
+      });
+      await h.taskQueue.waitForIdle();
+      if (!early) await reject();
+      await h.taskQueue.waitForIdle();
+
+      assert.equal(h.store.getTask(task.id)?.status, 'failed');
+      const sent = JSON.stringify([h.sentTexts, h.postedMessages]);
+      assert.equal(sent.split('REPLY_BODY_MARKER').length - 1 >= 1, true);
+      if (!early) {
+        const lastEdit = h.editedMessages.at(-1)!.payload;
+        assert.match(String(lastEdit.embeds?.[0]?.title ?? ''), /CANCELLED/);
+        assert.match(JSON.stringify(lastEdit), /git push origin main/);
+      }
+    } finally {
+      await h.taskQueue.stop();
+      h.store.close();
+      fs.rmSync(workdir, { recursive: true, force: true });
+    }
+  });
+}

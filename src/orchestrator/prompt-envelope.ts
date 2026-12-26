@@ -38,12 +38,13 @@ export function wrapWorkerPrompt(input: WorkerPromptEnvelopeInput): string {
       ? [
           '- Plan mode (strictly read-only headless): ALWAYS prefer the `read_file` tool to inspect workspace files.',
           '- Do NOT write, edit, or delete files, and do NOT create plan or walkthrough artifact files.',
-          '- Do NOT invoke mutating, deleting, privileged, network, or secret-reading shell commands, and do NOT read internal `.git/` files directly; only use minimal read-only inspection commands (e.g. `pwd`, `ls`, `git status`, `git diff`, `git log`, `git rev-parse`, `uname`) when workspace or platform metadata cannot be obtained via `read_file`.',
+          '- Do NOT invoke mutating, deleting, privileged, network, or secret-reading shell commands, and do NOT read internal `.git/` files directly.',
+          '- Headless Bash allowlist (single, unchained commands ONLY): `pwd`, `ls`, `git ls-files`, `git status`, `git diff`, `git log`, `git show`, `git rev-parse`, `wc`, `stat`, `tree`. NEVER run `find`, `grep`, `rg`, `cat`, `head`, `tail`, `sed`, `awk`, `cd`, `git -C`, `node`, `python`, or shell chaining/pipes (`&&`, `;`, `|`, subshells) — unlisted Bash commands are denied in headless mode and immediately fail the task. Use `read_file` for file contents and single unchained `ls <dir>` or `git ls-files` calls for directory listings.',
         ]
       : [
           `- Execution mode "${allowedMode}": you MAY read/edit files and run normal dev/test/build/git-read commands inside the workspace.`,
           '- NEVER read/modify real .env files, private keys, or credentials.',
-          '- NEVER run destructive git ops (`git push`, `git merge main`, `git reset --hard`, `git clean -f`), file deletions (`rm`, `rmdir`), or privileged system commands (`sudo`, `systemctl`, `chmod`, `chown`, `apt`). If a task requires those, set `"status": "blocked"` and explain in `"reply"` so the user can approve via HITL.',
+          '- NEVER run destructive git ops (`git push`, `git merge main`, `git reset --hard`, `git clean -f`), file deletions (`rm`, `rmdir`), or privileged system commands (`sudo`, `systemctl`, `chmod`, `chown`, `apt`). If a task requires those, set `"status": "blocked"` and explain in `"reply"` so the user can approve via HITL. Exception: a single, unchained `systemctl is-active <unit>`, `systemctl is-enabled <unit>`, or `systemctl show <unit> -p <ActiveState|SubState|ActiveEnterTimestamp|NRestarts>` is allowed for status checks.',
         ];
 
   const outputRule = input.conversational

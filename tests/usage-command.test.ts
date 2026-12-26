@@ -2,8 +2,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { AgyCliAdapter } from '../src/adapters/agy-cli-adapter.ts';
+import {
+  buildHotRepoFollowupCardPayload,
+  buildTaskProgressFinishedPayload,
+  buildUsageQuotaEmbed,
+} from '../src/discord/cards.ts';
 import { SLASH_COMMAND_DEFINITIONS, SLASH_COMMAND_NAMES } from '../src/discord/commands.ts';
 import { SingleFlightTaskQueue } from '../src/orchestrator/task-queue.ts';
 import { AssistantStore } from '../src/store/sqlite-store.ts';
@@ -331,4 +337,454 @@ test('AgyCliAdapter.inspectUsage returns low/exhausted buckets without throwing 
 
   store.close();
   fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('/usage target:current without scope returns thread usage and excludes unbound runs from project rankings', async () => {
+  const tmpDir = createTempDir('the-assistant-usage-thread-');
+  const dbPath = path.join(tmpDir, 'test.db');
+  const store = new AssistantStore({ dbPath });
+  const policy = { defaultRoot: tmpDir, allowedRoots: [tmpDir] };
+  const fixedNowMs = Date.parse('2026-12-26T04:00:00.000Z');
+
+  const projA = store.upsertProject({
+    name: 'alpha',
+    workdir: tmpDir,
+    discordChannelId: '300000000000000001',
+    busyInputMode: 'queue',
+    defaultMode: 'turbo',
+    defaultTier: 'auto',
+    isolationMode: 'none',
+  });
+  store.recordProjectUsageDelta(projA.id, 'gemini-5h', 5.0, {
+    taskId: 'task-proj-a',
+    tier: 'medium',
+    model: 'gemini-carbon-medium',
+    recordedAt: new Date(fixedNowMs - 3600_000).toISOString(),
+  });
+
+  // Unbound radar thread run (project_id = '', thread_id = 'thread-radar-1')
+  const radarThreadId = 'thread-radar-1';
+  store.recordRunUsageEvent('gemini-5h', 1.25, {
+    taskId: 'task-radar-1',
+    threadId: radarThreadId,
+    tier: 'high',
+    model: 'gemini-neon-high',
+    harness: 'agy',
+    recordedAt: new Date(fixedNowMs - 1800_000).toISOString(),
+  });
+  store.recordRunUsageEvent('gemini-weekly', 0.3, {
+    taskId: 'task-radar-1',
+    threadId: radarThreadId,
+    tier: 'high',
+    model: 'gemini-neon-high',
+    harness: 'agy',
+    recordedAt: new Date(fixedNowMs - 1800_000).toISOString(),
+  });
+
+  // Unbound thread run must NOT leak into project rankings.
+  const projAnalytics = store.getProjectUsageAnalytics({ period: 'all', nowMs: fixedNowMs });
+  assert.equal(projAnalytics.totalProjects, 1);
+  assert.equal(projAnalytics.totalUsedPercent, 5.0);
+
+  // Calling /usage with target:current (no scope) in a thread returns Thread Usage, NOT Account Quota Limits.
+  const queue = new SingleFlightTaskQueue({
+    store,
+    workdirPolicy: policy,
+    nowFn: () => fixedNowMs,
+    engine: {
+      async executeTask() {
+        throw new Error('not used');
+      },
+    },
+    checkUsage: async () => ({
+      ok: true,
+      checkedBuckets: ['gemini-5h', 'gemini-weekly'],
+      buckets: [
+        { bucket: 'gemini-5h', remainingPercent: 96.5, usedPercent: 3.5, resetHint: 'in 5h', resetAtMs: null },
+        { bucket: 'gemini-weekly', remainingPercent: 22.3, usedPercent: 77.7, resetHint: 'in 1d', resetAtMs: null },
+      ],
+    }),
+  });
+
+  const threadRes = await queue.handleSlashCommand({
+    interactionId: '10',
+    interactionToken: 'tok',
+    applicationId: 'app',
+    userId: 'u1',
+    channelId: radarThreadId,
+    commandName: 'usage',
+    options: { target: 'current' },
+  });
+  assert.equal(threadRes.ephemeral, true);
+  assert.equal(threadRes.embeds?.length, 1);
+  const tText = embedText(threadRes.embeds![0]);
+  assert.match(tText, /Thread Usage/);
+  assert.doesNotMatch(tText, /Account Quota Limits/);
+  assert.match(tText, /1\.25%/);
+  assert.match(tText, /0\.30%/);
+  assert.match(tText, /96\.5%/);
+  assert.match(tText, /gemini-neon-high/);
+
+  // Explicit empty thread (registered in threads table, no runs yet) shows thread empty message instead of all projects.
+  store.upsertThread({
+    threadId: 'thread-empty-1',
+    projectId: projA.id,
+    title: 'Empty Thread',
+  });
+  const emptyThreadRes = await queue.handleSlashCommand({
+    interactionId: '11',
+    interactionToken: 'tok',
+    applicationId: 'app',
+    userId: 'u1',
+    channelId: 'thread-empty-1',
+    commandName: 'usage',
+    options: { target: 'current' },
+  });
+  assert.equal(emptyThreadRes.embeds, undefined);
+  assert.match(emptyThreadRes.content, /this thread/i);
+
+  // Task finished card and Radar v2 follow-up card render per-run usage field.
+  const finishedCard = buildTaskProgressFinishedPayload({
+    taskId: 'task_test123',
+    title: 'Sample run',
+    status: 'completed',
+    elapsedSec: 45,
+    runUsage: [
+      { bucket: 'gemini-5h', deltaPercent: 1.25, remainingPercent: 96.5 },
+      { bucket: 'gemini-weekly', deltaPercent: 0, remainingPercent: 22.3 },
+    ],
+  });
+  const finishedText = embedText(finishedCard.embeds![0]);
+  assert.match(finishedText, /Usage \(lượt này\)/);
+  assert.match(finishedText, /`gemini-5h`: \*\*1\.25%\*\* limit \(còn 96\.5%\)/);
+  assert.match(finishedText, /`gemini-weekly`: \*\*<0\.01%\*\* limit \(còn 22\.3%\)/);
+
+  const radarCard = buildHotRepoFollowupCardPayload({
+    proposalId: 'prop_abc123',
+    repoFullName: 'owner/repo',
+    repoUrl: 'https://github.com/owner/repo',
+    taskId: 'task_radar123',
+    sandboxUsed: true,
+    runUsage: [{ bucket: 'gemini-5h', deltaPercent: 0.75, remainingPercent: 97.2 }],
+  });
+  const radarText = embedText(radarCard.embeds![0]);
+  assert.match(radarText, /Usage \(lượt này\)/);
+  assert.match(radarText, /`gemini-5h`: \*\*0\.75%\*\* limit \(còn 97\.2%\)/);
+
+  // Regression: threadAnalytics without liveBuckets uses COLOR_RUNNING (0x2563eb).
+  const threadAnalytics = store.getThreadUsageAnalytics(radarThreadId, { period: 'all', nowMs: fixedNowMs });
+  const threadEmbedNoLive = buildUsageQuotaEmbed({
+    title: 'Thread Usage',
+    threadAnalytics,
+  });
+  assert.equal(threadEmbedNoLive.color, 0x2563eb);
+
+  // Regression: brand-new Discord thread discovered via notifier.getChannelInfo returns thread empty message.
+  const queueWithNotifier = new SingleFlightTaskQueue({
+    store,
+    workdirPolicy: policy,
+    nowFn: () => fixedNowMs,
+    engine: {
+      async executeTask() {
+        throw new Error('not used');
+      },
+    },
+    notifier: {
+      async notifyHitl() {
+        throw new Error('not used');
+      },
+      async getChannelInfo(channelId: string) {
+        if (channelId === 'thread-brand-new-1') {
+          return { id: channelId, name: 'Brand New Thread', parentId: projA.discordChannelId, type: 11 };
+        }
+        return null;
+      },
+    },
+  });
+  const brandNewThreadRes = await queueWithNotifier.handleSlashCommand({
+    interactionId: '12',
+    interactionToken: 'tok',
+    applicationId: 'app',
+    userId: 'u1',
+    channelId: 'thread-brand-new-1',
+    commandName: 'usage',
+    options: { target: 'current' },
+  });
+  assert.equal(brandNewThreadRes.embeds, undefined);
+  assert.match(brandNewThreadRes.content, /this thread/i);
+
+  store.close();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('AssistantStore migrates legacy project_usage_events without thread_id column', () => {
+  const tmpDir = createTempDir('the-assistant-legacy-usage-');
+  const dbPath = path.join(tmpDir, 'legacy.db');
+  let store: AssistantStore | null = null;
+  let inspectDb: DatabaseSync | null = null;
+  try {
+    const legacyDb = new DatabaseSync(dbPath);
+    legacyDb.exec(`
+      CREATE TABLE project_usage_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        project_id TEXT NOT NULL,
+        task_id TEXT,
+        run_id TEXT,
+        bucket TEXT NOT NULL,
+        used_percent_delta REAL NOT NULL DEFAULT 0,
+        tier TEXT,
+        model TEXT,
+        harness TEXT,
+        phased_split INTEGER NOT NULL DEFAULT 0,
+        duration_ms INTEGER,
+        recorded_at TEXT NOT NULL
+      );
+      INSERT INTO project_usage_events (
+        project_id, task_id, run_id, bucket, used_percent_delta, recorded_at
+      ) VALUES (
+        'proj-legacy', 'task-1', 'run-1', 'gemini-5h', 1.25, '2026-12-26T00:00:00.000Z'
+      );
+    `);
+    legacyDb.close();
+
+    store = new AssistantStore({ dbPath });
+    store.close();
+    store = null;
+
+    inspectDb = new DatabaseSync(dbPath);
+    const cols = inspectDb
+      .prepare('PRAGMA table_info(project_usage_events)')
+      .all() as Array<{ name: string }>;
+    assert.ok(cols.some((c) => c.name === 'thread_id'), 'expected thread_id column after migration');
+
+    const idx = inspectDb
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_project_usage_events_thread_time'",
+      )
+      .get() as { name: string } | undefined;
+    assert.equal(idx?.name, 'idx_project_usage_events_thread_time');
+  } finally {
+    store?.close();
+    inspectDb?.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Radar thread /usage resolves retroactive channel_id fallback, write-time Radar runs, and excludes top-level project channels', async () => {
+  const tmpDir = createTempDir('the-assistant-radar-usage-');
+  const dbPath = path.join(tmpDir, 'test.db');
+  const store = new AssistantStore({ dbPath });
+  const policy = { defaultRoot: tmpDir, allowedRoots: [tmpDir] };
+  const fixedNowMs = Date.parse('2026-12-26T06:40:00.000Z');
+  const radarThreadId = 'thread-radar-retro-1';
+  const radarLiveThreadId = 'thread-radar-live-1';
+
+  const projA = store.upsertProject({
+    name: 'alpha',
+    workdir: tmpDir,
+    discordChannelId: '400000000000000001',
+    busyInputMode: 'queue',
+    defaultMode: 'turbo',
+    defaultTier: 'auto',
+    isolationMode: 'none',
+  });
+
+  // 1) Retroactive read-time fallback: hot_repo_compare task recorded with threadId=null, channelId=radarThreadId.
+  const retroTask = store.enqueueTask({
+    prompt: 'Compare repo',
+    workdir: tmpDir,
+    mode: 'plan',
+    isolationMode: 'none',
+    source: 'hot_repo_compare',
+    requestedBy: 'discord:u1',
+    channelId: radarThreadId,
+    threadId: null,
+  });
+  store.updateTaskStatus(retroTask.id, 'completed');
+  store.recordProjectUsageDelta(projA.id, 'gemini-5h', 2.52, {
+    taskId: retroTask.id,
+    threadId: null,
+    tier: 'medium',
+    model: 'gemini-neon-medium',
+    harness: 'agy',
+    recordedAt: new Date(fixedNowMs - 5 * 60_000).toISOString(),
+  });
+  store.recordProjectUsageDelta(projA.id, 'gemini-weekly', 0.62, {
+    taskId: retroTask.id,
+    threadId: null,
+    tier: 'medium',
+    model: 'gemini-neon-medium',
+    harness: 'agy',
+    recordedAt: new Date(fixedNowMs - 5 * 60_000).toISOString(),
+  });
+
+  // 3) Negative guard: top-level project channel task (source='discord', threadId=null).
+  const topLevelTask = store.enqueueTask({
+    prompt: 'Normal project task',
+    workdir: tmpDir,
+    mode: 'plan',
+    isolationMode: 'none',
+    source: 'discord',
+    requestedBy: 'discord:u1',
+    channelId: projA.discordChannelId,
+    threadId: null,
+  });
+  store.updateTaskStatus(topLevelTask.id, 'completed');
+  store.recordProjectUsageDelta(projA.id, 'gemini-5h', 1.1, {
+    taskId: topLevelTask.id,
+    threadId: null,
+    tier: 'low',
+    model: 'gemini-hydrogen-low',
+    harness: 'agy',
+    recordedAt: new Date(fixedNowMs - 4 * 60_000).toISOString(),
+  });
+
+  let checkUsageCalls = 0;
+  const queue = new SingleFlightTaskQueue({
+    store,
+    workdirPolicy: policy,
+    nowFn: () => fixedNowMs,
+    engine: {
+      async executeTask(input) {
+        return {
+          dryRun: false,
+          runId: 'run-radar-live-1',
+          workdir: input.workdir ?? tmpDir,
+          effectiveCwd: input.workdir ?? tmpDir,
+          workerName: 'agy',
+          mode: 'plan',
+          isolation: 'none',
+          routeDecision: {
+            source: 'default',
+            driver: 'agy',
+            groupId: 'gemini',
+            resolvedModel: 'gemini-neon-medium',
+            effectiveTier: 'medium',
+          },
+          fallbackUsed: false,
+          stepOutcome: {
+            outcome: 'auto_approved',
+            summary: 'Radar sandbox report complete',
+            reply: 'Radar sandbox report complete',
+          },
+        };
+      },
+    },
+    checkUsage: async () => {
+      checkUsageCalls += 1;
+      // Call 1 = usageBefore, Call 2 = usageAfter, subsequent calls = liveReport for /usage
+      const isBefore = checkUsageCalls === 1;
+      return {
+        ok: true,
+        checkedBuckets: ['gemini-5h', 'gemini-weekly'],
+        buckets: [
+          {
+            bucket: 'gemini-5h',
+            remainingPercent: isBefore ? 68.0 : 65.5,
+            usedPercent: isBefore ? 32.0 : 34.5,
+            resetHint: 'in 4h',
+            resetAtMs: null,
+          },
+          {
+            bucket: 'gemini-weekly',
+            remainingPercent: isBefore ? 15.62 : 15.0,
+            usedPercent: isBefore ? 84.38 : 85.0,
+            resetHint: 'in 2d',
+            resetAtMs: null,
+          },
+        ],
+      };
+    },
+  });
+
+  try {
+    // Verify retroactive fallback via store and /usage.
+    const retroAnalytics = store.getThreadUsageAnalytics(radarThreadId, { period: 'all', nowMs: fixedNowMs });
+    assert.equal(retroAnalytics.bucketDetails.length, 2);
+    const retroRes = await queue.handleSlashCommand({
+      interactionId: '20',
+      interactionToken: 'tok',
+      applicationId: 'app',
+      userId: 'u1',
+      channelId: radarThreadId,
+      commandName: 'usage',
+      options: { target: 'current' },
+    });
+    assert.equal(retroRes.ephemeral, true);
+    assert.equal(retroRes.embeds?.length, 1);
+    const retroText = embedText(retroRes.embeds![0]);
+    assert.match(retroText, /Thread Usage/);
+    assert.match(retroText, /2\.52%/);
+    assert.match(retroText, /0\.62%/);
+
+    // Verify negative guard on top-level project channel.
+    const topLevelAnalytics = store.getThreadUsageAnalytics(projA.discordChannelId, { period: 'all', nowMs: fixedNowMs });
+    assert.equal(topLevelAnalytics.bucketDetails.length, 0);
+    const projRes = await queue.handleSlashCommand({
+      interactionId: '21',
+      interactionToken: 'tok',
+      applicationId: 'app',
+      userId: 'u1',
+      channelId: projA.discordChannelId,
+      commandName: 'usage',
+      options: { target: 'current' },
+    });
+    assert.equal(projRes.ephemeral, true);
+    assert.equal(projRes.embeds?.length, 1);
+    const projText = embedText(projRes.embeds![0]);
+    assert.match(projText, /Project Usage/);
+    assert.doesNotMatch(projText, /Thread Usage/);
+
+    // 2) Write-time Radar execution: hot-repo-radar with unbound workdir (projectRecord=null), threadId=null.
+    const unboundDir = createTempDir('the-assistant-radar-unbound-');
+    try {
+      checkUsageCalls = 0;
+      const liveTask = store.enqueueTask({
+        prompt: 'Analyze hot repo',
+        workdir: unboundDir,
+        mode: 'plan',
+        isolationMode: 'none',
+        source: 'hot-repo-radar',
+        requestedBy: 'discord:u1',
+        channelId: radarLiveThreadId,
+        threadId: null,
+      });
+      queue.start();
+      queue.kick();
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const cur = store.getTask(liveTask.id);
+        if (cur && (cur.status === 'completed' || cur.status === 'failed' || cur.status === 'cancelled')) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      const doneTask = store.getTask(liveTask.id);
+      assert.equal(doneTask?.status, 'completed');
+
+      const liveAnalytics = store.getThreadUsageAnalytics(radarLiveThreadId, { period: 'all', nowMs: fixedNowMs });
+      assert.equal(liveAnalytics.bucketDetails.length, 2);
+      const liveRes = await queue.handleSlashCommand({
+        interactionId: '22',
+        interactionToken: 'tok',
+        applicationId: 'app',
+        userId: 'u1',
+        channelId: radarLiveThreadId,
+        commandName: 'usage',
+        options: { target: 'current' },
+      });
+      assert.equal(liveRes.ephemeral, true);
+      assert.equal(liveRes.embeds?.length, 1);
+      const liveText = embedText(liveRes.embeds![0]);
+      assert.match(liveText, /Thread Usage/);
+      assert.match(liveText, /2\.50%/);
+      assert.match(liveText, /0\.62%/);
+    } finally {
+      fs.rmSync(unboundDir, { recursive: true, force: true });
+    }
+  } finally {
+    queue.stop();
+    store.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

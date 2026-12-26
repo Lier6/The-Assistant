@@ -44,7 +44,8 @@ Rather than acting as a stateless command runner, **the Assistant + the Core** f
 - **Initial remote setup overhead:** Full remote operation requires creating a Discord bot/guild, setting allowlisted user IDs, hardening a systemd service + env file (and deploying node agents/tokens if enabling Fleet).
 - **Single-operator / small-team focus:** Built around local SQLite and a single-flight queue per project (with read-only `/fleet` health monitoring for personal nodes) — not multi-tenant SaaS or visual no-code workflows.
 - **Memory still benefits from periodic curation:** While `project:<slug>` scoping, Dual-Memory separation, and temporal decay curb cross-project noise, keeping recall sharp still relies on periodic `archive` / `supersede` / `promote` maintenance and keeping personal `MEMORY.md` concise within its 2200-char cap.
-- **Claude usage not tracked:** `/usage` accounting covers `agy` quota; Claude CLI token/cost is not recorded yet.
+- **Claude usage is reported separately:** tokens and estimated cost come from what the Claude CLI reports and are not part of the `agy` quota percentage.
+- **Automatic tier selection is heuristic:** **the Core** classifies with EN/VI regexes (decomposed NFD Vietnamese and short debugging requests are handled), so unusual phrasing can still pick the wrong tier; force it with `/tier` or the `tier` option of `/run` when it matters. Requires a **the Core** version that includes these improvements.
 
 ## 3-Layer Architecture
 
@@ -65,12 +66,20 @@ flowchart LR
 - **`src/policy/`** — Fail-closed Policy Gate classifying risk:
   - `LOW`: auto-approved (`AUTO_APPROVE`).
   - `HIGH`: pauses for Discord HITL (`HITL_REQUIRED`) when touching `.env`/secrets (except `*.env.example`/`sample`/`template`), `git push`/`merge main`/`reset --hard`, deletions, system commands (`sudo`, `systemctl`, `chmod`, `apt`, ...), malformed/missing handoff JSON, reviewer rejection, or `consecutive_errors >= 2` (default; `THE_ASSISTANT_MAX_CONSECUTIVE_ERRORS`, minimum 2).
+  - Exceptions: a single unchained `systemctl is-active` / `is-enabled` / `show -p <state>` check, and read-only inspection commands that merely mention those words, do not require approval. Exactly one `rm -rf` on an explicit path under `/tmp/agy-*` is auto-approved (checked on the command string only).
+  - `verifyStatus=FAIL` or `status=blocked` alone does **not** raise a HITL card; the reply carries a warning instead, so read it before using the result.
 - **`src/adapters/`** — `WorkerAdapter` interface + fail-closed `parseHandoffJson`:
   - `CoreCliAdapter`: invokes **the Core** solely through CLI `--json`.
   - `AgyCliAdapter`: headless `agy` CLI wrapper (`stream-json` NDJSON or `acp` JSON-RPC).
   - Opt-in `ClaudeCodeCliAdapter` (`claude -p --output-format stream-json --verbose`) and `CodexCliAdapter` (`codex exec --json ... -`) supporting BYO subscriptions/API keys; fail-closed (`NOT_IMPLEMENTED`) until `CLAUDE_CLI_ENABLED=true` / `CODEX_CLI_ENABLED=true`.
 - **`src/discord/`** — Outbound-only Discord Gateway WebSocket (`WebSocket` native, no open inbound ports), bilingual EN/VI slash command localizations, ephemeral ACKs for read-only views, rich Embed cards (`/help`, `/model`, `/usage`, `/kanban`, live task progress with `Load Tier`, `Model / CLI`, and `Load Split Phases`), HITL cards (`Approve` / `Reject` / `Pause`), and strict `DISCORD_ALLOWED_USER_IDS` allowlist enforcement.
 - **`src/orchestrator/`** — Single-flight task queue, 3-stage load routing + quota-family failover + 2-phase `Architect -> Worker` load splitter, worktree manager (shared thread handoff or per-CLI parallel worktrees), non-blocking skill proposal pipeline, hot-repo radar coordinator, and `Worker -> Reviewer -> Policy Gate -> HITL / Auto-Approve` loop.
+
+## Claude CLI & Thread History
+
+- With edits allowed, an Opus route only writes the blueprint in plan mode and delegates implementation to Sonnet or Haiku (not when `strict` or `split:single` is pinned).
+- When `agy` runs out of quota and Claude is enabled, failover goes to the Claude CLI.
+- Tasks in a Discord thread receive earlier turns (up to 8 turns / 8000 characters) as untrusted data, so context survives a CLI or session switch. This adds tokens to each turn.
 
 ## CLI & Discord Slash Commands
 
@@ -89,7 +98,7 @@ node bin/the-assistant.ts smoke-hitl --timeout 60
 - `/tier [tier] [split]` — inspect or update the routing load tier (`auto|fast|low|medium|high`) and load-splitting strategy (`auto|single|phased`).
 - `/run prompt [workdir] [isolation] [harness] [tier] [split]` — queue a plan task on the single-flight SQLite queue (supports `harness:all` with `isolation:worktree` plus per-run tier/split overrides).
 - `/status` — inspect daemon state (`RUNNING`/`PAUSED`), active task, queue depth, open HITL cards, cooldowns, and project mode/tier/model (ephemeral).
-- `/usage [scope:limit|project] [period:all|7d|24h] [target:current|all]` — inspect live quota bars with `<t:unix:R>` reset countdowns, or detailed per-project `%` share, bucket, tier, model, and phased-split breakdowns across 24h/7d/all-time windows (ephemeral).
+- `/usage [scope:limit|project] [period:all|7d|24h] [target:current|all]` — inspect live quota bars with `<t:unix:R>` reset countdowns, or detailed per-project `%` share, bucket, tier, model, and phased-split breakdowns across 24h/7d/all-time windows (ephemeral). Inside a thread it also shows that thread's own usage; `scope:limit` includes Claude plan limits when the Claude CLI is enabled.
 - `/pause` / `/resume` — pause or resume pulling new tasks from the queue.
 - `/bind name workdir [busy_mode] [mode] [harness] [tier]` — bind a Discord channel to a workspace (`default_mode=turbo`, Policy Gate + HITL remain active).
 - `/mode <turbo|accept-edits|plan> [isolation] [harness] [split]` — change execution mode, isolation default, preferred CLI, or load-splitting strategy for the current channel/thread.

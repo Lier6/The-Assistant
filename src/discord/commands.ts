@@ -1016,12 +1016,12 @@ export const SLASH_COMMAND_DEFINITIONS: readonly DiscordSlashCommandDefinition[]
       },
       {
         name: 'target',
-        description: 'Compare all projects or focus this channel project (default: current).',
-        description_localizations: { vi: 'Xem project của kênh này hoặc so sánh tất cả project.' },
+        description: 'Compare all projects or focus this thread/channel (default: current).',
+        description_localizations: { vi: 'Xem thread/project hiện tại hoặc so sánh tất cả project.' },
         type: 3,
         required: false,
         choices: [
-          { name: 'current — This channel project (or all if unbound)', name_localizations: { vi: 'current — Project của kênh này (tất cả nếu chưa bind)' }, value: 'current' },
+          { name: 'current — This thread or channel project (all if unbound)', name_localizations: { vi: 'current — Thread/project hiện tại (tất cả nếu chưa bind)' }, value: 'current' },
           { name: 'all — Compare all projects side-by-side', name_localizations: { vi: 'all — So sánh tỷ trọng tất cả project' }, value: 'all' },
         ],
       },

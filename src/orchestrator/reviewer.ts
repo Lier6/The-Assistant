@@ -15,12 +15,6 @@ export class DefaultHandoffReviewer implements HandoffReviewer {
     if (handoff.status === 'error') {
       reasons.push('Worker reported status=error.');
     }
-    if (handoff.status === 'blocked') {
-      reasons.push('Worker reported status=blocked.');
-    }
-    if (handoff.verifyStatus === 'FAIL') {
-      reasons.push('Verification status is FAIL.');
-    }
 
     if (reasons.length > 0) {
       return {

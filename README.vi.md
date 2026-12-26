@@ -44,7 +44,8 @@ Thay vì chỉ là công cụ chạy lệnh không trạng thái, bộ đôi **t
 - **Tốn công thiết lập ban đầu cho chế độ từ xa:** Cần tạo bot/guild Discord, cấu hình allowlist user ID, harden systemd + file env (và cài thêm agent/token trên từng máy nếu bật Fleet).
 - **Tối ưu cho 1 người / nhóm nhỏ tự vận hành:** Dựa trên SQLite cục bộ và hàng đợi single-flight theo dự án (hỗ trợ giám sát cụm máy cá nhân chỉ-đọc qua `/fleet`) — không hướng tới SaaS đa người thuê hay workflow no-code kéo thả.
 - **Bộ nhớ vẫn cần kỷ luật bảo trì:** Dù `scope` theo project, Dual-Memory và temporal decay đã giảm đáng kể nhiễu xuyên dự án, vẫn cần định kỳ `archive`/`supersede`/`promote` bài học và giữ `MEMORY.md` gọn trong trần 2200 ký tự.
-- **Chưa theo dõi usage Claude:** `/usage` chỉ tính quota `agy`; token/chi phí Claude CLI chưa được ghi lại.
+- **Usage Claude được ghi riêng:** token và chi phí ước tính lấy theo số Claude CLI báo về, không tính vào % quota `agy`.
+- **Chọn bậc tải tự động là heuristic:** **the Core** phân loại bằng regex EN/VI (đã xử lý tiếng Việt dạng NFD và các yêu cầu gỡ lỗi ngắn), nên cách diễn đạt lạ vẫn có thể bị chọn sai; khi quan trọng hãy ép bằng `/tier` hoặc tùy chọn `tier` của `/run`. Cần bản **the Core** có các cải tiến này.
 
 ## Kiến trúc 3 lớp
 
@@ -65,12 +66,20 @@ flowchart LR
 - **`src/policy/`** — Policy Gate fail-closed phân loại rủi ro:
   - `LOW`: tự duyệt (`AUTO_APPROVE`).
   - `HIGH`: dừng chờ Discord HITL (`HITL_REQUIRED`) khi chạm `.env`/secret (trừ `*.env.example`/`sample`/`template`), `git push`/`merge main`/`reset --hard`, xóa file, lệnh hệ thống (`sudo`, `systemctl`, `chmod`, `apt`, ...), handoff thiếu/lỗi JSON, reviewer reject hoặc `consecutive_errors >= 2` (mặc định; `THE_ASSISTANT_MAX_CONSECUTIVE_ERRORS`, tối thiểu 2).
+  - Ngoại lệ: lệnh kiểm tra chạy đơn lẻ `systemctl is-active` / `is-enabled` / `show -p <trạng thái>`, và lệnh chỉ đọc chỉ nhắc tới các từ này, không cần duyệt. Đúng một lệnh `rm -rf` trên đường dẫn tường minh dưới `/tmp/agy-*` được tự duyệt (chỉ kiểm tra chuỗi lệnh).
+  - Riêng `verifyStatus=FAIL` hoặc `status=blocked` **không** tạo thẻ HITL; câu trả lời được gắn cảnh báo, hãy đọc trước khi dùng kết quả.
 - **`src/adapters/`** — Giao diện `WorkerAdapter` + `parseHandoffJson` fail-closed:
   - `CoreCliAdapter`: gọi **the Core** qua CLI `--json`.
   - `AgyCliAdapter`: wrapper cho `agy` CLI headless (`stream-json` NDJSON hoặc `acp` JSON-RPC).
   - Opt-in `ClaudeCodeCliAdapter` (`claude -p --output-format stream-json --verbose`) và `CodexCliAdapter` (`codex exec --json ... -`) hỗ trợ BYO subscription/API key; mặc định fail-closed (`NOT_IMPLEMENTED`) khi chưa bật `CLAUDE_CLI_ENABLED=true` / `CODEX_CLI_ENABLED=true`.
 - **`src/discord/`** — Discord Gateway WebSocket outbound-only (`WebSocket` native, không mở port public), lệnh Slash song ngữ EN/VI, phản hồi riêng tư (ephemeral ACK) cho lệnh tra cứu chỉ-đọc, thẻ Embed trực quan (`/help`, `/model`, `/usage`, `/kanban`, tiến độ live kèm `Load Tier`, `Model / CLI`, `Load Split Phases`), thẻ HITL (`Approve` / `Reject` / `Pause`) và khóa cứng allowlist `DISCORD_ALLOWED_USER_IDS`.
 - **`src/orchestrator/`** — Hàng đợi single-flight, điều phối phân bậc tải + dự phòng họ quota + chia 2 pha `Architect -> Worker`, quản lý worktree (dùng chung theo thread hoặc tách riêng theo từng CLI), luồng đề xuất skill non-blocking, điều phối Hot-Repo Radar và vòng lặp `Worker -> Reviewer -> Policy Gate -> HITL / Auto-Approve`.
+
+## Claude CLI & lịch sử thread
+
+- Khi được phép sửa, route Opus chỉ lập blueprint ở chế độ plan rồi giao Sonnet hoặc Haiku thi công (không áp dụng khi ghim `strict` hoặc `split:single`).
+- Khi `agy` hết quota và Claude đang bật, failover chuyển sang Claude CLI.
+- Task trong thread Discord được kèm các lượt trước (tối đa 8 lượt / 8000 ký tự) dưới dạng dữ liệu không tin cậy, nên đổi CLI hay phiên mới không mất ngữ cảnh. Mỗi lượt tốn thêm token.
 
 ## Lệnh CLI & Discord Slash Commands
 
@@ -89,7 +98,7 @@ node bin/the-assistant.ts smoke-hitl --timeout 60
 - `/tier [tier] [split]` — xem hoặc đổi bậc tải định tuyến (`auto|fast|low|medium|high`) và chiến lược chia bậc tải (`auto|single|phased`).
 - `/run prompt [workdir] [isolation] [harness] [tier] [split]` — xếp hàng task plan vào hàng đợi SQLite single-flight (hỗ trợ `harness:all` kèm `isolation:worktree`, tùy chọn bậc tải & chia pha).
 - `/status` — xem trạng thái daemon (`RUNNING`/`PAUSED`), task đang chạy, hàng chờ, HITL đang mở, cooldown và mode/tier/model của project (ephemeral).
-- `/usage [scope:limit|project] [period:all|7d|24h] [target:current|all]` — xem thanh quota trực quan kèm đếm ngược `<t:unix:R>`, hoặc phân tích chi tiết tỷ trọng `%` theo từng project, bucket, tier, model và chia pha trong cửa sổ 24h/7d/toàn thời gian (ephemeral).
+- `/usage [scope:limit|project] [period:all|7d|24h] [target:current|all]` — xem thanh quota trực quan kèm đếm ngược `<t:unix:R>`, hoặc phân tích chi tiết tỷ trọng `%` theo từng project, bucket, tier, model và chia pha trong cửa sổ 24h/7d/toàn thời gian (ephemeral). Trong thread còn hiện usage của riêng thread đó; `scope:limit` gồm cả hạn mức gói Claude khi đã bật Claude CLI.
 - `/pause` / `/resume` — tạm dừng hoặc tiếp tục lấy task mới từ hàng đợi.
 - `/bind name workdir [busy_mode] [mode] [harness] [tier]` — gắn kênh Discord với workspace (`default_mode=turbo`, vẫn giữ Policy Gate + HITL).
 - `/mode <turbo|accept-edits|plan> [isolation] [harness] [split]` — đổi chế độ thực thi, cô lập mặc định, CLI ưu tiên hoặc chiến lược chia bậc tải của kênh/thread.
