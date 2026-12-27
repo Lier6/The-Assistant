@@ -46,9 +46,9 @@ Hãy thiết lập sẵn the-core và the-assistant trong ~/apps giúp mình:
 3. Copy `the-core/config/routing.preset.agy-claude.example.json` sang `the-core/config/routing.local.json`. Đối chiếu tên model với `agy models` và chỉ sửa nếu tài khoản của mình dùng tên khác. Chỉ đổi `claude-opus` / `claude-sonnet` từ `"disabled": true` sang `false` nếu mình dùng Claude CLI.
 4. Chạy `node bin/the-core.ts memory rebuild --json`, `node bin/the-core.ts selfcheck --strict --json`, và `npm test` trong `the-core`.
 5. Chạy `npm test` trong `the-assistant`.
-6. Tạo `~/.config/the-assistant/the-assistant.env` (chmod 600, ngoài git) từ `the-assistant/.env.example`, điền sẵn đường dẫn thực tế cho `THE_CORE_ENTRY`, `THE_CORE_ROOT`, `THE_ASSISTANT_DB_PATH` (`~/.local/share/the-assistant/the-assistant.sqlite`), `THE_ASSISTANT_LOG_DIR` (`~/.local/share/the-assistant/logs`), và `THE_ASSISTANT_WORKDIR` (`~/workspaces`). Để trống/placeholder cho `DISCORD_BOT_TOKEN` và 3 mã ID Discord để mình tự dán.
+6. Tạo `~/.config/the-assistant/the-assistant.env` (chmod 600, ngoài git) từ `the-assistant/.env.example`, điền sẵn đường dẫn thực tế cho `THE_CORE_ENTRY`, `THE_CORE_ROOT`, `THE_ASSISTANT_DB_PATH` (`~/.local/share/the-assistant/the-assistant.sqlite`), `THE_ASSISTANT_LOG_DIR` (`~/.local/share/the-assistant/logs`), và `THE_ASSISTANT_WORKDIR` (`~/workspaces`). Dùng đường dẫn tuyệt đối (file env không tự mở rộng `~`). Để trống/placeholder cho `DISCORD_BOT_TOKEN` và 4 mã ID Discord để mình tự dán.
 7. Tuyệt đối không đọc, in hay sửa file `.env` thật, khóa riêng hay token sẵn có; không chạy `sudo`.
-8. Tóm tắt kết quả test và liệt kê đúng 4 giá trị Discord mình cần điền.
+8. Tóm tắt kết quả test và liệt kê đúng 5 giá trị Discord mình cần điền.
 ```
 
 <details>
@@ -68,11 +68,21 @@ cp .env.example ~/.config/the-assistant/the-assistant.env
 chmod 600 ~/.config/the-assistant/the-assistant.env
 ```
 
+Sau đó sửa 5 dòng này trong file (mẫu đang trỏ vào `/opt` và `/var/lib`). Ghi đường dẫn tuyệt đối đầy đủ vì `~` và `$HOME` không được mở rộng; thay `<HOME>` bằng kết quả `echo $HOME`:
+
+```ini
+THE_CORE_ENTRY=<HOME>/apps/the-core/bin/the-core.ts
+THE_CORE_ROOT=<HOME>/apps/the-core
+THE_ASSISTANT_DB_PATH=<HOME>/.local/share/the-assistant/the-assistant.sqlite
+THE_ASSISTANT_LOG_DIR=<HOME>/.local/share/the-assistant/logs
+THE_ASSISTANT_WORKDIR=<HOME>/workspaces
+```
+
 </details>
 
 ---
 
-## Bước 3 — Tạo bot Discord và dán 4 giá trị
+## Bước 3 — Tạo bot Discord và dán 5 giá trị
 
 ![4 bước tạo bot Discord và lấy ID](./images/discord-bot-setup.svg)
 
@@ -89,7 +99,7 @@ chmod 600 ~/.config/the-assistant/the-assistant.env
    - Icon server -> `DISCORD_GUILD_ID`
    - Một kênh chat -> `DISCORD_CHANNEL_ID`
    - Avatar của bạn -> `DISCORD_ALLOWED_USER_IDS`
-6. Dán 4 giá trị này vào `~/.config/the-assistant/the-assistant.env` (hoặc `/etc/the-assistant/the-assistant.env` sau Bước 5).
+6. Dán đủ 5 giá trị (1 token + 4 ID) vào `~/.config/the-assistant/the-assistant.env` (hoặc `/etc/the-assistant/the-assistant.env` sau Bước 5).
 
 > **Adapter tùy chọn:** `CLAUDE_CLI_ENABLED` và `CODEX_CLI_ENABLED` mặc định tắt. Nếu dùng gói thuê bao Claude Pro/Max, **không** đặt `ANTHROPIC_API_KEY` (key sẽ ghi đè OAuth và tính phí theo token).
 

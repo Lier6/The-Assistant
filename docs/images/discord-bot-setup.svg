@@ -30,7 +30,7 @@
   <text x="78" y="206" class="txt">2. On General Information, copy <tspan class="mono">Application ID</tspan>.</text>
   <text x="78" y="230" class="txt">3. Open the <tspan font-weight="700" fill="#f0f6fc">Bot</tspan> tab -&gt; click <tspan font-weight="700" fill="#f0f6fc">Reset Token</tspan> -&gt; copy token.</text>
   <text x="78" y="256" class="warn">Keep this token secret! Save it for DISCORD_BOT_TOKEN.</text>
-  <text x="78" y="276" class="muted">You do NOT need Message Content Intent for slash commands.</text>
+  <text x="78" y="276" class="muted">Also enable Message Content Intent on the Bot tab (required).</text>
 
   <!-- Panel 2 -->
   <rect class="panel" x="565" y="100" width="495" height="210" rx="14" />

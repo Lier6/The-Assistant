@@ -46,7 +46,7 @@ Set up my local the-core and the-assistant repos inside ~/apps:
 3. Copy `the-core/config/routing.preset.agy-claude.example.json` to `the-core/config/routing.local.json`. Check the model names against `agy models` and adjust only if my account uses different names. Only change `claude-opus` / `claude-sonnet` from `"disabled": true` to `false` if I use Claude CLI.
 4. Run `node bin/the-core.ts memory rebuild --json`, `node bin/the-core.ts selfcheck --strict --json`, and `npm test` inside `the-core`.
 5. Run `npm test` inside `the-assistant`.
-6. Create `~/.config/the-assistant/the-assistant.env` (mode 600, outside git) from `the-assistant/.env.example` with my actual paths for `THE_CORE_ENTRY`, `THE_CORE_ROOT`, `THE_ASSISTANT_DB_PATH` (`~/.local/share/the-assistant/the-assistant.sqlite`), `THE_ASSISTANT_LOG_DIR` (`~/.local/share/the-assistant/logs`), and `THE_ASSISTANT_WORKDIR` (`~/workspaces`). Leave `DISCORD_BOT_TOKEN` and the 3 Discord IDs as placeholders for me to fill in.
+6. Create `~/.config/the-assistant/the-assistant.env` (mode 600, outside git) from `the-assistant/.env.example` with my actual paths for `THE_CORE_ENTRY`, `THE_CORE_ROOT`, `THE_ASSISTANT_DB_PATH` (`~/.local/share/the-assistant/the-assistant.sqlite`), `THE_ASSISTANT_LOG_DIR` (`~/.local/share/the-assistant/logs`), and `THE_ASSISTANT_WORKDIR` (`~/workspaces`). Use absolute paths (`~` is not expanded inside env files). Leave `DISCORD_BOT_TOKEN` and the 4 Discord IDs as placeholders for me to fill in.
 7. Never read, print, or modify any existing real `.env` files, keys, or tokens, and do not run `sudo`.
 8. Summarize what passed and list the exact Discord values I still need to paste.
 ```
@@ -68,11 +68,21 @@ cp .env.example ~/.config/the-assistant/the-assistant.env
 chmod 600 ~/.config/the-assistant/the-assistant.env
 ```
 
+Then edit these 5 lines in that file (the template points at `/opt` and `/var/lib`). Write full absolute paths, because `~` and `$HOME` are not expanded; replace `<HOME>` with the output of `echo $HOME`:
+
+```ini
+THE_CORE_ENTRY=<HOME>/apps/the-core/bin/the-core.ts
+THE_CORE_ROOT=<HOME>/apps/the-core
+THE_ASSISTANT_DB_PATH=<HOME>/.local/share/the-assistant/the-assistant.sqlite
+THE_ASSISTANT_LOG_DIR=<HOME>/.local/share/the-assistant/logs
+THE_ASSISTANT_WORKDIR=<HOME>/workspaces
+```
+
 </details>
 
 ---
 
-## Step 3 — Create Your Discord Bot & Paste 4 Values
+## Step 3 — Create Your Discord Bot & Paste 5 Values
 
 ![4-step visual guide to creating a Discord Bot](./images/discord-bot-setup.svg)
 
@@ -89,7 +99,7 @@ This is the only browser step (~3 minutes):
    - Server icon -> `DISCORD_GUILD_ID`
    - A text channel -> `DISCORD_CHANNEL_ID`
    - Your own avatar -> `DISCORD_ALLOWED_USER_IDS`
-6. Paste those values into `~/.config/the-assistant/the-assistant.env` (or `/etc/the-assistant/the-assistant.env` after running Step 5).
+6. Paste all 5 values (1 token + 4 IDs) into `~/.config/the-assistant/the-assistant.env` (or `/etc/the-assistant/the-assistant.env` after running Step 5).
 
 > **Optional adapters:** Leave `CLAUDE_CLI_ENABLED` / `CODEX_CLI_ENABLED` commented out until needed. If using a Claude Pro/Max subscription, do **not** set `ANTHROPIC_API_KEY` (it overrides OAuth and bills pay-per-token).
 

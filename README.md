@@ -4,7 +4,9 @@
 
 **Your private Discord remote control for AI coding helpers** — run it on your own computer, homelab, or small server with **zero extra packages** (`0` npm dependencies, Node.js 24+).
 
-> **Understand it in 30 seconds:** Imagine texting your own private Discord channel from your phone: *"Fix this bug"*, *"Check why the server restarted"*, or *"Summarize this project"*. **the Assistant** receives the message, asks **the Core** to pick the right AI model and remember past lessons, runs your AI CLI inside an approved folder, and **always pauses to ask your permission with Approve / Reject buttons** before doing anything risky.
+> **Understand it in 30 seconds:** Imagine texting your own private Discord channel from your phone: *"Fix this bug"*, *"Check why the server restarted"*, or *"Summarize this project"*. **the Assistant** receives the message, asks **the Core** to pick the right AI model and remember past lessons, and runs your AI CLI inside an approved folder. When a result looks risky, it **stops and asks you with Approve / Reject buttons**.
+
+> **Know the limit of that safety net:** new projects start in `plan` (read-only). The safety gate reviews what the AI reports **after** a run, so in `turbo` it cannot stop a command before it executes.
 
 ![How the Assistant and the Core work together](./docs/images/architecture.svg)
 
@@ -13,7 +15,7 @@
 ## What It Helps You Do
 
 - **Control your coding projects from your phone:** Send tasks in Discord threads, watch live progress cards, and stop or adjust work anytime — no messy terminal needed for daily use.
-- **Keep risky actions safe:** Deleting files, pushing code, touching password (`.env`) files, or running admin commands automatically stop and wait for you to tap **Approve**, **Reject**, or **Pause**.
+- **Flag risky actions:** When a run involves deleting files, pushing code, password (`.env`) files, or admin commands, the follow-up waits for you to tap **Approve**, **Reject**, or **Pause**.
 - **Save AI quota without thinking about it:** Paired with **the Core**, easy questions go to fast/light models, hard tasks go to strong models (or split into *plan first -> build second*), and if one model hits its limit, it switches automatically.
 - **Remember what worked before:** Personal notes stay separate from technical project lessons, so the setup gets more helpful over time without mixing up projects.
 - **Built-in Discord UX rules (`config/SOUL.example.md`):** Ships ready with mobile-friendly command-block splitting (`---------` separators), automatic image attachment via absolute paths, and a 1-line Context & Quota Guard reminder at the end of every reply.
@@ -25,7 +27,7 @@
 ### What You'll Love (Pros)
 - **Lightweight and easy to trust:** Built with plain Node.js 24 and **0 third-party npm packages** — uses very little memory and has no hidden framework bloat.
 - **No public internet ports needed:** It reaches *out* to Discord instead of exposing your computer to the internet. Even your home Wi-Fi or a mini PC works safely.
-- **You stay in the driver's seat:** Only your Discord User ID is allowed to control it, and every high-risk step pauses for a manual button tap.
+- **You stay in the driver's seat:** Only your Discord User ID is allowed to control it, and high-risk results wait for a manual button tap (see the limit above).
 - **Gets smarter over time:** Saves verified lessons, proposes reusable skill guides for you to approve, and remembers personal preferences separately from code lessons.
 - **Works with the AI tools you already have:** Uses `agy` by default, with optional support for `claude` and `codex` using your own accounts or API keys.
 - **Cleanly separated from `the Core`:** **the Core** works by itself if you never want Discord; **the Assistant** talks to it cleanly via CLI JSON.
@@ -47,26 +49,20 @@ Start with the illustrated guide:
 - **English:** [`docs/SETUP.md`](./docs/SETUP.md)
 - **Tiếng Việt:** [`docs/SETUP.vi.md`](./docs/SETUP.vi.md)
 
-The fast 3-step flow:
+The short flow:
 1. Clone both repos into `~/apps` (your normal user folder — never `/opt`, zero `sudo git clone`).
 2. Paste **one prompt** into your existing AI CLI (`agy`, `claude`, or `codex`) to copy the curated routing preset (`the-core/config/routing.preset.agy-claude.example.json`), create `.env`, and run tests.
-3. For 24/7 Linux `systemd` deployment, run **one single command**: `sudo bash ~/apps/the-assistant/deploy/install-linux.sh` (handles staging tests, backup, `/opt` runtime copies, `systemd`, and automatic rollback).
+3. Create the Discord bot, paste its 5 values into the env file, and do a quick test run.
+4. For 24/7 Linux `systemd` deployment, run **one single command**: `sudo bash ~/apps/the-assistant/deploy/install-linux.sh` (handles staging tests, backup, `/opt` runtime copies, `systemd`, and automatic rollback).
    Before using it: enable **Message Content Intent**, sign in `agy` for the `the-assistant` service user (see [SETUP](docs/SETUP.md)), and note that new projects start in read-only `plan`. In `turbo` the safety gate reviews results only **after** the run. Set `THE_ASSISTANT_DEFAULT_MODE` to change the mode for new projects; a bad token or missing intent stops the service (exit `78`).
 
 ---
 
 ## Curated Routing Preset & Auto Version Matching
 
-Copy `the-core/config/routing.preset.agy-claude.example.json` straight to `the-core/config/routing.local.json` (`claude-*` groups start `disabled: true` — flip to `false` when `CLAUDE_CLI_ENABLED=true`):
+Copy `the-core/config/routing.preset.agy-claude.example.json` to `the-core/config/routing.local.json` (`claude-*` groups start `disabled: true`; set `false` when `CLAUDE_CLI_ENABLED=true`). The tier table lives in [the Core README](https://github.com/Lier6/The-Core#curated-routing-preset-configroutingpresetagy-claudeexamplejson).
 
-| Tier | Primary -> Fallback Order | Typical Role |
-| --- | --- | --- |
-| `high` | `neon-coding` → `orchestrator-neon` → `claude-opus` *(opt-in)* → `carbon-deep` → `orchestrator-carbon` → `claude-sonnet` *(opt-in)* | Single-repo coding/architecture (`neon-coding`), `deep_audit` (`claude-opus`), `system_architect` (`carbon-deep` / `orchestrator-carbon`) |
-| `medium` | `orchestrator-neon` → `claude-sonnet` *(opt-in)* → `neon-coding` → `light-ops` | Multi-file feature work & tests |
-| `low` | `light-ops` (`gemini-helium-medium`) → `claude-sonnet` *(opt-in)* → `fast-triage` | Targeted edits, ops checks, config tweaks |
-| `fast` | `fast-triage` (`gemini-helium-low`) → `light-ops` → `claude-sonnet` *(opt-in, delegated Haiku only)* | Triage, log compression, quick lookups |
-
-> **Auto version matching:** Once family names are in `config/routing.local.json`, **the Assistant** (`src/adapters/agy-model-resolver.ts`) automatically matches future version bumps from `agy models` across releases, and Claude short aliases (`opus`/`sonnet`/`haiku`) track the latest release automatically.
+> **Auto version matching:** Once family names are in `config/routing.local.json`, **the Assistant** (`src/adapters/agy-model-resolver.ts`) automatically matches future version bumps from `agy models`, and Claude short aliases (`opus`/`sonnet`/`haiku`) track the latest release.
 
 ---
 
@@ -127,9 +123,11 @@ Inside any project-bound channel or thread, you can type plain English or Vietna
   - `src/policy/` — Fail-closed Safety Gate (`AUTO_APPROVE` vs `HITL_REQUIRED` for secrets, destructive git, deletions, privileged commands, repeated errors, or invalid handoffs). Single read-only `systemctl is-active|is-enabled|show` checks and one literal `/tmp/agy-*` cleanup do not trigger approval cards.
   - `src/adapters/` — `CoreCliAdapter`, `AgyCliAdapter` (`stream-json` / `acp`), plus opt-in `ClaudeCodeCliAdapter` and `CodexCliAdapter`.
   - `src/discord/` — Outbound-only Discord Gateway WebSocket, bilingual EN/VI slash commands, mobile-friendly command message splitting, Embed cards, and strict `DISCORD_ALLOWED_USER_IDS` allowlist.
+  - `src/context/` — Prompt context, personal memory and user profile, skill installation and impact tracking.
+  - `src/fleet/` — Optional read-only health monitor for your Tailscale machines.
   - `src/orchestrator/` — Single-flight queue, 0-token NL intent router (`nl-intent.ts`), 3-stage load routing + quota failover + 2-phase `Architect -> Worker` splitting, worktree manager, skill proposals, and Hot-Repo Radar.
 - **Claude & Thread History:** When edits are allowed, Opus plans first and delegates edits to Sonnet/Haiku (unless `strict` or `split:single` is pinned). Thread turns carry recent history (up to 8 turns / 8000 chars) as untrusted data across CLI switches.
-- **Verification:** `npm test` (231 native `node:test` tests).
+- **Verification:** `npm test` (native `node:test`).
 
 ## License
 
