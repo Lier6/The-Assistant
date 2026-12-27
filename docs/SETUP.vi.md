@@ -35,7 +35,7 @@ git clone https://github.com/Lier6/The-Assistant.git the-assistant
 
 ![Preset phân loại sẵn và cơ chế tự khớp version model](./images/model-mapping.svg)
 
-`the-core` là lõi JSON offline thuần túy (không tự gọi `agy models`). Thay vì tự sửa từng tên mẫu, bạn dùng thẳng preset phân loại sẵn `config/routing.preset.agy-claude.example.json` (`neon-coding`, `orchestrator-neon`, `carbon-deep`, `orchestrator-carbon`, `light-ops`, `fast-triage`, kèm tùy chọn `claude-opus`/`claude-sonnet`). Khi có tên họ model trong `config/routing.local.json`, **the Assistant** tự khớp version mới từ `agy models` qua từng đợt cập nhật (alias `opus`/`sonnet`/`haiku` cũng tự theo bản mới).
+Dùng thẳng preset phân loại sẵn `config/routing.preset.agy-claude.example.json` thay vì tự sửa từng tên mẫu.
 
 Vì bạn đã có sẵn AI CLI (`agy`, `claude`, hoặc `codex`), chỉ cần mở AI trong thư mục `~/apps` và dán đúng 1 prompt này:
 
@@ -43,10 +43,10 @@ Vì bạn đã có sẵn AI CLI (`agy`, `claude`, hoặc `codex`), chỉ cần m
 Hãy thiết lập sẵn the-core và the-assistant trong ~/apps giúp mình:
 1. Kiểm tra node -v (>= 24) và git --version.
 2. Chạy `agy models` (và kiểm tra xem máy có cài `claude` / `codex` không).
-3. Copy `the-core/config/routing.preset.agy-claude.example.json` sang `the-core/config/routing.local.json`. Đối chiếu tên model với `agy models` và chỉ sửa nếu tài khoản của mình dùng tên khác. Chỉ đổi `claude-opus` / `claude-sonnet` từ `"disabled": true` sang `false` nếu mình dùng Claude CLI.
+3. Nếu chưa có `the-core/config/routing.local.json` thì copy `the-core/config/routing.preset.agy-claude.example.json` sang đó (không ghi đè file đã có). Đối chiếu tên model với `agy models` và chỉ sửa nếu tài khoản của mình dùng tên khác. Chỉ đổi `claude-opus` / `claude-sonnet` từ `"disabled": true` sang `false` nếu mình dùng Claude CLI.
 4. Chạy `node bin/the-core.ts memory rebuild --json`, `node bin/the-core.ts selfcheck --strict --json`, và `npm test` trong `the-core`.
 5. Chạy `npm test` trong `the-assistant`.
-6. Tạo `~/.config/the-assistant/the-assistant.env` (chmod 600, ngoài git) từ `the-assistant/.env.example`, điền sẵn đường dẫn thực tế cho `THE_CORE_ENTRY`, `THE_CORE_ROOT`, `THE_ASSISTANT_DB_PATH` (`~/.local/share/the-assistant/the-assistant.sqlite`), `THE_ASSISTANT_LOG_DIR` (`~/.local/share/the-assistant/logs`), và `THE_ASSISTANT_WORKDIR` (`~/workspaces`). Dùng đường dẫn tuyệt đối (file env không tự mở rộng `~`). Để trống/placeholder cho `DISCORD_BOT_TOKEN` và 4 mã ID Discord để mình tự dán.
+6. Nếu chưa có (không ghi đè file đã có), tạo `~/.config/the-assistant/the-assistant.env` (chmod 600, ngoài git) từ `the-assistant/.env.example`, điền sẵn đường dẫn thực tế cho `THE_CORE_ENTRY`, `THE_CORE_ROOT`, `THE_ASSISTANT_DB_PATH` (`~/.local/share/the-assistant/the-assistant.sqlite`), `THE_ASSISTANT_LOG_DIR` (`~/.local/share/the-assistant/logs`), và `THE_ASSISTANT_WORKDIR` (`~/workspaces`). Dùng đường dẫn tuyệt đối (file env không tự mở rộng `~`). Để trống/placeholder cho `DISCORD_BOT_TOKEN` và 4 mã ID Discord để mình tự dán.
 7. Tuyệt đối không đọc, in hay sửa file `.env` thật, khóa riêng hay token sẵn có; không chạy `sudo`.
 8. Tóm tắt kết quả test và liệt kê đúng 5 giá trị Discord mình cần điền.
 ```
@@ -56,7 +56,7 @@ Hãy thiết lập sẵn the-core và the-assistant trong ~/apps giúp mình:
 
 ```bash
 cd ~/apps/the-core
-cp config/routing.preset.agy-claude.example.json config/routing.local.json
+test -f config/routing.local.json || cp config/routing.preset.agy-claude.example.json config/routing.local.json
 node bin/the-core.ts memory rebuild --json
 node bin/the-core.ts selfcheck --strict --json
 npm test
@@ -64,7 +64,7 @@ npm test
 cd ~/apps/the-assistant
 npm test
 mkdir -p ~/.config/the-assistant ~/.local/share/the-assistant/logs ~/workspaces
-cp .env.example ~/.config/the-assistant/the-assistant.env
+test -f ~/.config/the-assistant/the-assistant.env || cp .env.example ~/.config/the-assistant/the-assistant.env
 chmod 600 ~/.config/the-assistant/the-assistant.env
 ```
 
@@ -123,13 +123,21 @@ Thấy bot online trên Discord và đăng ký slash commands xong thì bấm `C
 
 ### Linux / Ubuntu 24.04 (`systemd` — Gộp mọi bước `sudo` vào 1 lệnh)
 
-Thay vì gõ rời rạc từng lệnh `sudo useradd`, `chown`, `cp`, `chmod`, `systemctl` (dễ gặp lặp lỗi quyền và thẻ HITL approval), bạn chỉ cần chạy **1 lệnh duy nhất** cho cả lần cài đầu lẫn những lần nâng cấp sau:
+Một script cài đặt (chạy lại nhiều lần vẫn an toàn) thay cho các lệnh rời `sudo useradd`, `chown`, `cp`, `chmod`, `systemctl`.
+
+**Kiểm tra trước khi chạy:**
+
+- [ ] Đã bật **Message Content Intent** (Bước 3).
+- [ ] Đã chạy thử thành công ở Bước 4.
+- [ ] Dự án muốn cho bot làm việc sẽ đặt trong `/opt/workspaces`. Lần cài đầu, service dùng đường dẫn riêng dưới `/opt` và `/var/lib`, thay cho đường dẫn trong file env ở `~/.config`; lịch sử chạy thử không được chuyển sang.
 
 ```bash
 sudo bash ~/apps/the-assistant/deploy/install-linux.sh
 ```
 
-Script này tự làm trọn gói an toàn:
+<details>
+<summary>Script cài đặt làm những gì</summary>
+
 1. Stage mã nguồn `the-assistant` và chạy `npm test` bằng **user thường** trước khi đụng vào `/opt`.
 2. Tự tạo user/group `the-assistant` (nếu chưa có), thêm user của bạn vào group và tạo thư mục `WORKDIR` (`/opt/workspaces`, quyền `2775` setgid; đường dẫn trong `/home` bị từ chối vì service không nhìn thấy) để cả bạn/AI và daemon làm việc không xung đột quyền.
 3. Tạo `/etc/the-assistant/the-assistant.env` (chỉ tạo lần đầu, copy từ `~/.config/the-assistant/the-assistant.env` nếu có, **không bao giờ** ghi đè file `.env` đã tồn tại, quyền `600`).
@@ -137,16 +145,24 @@ Script này tự làm trọn gói an toàn:
 5. Sync bản runtime sạch của `the-core` và `the-assistant` sang `/opt/` (giữ nguyên `config/routing.local.json`, tự rebuild FTS5) — **repo gốc trong `~/apps/` vẫn 100% thuộc quyền bạn**.
 6. Cài/cập nhật `/etc/systemd/system/the-assistant.service`, đối chiếu SHA-256 và khởi động dịch vụ (tự rollback nếu có bất kỳ lỗi nào).
 
+**Script cũng tự thiết lập (chỉ khi còn thiếu):**
+- `/opt/the-core/config/routing.local.json` từ preset `agy-claude`. Sau khi cài, muốn đổi routing thì sửa file này.
+- `/var/lib/the-assistant/.gitconfig` cho user service, có `safe.directory=*` (user này tin mọi repo nó mở) và tên commit chung.
+- ACL mặc định để file mới trong workspace vẫn ghi được theo group (cần `setfacl`, gói `acl`).
+
+</details>
+
+**Sau lần cài đầu**
+
 **Đăng nhập AI CLI cho user của service.** Daemon chạy bằng user `the-assistant`, không dùng được phiên đăng nhập của bạn. Cài `agy` ngoài `/home` (ví dụ `/usr/local/bin`), đăng nhập một lần rồi restart service. Script cài đặt sẽ cảnh báo khi còn thiếu bước này.
 
 ```bash
 sudo -u the-assistant -H env AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true agy
 ```
 
-**Script cũng tự thiết lập (chỉ khi còn thiếu):**
-- `/opt/the-core/config/routing.local.json` từ preset `agy-claude`. Sau khi cài, muốn đổi routing thì sửa file này.
-- `/var/lib/the-assistant/.gitconfig` cho user service, có `safe.directory=*` (user này tin mọi repo nó mở) và tên commit chung.
-- ACL mặc định để file mới trong workspace vẫn ghi được theo group (cần `setfacl`, gói `acl`).
+```bash
+sudo systemctl restart the-assistant
+```
 
 **Mode và lỗi cấu hình:** `THE_ASSISTANT_DEFAULT_MODE=plan|accept-edits|turbo` đặt mode cho project mới bind (mặc định `plan`). Token sai hoặc thiếu intent thì service dừng với mã `78`, không tự restart; xem `journalctl -u the-assistant`.
 
@@ -156,16 +172,29 @@ sudo -u the-assistant -H env AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true agy
 sudo -u the-assistant -H env CLAUDE_CONFIG_DIR=/var/lib/the-assistant/.claude claude auth login
 ```
 
-> **Khi muốn cập nhật bản mới:** `git pull` trong `~/apps/the-core` và `~/apps/the-assistant`, rồi chạy lại đúng lệnh `sudo bash ~/apps/the-assistant/deploy/install-linux.sh`.
-> **Xem log live:** `sudo journalctl -u the-assistant -f`
+**Cập nhật bản mới:** `git pull` trong `~/apps/the-core` và `~/apps/the-assistant`, rồi chạy lại script.
+
+```bash
+sudo bash ~/apps/the-assistant/deploy/install-linux.sh
+```
+
+**Xem log live:** `sudo journalctl -u the-assistant -f`
 
 ### Windows 10/11 / Windows Server
 
-Dùng script PowerShell Task Scheduler (giữ `.env` ngoài git):
+Clone 2 repo (Bước 1), rồi tạo file env ngoài git. Trong file, điền 5 giá trị Discord và dùng đường dẫn Windows cho `THE_CORE_ENTRY`, `THE_CORE_ROOT`, `THE_ASSISTANT_DB_PATH`, `THE_ASSISTANT_LOG_DIR`, `THE_ASSISTANT_WORKDIR`. Chạy trong thư mục `the-assistant`:
 
 ```powershell
-.\deploy\windows\register-task.ps1 -WhatIf
-.\deploy\windows\register-task.ps1 -LogonType Password -StartNow
+New-Item -ItemType Directory -Force C:\etc\the-assistant
+if (-not (Test-Path C:\etc\the-assistant\the-assistant.env)) { Copy-Item .env.example C:\etc\the-assistant\the-assistant.env }
+notepad C:\etc\the-assistant\the-assistant.env
+```
+
+Xem trước, rồi đăng ký bằng PowerShell quyền **Administrator**. Cần `-RepoDir` nếu repo không nằm ở `C:\the-assistant`.
+
+```powershell
+.\deploy\windows\register-task.ps1 -RepoDir $PWD.Path -WhatIf
+.\deploy\windows\register-task.ps1 -RepoDir $PWD.Path -LogonType Password -StartNow
 ```
 
 ---

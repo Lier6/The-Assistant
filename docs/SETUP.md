@@ -35,7 +35,7 @@ git clone https://github.com/Lier6/The-Assistant.git the-assistant
 
 ![Ready-made routing preset and automatic model version matching](./images/model-mapping.svg)
 
-`the-core` stays a pure offline JSON router (it does not call `agy models` itself). Instead of replacing placeholders by hand, start from the curated preset `config/routing.preset.agy-claude.example.json` (`neon-coding`, `orchestrator-neon`, `carbon-deep`, `orchestrator-carbon`, `light-ops`, `fast-triage`, plus opt-in `claude-opus`/`claude-sonnet`). Once family names are in `config/routing.local.json`, **the Assistant** automatically matches new version bumps from `agy models` across releases (and Claude aliases `opus`/`sonnet`/`haiku` auto-track updates).
+Start from the curated preset `config/routing.preset.agy-claude.example.json` instead of replacing placeholders by hand.
 
 Since you already have an AI CLI (`agy`, `claude`, or `codex`), open it inside `~/apps` and paste this single prompt:
 
@@ -43,10 +43,10 @@ Since you already have an AI CLI (`agy`, `claude`, or `codex`), open it inside `
 Set up my local the-core and the-assistant repos inside ~/apps:
 1. Check node -v (>= 24) and git --version.
 2. Run `agy models` (and check if `claude` / `codex` are installed).
-3. Copy `the-core/config/routing.preset.agy-claude.example.json` to `the-core/config/routing.local.json`. Check the model names against `agy models` and adjust only if my account uses different names. Only change `claude-opus` / `claude-sonnet` from `"disabled": true` to `false` if I use Claude CLI.
+3. If `the-core/config/routing.local.json` does not exist, copy `the-core/config/routing.preset.agy-claude.example.json` to it (never overwrite an existing one). Check the model names against `agy models` and adjust only if my account uses different names. Only change `claude-opus` / `claude-sonnet` from `"disabled": true` to `false` if I use Claude CLI.
 4. Run `node bin/the-core.ts memory rebuild --json`, `node bin/the-core.ts selfcheck --strict --json`, and `npm test` inside `the-core`.
 5. Run `npm test` inside `the-assistant`.
-6. Create `~/.config/the-assistant/the-assistant.env` (mode 600, outside git) from `the-assistant/.env.example` with my actual paths for `THE_CORE_ENTRY`, `THE_CORE_ROOT`, `THE_ASSISTANT_DB_PATH` (`~/.local/share/the-assistant/the-assistant.sqlite`), `THE_ASSISTANT_LOG_DIR` (`~/.local/share/the-assistant/logs`), and `THE_ASSISTANT_WORKDIR` (`~/workspaces`). Use absolute paths (`~` is not expanded inside env files). Leave `DISCORD_BOT_TOKEN` and the 4 Discord IDs as placeholders for me to fill in.
+6. If it does not exist yet (never overwrite it), create `~/.config/the-assistant/the-assistant.env` (mode 600, outside git) from `the-assistant/.env.example` with my actual paths for `THE_CORE_ENTRY`, `THE_CORE_ROOT`, `THE_ASSISTANT_DB_PATH` (`~/.local/share/the-assistant/the-assistant.sqlite`), `THE_ASSISTANT_LOG_DIR` (`~/.local/share/the-assistant/logs`), and `THE_ASSISTANT_WORKDIR` (`~/workspaces`). Use absolute paths (`~` is not expanded inside env files). Leave `DISCORD_BOT_TOKEN` and the 4 Discord IDs as placeholders for me to fill in.
 7. Never read, print, or modify any existing real `.env` files, keys, or tokens, and do not run `sudo`.
 8. Summarize what passed and list the exact Discord values I still need to paste.
 ```
@@ -56,7 +56,7 @@ Set up my local the-core and the-assistant repos inside ~/apps:
 
 ```bash
 cd ~/apps/the-core
-cp config/routing.preset.agy-claude.example.json config/routing.local.json
+test -f config/routing.local.json || cp config/routing.preset.agy-claude.example.json config/routing.local.json
 node bin/the-core.ts memory rebuild --json
 node bin/the-core.ts selfcheck --strict --json
 npm test
@@ -64,7 +64,7 @@ npm test
 cd ~/apps/the-assistant
 npm test
 mkdir -p ~/.config/the-assistant ~/.local/share/the-assistant/logs ~/workspaces
-cp .env.example ~/.config/the-assistant/the-assistant.env
+test -f ~/.config/the-assistant/the-assistant.env || cp .env.example ~/.config/the-assistant/the-assistant.env
 chmod 600 ~/.config/the-assistant/the-assistant.env
 ```
 
@@ -123,13 +123,21 @@ Press `Ctrl+C` once the bot appears online in Discord and registers slash comman
 
 ### Linux / Ubuntu 24.04 (`systemd` — 1 Command for Install & Future Upgrades)
 
-Instead of running separate `sudo useradd`, `chown`, `cp`, `chmod`, and `systemctl` commands by hand (which triggers repeated permission prompts), run the bundled idempotent installer **once**:
+One idempotent installer replaces the separate `sudo useradd`, `chown`, `cp`, `chmod`, and `systemctl` commands.
+
+**Check before you run it:**
+
+- [ ] **Message Content Intent** is enabled (Step 3).
+- [ ] The test run in Step 4 worked.
+- [ ] The projects the bot should work on will live in `/opt/workspaces`. On first install the service gets its own paths under `/opt` and `/var/lib`, replacing those in your `~/.config` env file; test-run history is not moved.
 
 ```bash
 sudo bash ~/apps/the-assistant/deploy/install-linux.sh
 ```
 
-What this single command does automatically:
+<details>
+<summary>What the installer does</summary>
+
 1. Stages `the-assistant` and runs `npm test` as your **normal user** before touching `/opt`.
 2. Creates the `the-assistant` system user/group (if missing), adds your user to the group, and sets up a shared setgid workspace folder (`/opt/workspaces`, mode `2775`; paths under `/home` are rejected because the service cannot see them) so both you/your AI and the daemon can collaborate without permission loops.
 3. Seeds `/etc/the-assistant/the-assistant.env` from `~/.config/the-assistant/the-assistant.env` (only on first install; **never** overwrites an existing `/etc/the-assistant/the-assistant.env`, mode `600`).
@@ -137,16 +145,24 @@ What this single command does automatically:
 5. Syncs clean runtime copies of `the-core` and `the-assistant` to `/opt/` (preserving `config/routing.local.json` and rebuilding the FTS5 index) — **your git repos in `~/apps/` stay 100% owned by you**.
 6. Installs/updates `/etc/systemd/system/the-assistant.service`, verifies SHA-256 hashes, and starts/restarts the service (auto-rolling back on any failure).
 
+**What the installer also sets up (only when missing):**
+- `/opt/the-core/config/routing.local.json` from the `agy-claude` preset. Edit this file for routing changes after install.
+- `/var/lib/the-assistant/.gitconfig` for the service user, with `safe.directory=*` (that user trusts every repo it opens) and a generic commit identity.
+- A default ACL so new files in the workspace stay group-writable (needs `setfacl`, package `acl`).
+
+</details>
+
+**After the first install**
+
 **Sign in the AI CLI for the service user.** The daemon runs as `the-assistant`, not as you, so it does not see your login. Install `agy` outside `/home` (e.g. `/usr/local/bin`), sign in once, then restart the service. The installer prints a warning while this is missing.
 
 ```bash
 sudo -u the-assistant -H env AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true agy
 ```
 
-**What the installer also sets up (only when missing):**
-- `/opt/the-core/config/routing.local.json` from the `agy-claude` preset. Edit this file for routing changes after install.
-- `/var/lib/the-assistant/.gitconfig` for the service user, with `safe.directory=*` (that user trusts every repo it opens) and a generic commit identity.
-- A default ACL so new files in the workspace stay group-writable (needs `setfacl`, package `acl`).
+```bash
+sudo systemctl restart the-assistant
+```
 
 **Mode and errors:** `THE_ASSISTANT_DEFAULT_MODE=plan|accept-edits|turbo` sets the mode for newly bound projects (default `plan`). A rejected bot token or missing intent stops the service with exit code `78` instead of restarting; check `journalctl -u the-assistant`.
 
@@ -156,16 +172,29 @@ sudo -u the-assistant -H env AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true agy
 sudo -u the-assistant -H env CLAUDE_CONFIG_DIR=/var/lib/the-assistant/.claude claude auth login
 ```
 
-> **Upgrading later:** Pull new commits in `~/apps/the-core` and `~/apps/the-assistant`, then re-run that exact same command: `sudo bash ~/apps/the-assistant/deploy/install-linux.sh`.
-> **Live logs:** `sudo journalctl -u the-assistant -f`
+**Upgrade later:** pull new commits in `~/apps/the-core` and `~/apps/the-assistant`, then run the installer again.
+
+```bash
+sudo bash ~/apps/the-assistant/deploy/install-linux.sh
+```
+
+**Live logs:** `sudo journalctl -u the-assistant -f`
 
 ### Windows 10/11 / Windows Server
 
-Use the PowerShell Task Scheduler helper (keeps `.env` outside git):
+Clone both repos (Step 1), then create the env file outside git. In it, set the 5 Discord values and use Windows paths for `THE_CORE_ENTRY`, `THE_CORE_ROOT`, `THE_ASSISTANT_DB_PATH`, `THE_ASSISTANT_LOG_DIR`, and `THE_ASSISTANT_WORKDIR`. Run from the `the-assistant` folder:
 
 ```powershell
-.\deploy\windows\register-task.ps1 -WhatIf
-.\deploy\windows\register-task.ps1 -LogonType Password -StartNow
+New-Item -ItemType Directory -Force C:\etc\the-assistant
+if (-not (Test-Path C:\etc\the-assistant\the-assistant.env)) { Copy-Item .env.example C:\etc\the-assistant\the-assistant.env }
+notepad C:\etc\the-assistant\the-assistant.env
+```
+
+Preview first, then register from an **Administrator** PowerShell. `-RepoDir` is required unless the repo is at `C:\the-assistant`.
+
+```powershell
+.\deploy\windows\register-task.ps1 -RepoDir $PWD.Path -WhatIf
+.\deploy\windows\register-task.ps1 -RepoDir $PWD.Path -LogonType Password -StartNow
 ```
 
 ---
