@@ -1700,20 +1700,7 @@ export function buildTaskProgressFinishedPayload(
         timestamp: new Date().toISOString(),
       },
     ],
-    components: [
-      {
-        type: 1,
-        components: [
-          {
-            type: 2,
-            style: 4,
-            label: '⏹ Stop',
-            custom_id: buildTaskStopCustomId(input.taskId),
-            disabled: true,
-          },
-        ],
-      },
-    ],
+    components: [],
   };
 }
 

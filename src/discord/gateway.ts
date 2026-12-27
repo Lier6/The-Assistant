@@ -1127,6 +1127,57 @@ export class DiscordGatewayClient implements HitlNotifier {
     };
   }
 
+  async createThreadInChannel(
+    channelId: string,
+    name: string,
+  ): Promise<{ threadId: string; parentId: string; name: string }> {
+    const targetChannelId = channelId.trim();
+    if (!targetChannelId) {
+      throw new Error('createThreadInChannel requires a non-empty channelId.');
+    }
+    const safeName = truncate(name.trim() || 'Task Thread', DISCORD_THREAD_NAME_MAX_LEN);
+    const url = `${this.config.apiBaseUrl}/channels/${targetChannelId}/threads`;
+    const res = await this.fetchImpl(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bot ${this.config.botToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: safeName,
+        type: 11,
+        auto_archive_duration: 1440,
+      }),
+    });
+
+    if (!res.ok) {
+      const errText = redactSecrets((await res.text()).slice(0, 300));
+      throw new Error(`Discord API create thread failed (HTTP ${res.status}): ${errText}`);
+    }
+
+    const data = await res.json() as { id?: unknown; parent_id?: unknown; name?: unknown; type?: unknown };
+    if (typeof data?.id !== 'string' || !data.id) {
+      throw new Error('Discord API returned invalid thread JSON without string "id".');
+    }
+
+    const parentId = typeof data.parent_id === 'string' && data.parent_id
+      ? data.parent_id
+      : targetChannelId;
+    const threadName = typeof data.name === 'string' && data.name ? data.name : safeName;
+    this.cacheChannelInfo({
+      id: data.id,
+      type: typeof data.type === 'number' ? data.type : 11,
+      parentId,
+      name: threadName,
+    });
+
+    return {
+      threadId: data.id,
+      parentId,
+      name: threadName,
+    };
+  }
+
   async getChannelInfo(channelId: string): Promise<DiscordChannelInfo | null> {
     const targetChannelId = channelId.trim();
     if (!targetChannelId) return null;

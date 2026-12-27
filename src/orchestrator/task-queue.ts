@@ -123,6 +123,24 @@ import type { TaskExecutionEngine, StepUsageInfo } from './execution-engine.ts';
 import type { SessionLearningResult } from './orchestrator.ts';
 import type { RadarSchedulerConfig } from './radar-scheduler.ts';
 import type { WorktreeManager, WorktreeSummary } from './worktree-manager.ts';
+import {
+  parseNaturalLanguageIntent,
+  type NaturalSettingUpdate,
+  type NaturalSlashDispatch,
+  type NaturalTaskOverrides,
+  type NaturalWorkflow,
+} from './nl-intent.ts';
+
+function applyWorkflowPrompt(rawPrompt: string, workflow?: NaturalWorkflow): string {
+  if (!rawPrompt.trim()) return '';
+  if (workflow === 'grill') {
+    return `[WORKFLOW: GRILL-ME]\nHãy phỏng vấn từng câu ngắn gọn (kèm phương án gợi ý) để làm rõ yêu cầu, trường hợp biên và trade-off trước khi code. KHÔNG sửa file.\n\nYêu cầu:\n${rawPrompt}`;
+  }
+  if (workflow === 'goal') {
+    return `[WORKFLOW: GOAL]\nTự chủ lập kế hoạch, thực hiện và chạy kiểm chứng cho tới khi đạt mục tiêu (luôn tuân thủ Policy Gate & HITL).\n\nMục tiêu:\n${rawPrompt}`;
+  }
+  return rawPrompt;
+}
 
 function chatModelName(driver: string, modelId: string): string {
   return driver.startsWith('claude') ? normalizeClaudeModel(modelId) ?? modelId : modelId;
@@ -164,6 +182,10 @@ export interface QueueNotifier {
   createThreadFromMessage?(
     channelId: string,
     messageId: string,
+    name: string,
+  ): Promise<{ threadId: string; parentId: string; name: string }>;
+  createThreadInChannel?(
+    channelId: string,
     name: string,
   ): Promise<{ threadId: string; parentId: string; name: string }>;
   createForumChannel?(input: {
@@ -1198,6 +1220,96 @@ export class SingleFlightTaskQueue {
     ].join('\n');
   }
 
+  private async dispatchNaturalSlashCommand(
+    event: DiscordMessageCreateEvent,
+    slash: NaturalSlashDispatch,
+  ): Promise<void> {
+    const res = await this.handleSlashCommand({
+      commandName: slash.commandName,
+      ...(slash.subcommand ? { subcommand: slash.subcommand } : {}),
+      options: slash.options,
+      guildId: event.guildId ?? this.guildId ?? '',
+      channelId: event.channelId,
+      userId: event.authorId,
+      username: event.authorUsername,
+      interactionId: `nl_${event.messageId}`,
+      interactionToken: '',
+      applicationId: '',
+    });
+    if (this.notifier?.sendMessageToChannel) {
+      const payload: Record<string, unknown> = {};
+      if (res.content) payload.content = res.content;
+      if (res.embeds && res.embeds.length > 0) payload.embeds = res.embeds;
+      if (res.components && res.components.length > 0) payload.components = res.components;
+      if (Object.keys(payload).length > 0) {
+        await this.notifier.sendMessageToChannel(event.channelId, payload);
+      }
+    }
+    this.onLog(
+      'info',
+      'nl_slash_dispatched',
+      `Dispatched natural-language /${slash.commandName} from channel ${event.channelId} by ${event.authorId}.`,
+    );
+  }
+
+  private async applyNaturalSettingUpdate(
+    event: DiscordMessageCreateEvent,
+    project: ProjectRecord,
+    setting: NaturalSettingUpdate,
+  ): Promise<void> {
+    if (setting.rejectedReason) {
+      if (this.notifier?.sendMessageToChannel) {
+        await this.notifier.sendMessageToChannel(event.channelId, `⚠️ ${setting.rejectedReason}`);
+      }
+      return;
+    }
+    const patch: Parameters<AssistantStore['updateProjectSettings']>[1] = setting.resetAuto
+      ? {
+          defaultTier: 'auto',
+          splitStrategy: 'auto',
+          defaultHarness: 'auto',
+          preferredModel: null,
+        }
+      : {
+          ...(setting.defaultHarness !== undefined ? { defaultHarness: setting.defaultHarness } : {}),
+          ...(setting.preferredModel !== undefined ? { preferredModel: setting.preferredModel } : {}),
+          ...(setting.defaultTier !== undefined ? { defaultTier: setting.defaultTier } : {}),
+          ...(setting.splitStrategy !== undefined ? { splitStrategy: setting.splitStrategy } : {}),
+        };
+    const updated = this.store.updateProjectSettings(project.id, patch) ?? project;
+    const summaryLine = `Project **${updated.name}**: CLI=\`${updated.defaultHarness}\` • model=\`${updated.preferredModel ?? 'auto'}\` • tier=\`${updated.defaultTier}\` • split=\`${updated.splitStrategy}\``;
+    if (this.notifier?.sendMessageToChannel) {
+      await this.notifier.sendMessageToChannel(
+        event.channelId,
+        `${setting.description}\n${summaryLine}`,
+      );
+    }
+    this.onLog(
+      'info',
+      'nl_setting_updated',
+      `Updated project ${project.id} settings via natural language by ${event.authorId}: ${JSON.stringify(patch)}`,
+    );
+  }
+
+  private buildTaskOverrideFields(overrides?: NaturalTaskOverrides): {
+    mode?: ProjectDefaultMode;
+    isolationMode?: ProjectIsolationMode;
+    harness?: ProjectHarness;
+    requestedTier?: ProjectDefaultTier;
+    preferredModel?: string | null;
+    splitStrategy?: ProjectSplitStrategy;
+  } {
+    if (!overrides) return {};
+    return {
+      ...(overrides.mode ? { mode: overrides.mode } : {}),
+      ...(overrides.isolationMode ? { isolationMode: overrides.isolationMode } : {}),
+      ...(overrides.harness ? { harness: overrides.harness } : {}),
+      ...(overrides.requestedTier ? { requestedTier: overrides.requestedTier } : {}),
+      ...(overrides.preferredModel !== undefined ? { preferredModel: overrides.preferredModel } : {}),
+      ...(overrides.splitStrategy ? { splitStrategy: overrides.splitStrategy } : {}),
+    };
+  }
+
   async handleMessageCreate(event: DiscordMessageCreateEvent): Promise<void> {
     const content = event.content.trim();
     const hasAttachments = Boolean(event.attachments && event.attachments.length > 0);
@@ -1205,6 +1317,25 @@ export class SingleFlightTaskQueue {
 
     const boundProject = this.store.getProjectByChannelId(event.channelId);
     if (boundProject) {
+      const intent = parseNaturalLanguageIntent(content, {
+        isInThread: false,
+        hasAttachments,
+      });
+      if (intent.kind === 'slash' && intent.slashCommand) {
+        await this.dispatchNaturalSlashCommand(event, intent.slashCommand);
+        return;
+      }
+      if (intent.kind === 'setting' && intent.settingUpdate) {
+        await this.applyNaturalSettingUpdate(event, boundProject, intent.settingUpdate);
+        return;
+      }
+      if (intent.emptyPromptHint) {
+        if (this.notifier?.sendMessageToChannel) {
+          await this.notifier.sendMessageToChannel(event.channelId, intent.emptyPromptHint);
+        }
+        return;
+      }
+
       if (!this.notifier?.createThreadFromMessage) {
         this.onLog(
           'warn',
@@ -1214,9 +1345,16 @@ export class SingleFlightTaskQueue {
         return;
       }
 
+      const overrides = intent.taskOverrides;
+      const effectiveEvent = overrides
+        ? { ...event, content: intent.cleanedPrompt }
+        : event;
       const safeWorkdir = resolveContainedWorkdir(boundProject.workdir, this.workdirPolicy);
-      const prepared = await this.prepareMessageWithAttachments(event);
+      const prepared = await this.prepareMessageWithAttachments(effectiveEvent);
       if (!prepared) return;
+
+      const finalPrompt = applyWorkflowPrompt(prepared.promptContent, overrides?.workflow);
+      const overrideFields = this.buildTaskOverrideFields(overrides);
 
       let created: { threadId: string; parentId: string; name: string };
       let task: ReturnType<AssistantStore['enqueueTask']>;
@@ -1235,9 +1373,14 @@ export class SingleFlightTaskQueue {
         });
 
         task = this.store.enqueueTask({
-          prompt: prepared.promptContent,
+          prompt: finalPrompt,
           workdir: safeWorkdir,
-          mode: boundProject.defaultMode,
+          mode: overrideFields.mode ?? boundProject.defaultMode,
+          ...(overrideFields.isolationMode ? { isolationMode: overrideFields.isolationMode } : {}),
+          ...(overrideFields.harness ? { harness: overrideFields.harness } : {}),
+          ...(overrideFields.requestedTier ? { requestedTier: overrideFields.requestedTier } : {}),
+          ...(overrideFields.preferredModel !== undefined ? { preferredModel: overrideFields.preferredModel } : {}),
+          ...(overrideFields.splitStrategy ? { splitStrategy: overrideFields.splitStrategy } : {}),
           source: 'discord:thread',
           requestedBy: event.authorId,
           threadId: created.threadId,
@@ -1260,6 +1403,19 @@ export class SingleFlightTaskQueue {
         title: created.name,
         columnStatus: 'todo',
       });
+
+      if (overrides && overrides.labels.length > 0) {
+        this.onLog(
+          'info',
+          'nl_task_override',
+          `Applied NL override [${overrides.labels.join(', ')}] on task ${task.id} in thread ${created.threadId}.`,
+        );
+      }
+      if (overrides && overrides.rejectedNotes.length > 0 && this.notifier?.sendMessageToChannel) {
+        await this.notifier
+          .sendMessageToChannel(created.threadId, `ℹ️ ${overrides.rejectedNotes.join(' ')}`)
+          .catch(() => {});
+      }
 
       this.onLog(
         'info',
@@ -1359,17 +1515,42 @@ export class SingleFlightTaskQueue {
       return;
     }
 
+    const intent = parseNaturalLanguageIntent(content, {
+      isInThread: true,
+      hasAttachments,
+    });
+    if (intent.kind === 'slash' && intent.slashCommand) {
+      await this.dispatchNaturalSlashCommand(event, intent.slashCommand);
+      return;
+    }
+    if (intent.kind === 'setting' && intent.settingUpdate) {
+      await this.applyNaturalSettingUpdate(event, project, intent.settingUpdate);
+      return;
+    }
+    if (intent.emptyPromptHint) {
+      if (this.notifier?.sendMessageToChannel) {
+        await this.notifier.sendMessageToChannel(event.channelId, intent.emptyPromptHint);
+      }
+      return;
+    }
+
+    const overrides = intent.taskOverrides;
+    const effectiveEvent = overrides
+      ? { ...event, content: intent.cleanedPrompt }
+      : event;
     const safeWorkdir = resolveContainedWorkdir(project.workdir, this.workdirPolicy);
-    const prepared = await this.prepareMessageWithAttachments(event);
+    const prepared = await this.prepareMessageWithAttachments(effectiveEvent);
     if (!prepared) return;
 
+    const workflowedPrompt = applyWorkflowPrompt(prepared.promptContent, overrides?.workflow);
+    const overrideFields = this.buildTaskOverrideFields(overrides);
     const shouldPrependPostTitle =
       isNewDiscoveredThread
       && Boolean(discoveredTitle)
-      && !prepared.promptContent.toLowerCase().includes(discoveredTitle!.toLowerCase());
+      && !workflowedPrompt.toLowerCase().includes(discoveredTitle!.toLowerCase());
     const taskPrompt = shouldPrependPostTitle
-      ? `[Post: ${discoveredTitle}]\n\n${prepared.promptContent}`
-      : prepared.promptContent;
+      ? `[Post: ${discoveredTitle}]\n\n${workflowedPrompt}`
+      : workflowedPrompt;
     const kanbanTitle = isNewDiscoveredThread && discoveredTitle
       ? discoveredTitle
       : prepared.displayTitle;
@@ -1379,7 +1560,12 @@ export class SingleFlightTaskQueue {
       task = this.store.enqueueTask({
         prompt: taskPrompt,
         workdir: safeWorkdir,
-        mode: project.defaultMode,
+        mode: overrideFields.mode ?? project.defaultMode,
+        ...(overrideFields.isolationMode ? { isolationMode: overrideFields.isolationMode } : {}),
+        ...(overrideFields.harness ? { harness: overrideFields.harness } : {}),
+        ...(overrideFields.requestedTier ? { requestedTier: overrideFields.requestedTier } : {}),
+        ...(overrideFields.preferredModel !== undefined ? { preferredModel: overrideFields.preferredModel } : {}),
+        ...(overrideFields.splitStrategy ? { splitStrategy: overrideFields.splitStrategy } : {}),
         source: 'discord:thread',
         requestedBy: event.authorId,
         threadId: thread.threadId,
@@ -1389,6 +1575,19 @@ export class SingleFlightTaskQueue {
     } catch (err) {
       cleanupAttachmentDir(prepared.batchDir, this.attachmentsDir);
       throw err;
+    }
+
+    if (overrides && overrides.labels.length > 0) {
+      this.onLog(
+        'info',
+        'nl_task_override',
+        `Applied NL override [${overrides.labels.join(', ')}] on task ${task.id} in thread ${thread.threadId}.`,
+      );
+    }
+    if (overrides && overrides.rejectedNotes.length > 0 && this.notifier?.sendMessageToChannel) {
+      await this.notifier
+        .sendMessageToChannel(thread.threadId, `ℹ️ ${overrides.rejectedNotes.join(' ')}`)
+        .catch(() => {});
     }
 
     if (prepared.batchDir) {
@@ -1953,10 +2152,14 @@ export class SingleFlightTaskQueue {
         requestedBy: event.userId,
         channelId: event.channelId,
         threadId: thr.threadId,
-        followup: {
-          interactionToken: event.interactionToken,
-          applicationId: event.applicationId,
-        },
+        ...(event.interactionToken.trim()
+          ? {
+              followup: {
+                interactionToken: event.interactionToken,
+                applicationId: event.applicationId,
+              },
+            }
+          : {}),
       });
       return {
         content: `🗜️ Đang nén ngữ cảnh thread này (task \`${task.id}\`, ${turns.length} lượt)...`,
@@ -1991,10 +2194,14 @@ export class SingleFlightTaskQueue {
         requestedBy: event.userId,
         channelId: event.channelId,
         threadId: thr?.threadId ?? null,
-        followup: {
-          interactionToken: event.interactionToken,
-          applicationId: event.applicationId,
-        },
+        ...(event.interactionToken.trim()
+          ? {
+              followup: {
+                interactionToken: event.interactionToken,
+                applicationId: event.applicationId,
+              },
+            }
+          : {}),
       });
       return {
         content: `🎓 Đang rút trích ghi chú & bài học từ phiên này để bạn duyệt (task \`${task.id}\`)...`,
@@ -4020,18 +4227,42 @@ export class SingleFlightTaskQueue {
         if (rawSplit && !VALID_PROJECT_SPLIT_STRATEGIES.has(rawSplit as ProjectSplitStrategy)) {
           throw new Error(`Invalid split "${rawSplit}". Allowed values: auto, single, phased.`);
         }
-        const prompt = !rawPrompt.trim()
-          ? ''
-          : rawWorkflow === 'grill'
-            ? `[WORKFLOW: GRILL-ME]\nHãy phỏng vấn từng câu ngắn gọn (kèm phương án gợi ý) để làm rõ yêu cầu, trường hợp biên và trade-off trước khi code. KHÔNG sửa file.\n\nYêu cầu:\n${rawPrompt}`
-            : rawWorkflow === 'goal'
-              ? `[WORKFLOW: GOAL]\nTự chủ lập kế hoạch, thực hiện và chạy kiểm chứng cho tới khi đạt mục tiêu (luôn tuân thủ Policy Gate & HITL).\n\nMục tiêu:\n${rawPrompt}`
-              : rawPrompt;
-        const boundProj = (await this.resolveProjectForChannelAsync(event.channelId)).project;
+        const prompt = applyWorkflowPrompt(rawPrompt, rawWorkflow as NaturalWorkflow);
+        const { project: boundProj, thread: boundThread } = await this.resolveProjectForChannelAsync(event.channelId);
         const runMode: ProjectDefaultMode =
           rawWorkflow === 'goal' && boundProj ? boundProj.defaultMode : 'plan';
         const requestedTier = rawTier ? (rawTier as ProjectDefaultTier) : undefined;
         const splitStrategy = rawSplit ? (rawSplit as ProjectSplitStrategy) : undefined;
+
+        let targetThreadId: string | null = boundThread?.threadId ?? null;
+        if (!targetThreadId && boundProj && this.notifier?.createThreadInChannel) {
+          let canCreateThread = true;
+          if (this.notifier.getChannelInfo) {
+            try {
+              const chInfo = await this.notifier.getChannelInfo(event.channelId);
+              if (chInfo?.type === 15) canCreateThread = false;
+            } catch {
+              // Best-effort lookup; proceed with thread creation attempt.
+            }
+          }
+          if (canCreateThread) {
+            try {
+              const threadTitle = deriveTaskTitle(rawPrompt || 'Task');
+              const created = await this.notifier.createThreadInChannel(event.channelId, threadTitle);
+              this.store.upsertThread({
+                threadId: created.threadId,
+                projectId: boundProj.id,
+                title: created.name,
+                status: 'active',
+              });
+              targetThreadId = created.threadId;
+            } catch (err) {
+              const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+              this.onLog('warn', 'run_thread_create_failed', `Failed to create thread for /run in ${event.channelId}: ${safeMsg}`);
+            }
+          }
+        }
+        const taskChannelId = boundProj ? boundProj.discordChannelId : event.channelId;
 
         if (rawHarness === 'all') {
           this.assertWorktreeIsolationReady('worktree');
@@ -4054,8 +4285,18 @@ export class SingleFlightTaskQueue {
               ...(splitStrategy ? { splitStrategy } : {}),
               source: 'discord:fanout',
               requestedBy: event.userId,
-              channelId: event.channelId,
+              channelId: taskChannelId,
+              threadId: targetThreadId,
             });
+            if (boundProj && targetThreadId) {
+              this.store.createKanbanTask({
+                projectId: boundProj.id,
+                threadId: targetThreadId,
+                taskQueueId: t.id,
+                title: deriveTaskTitle(rawPrompt || t.id),
+                columnStatus: 'todo',
+              });
+            }
             queuedTasks.push({ harness: h, taskId: t.id });
           }
           const pausedNote = this.store.getDaemonPaused()
@@ -4064,10 +4305,11 @@ export class SingleFlightTaskQueue {
           const disabledNote = disabled.length > 0
             ? `\nSkipped disabled harness(es): ${disabled.map((h) => `\`${h}\``).join(', ')} (enable via \`CLAUDE_CLI_ENABLED=true\` / \`CODEX_CLI_ENABLED=true\`).`
             : '';
+          const threadNote = targetThreadId ? ` — thread <#${targetThreadId}>` : '';
           const lines = queuedTasks.map((q) => `- **${q.harness}**: \`${q.taskId}\` (isolated \`assistant/<project>/${q.harness}-*\`)`);
           return {
             content: redactSecrets(
-              `Queued **${queuedTasks.length}** multi-CLI isolated worktree task(s) (mode=\`${runMode}\`${rawWorkflow !== 'plan' ? `, workflow=\`${rawWorkflow}\`` : ''}${requestedTier ? `, tier=\`${requestedTier}\`` : ''}):\n${lines.join('\n')}${disabledNote}${pausedNote}`,
+              `Queued **${queuedTasks.length}** multi-CLI isolated worktree task(s) (mode=\`${runMode}\`${rawWorkflow !== 'plan' ? `, workflow=\`${rawWorkflow}\`` : ''}${requestedTier ? `, tier=\`${requestedTier}\`` : ''})${threadNote}:\n${lines.join('\n')}${disabledNote}${pausedNote}`,
             ),
           };
         }
@@ -4087,12 +4329,26 @@ export class SingleFlightTaskQueue {
           ...(splitStrategy ? { splitStrategy } : {}),
           source: 'discord',
           requestedBy: event.userId,
-          channelId: event.channelId,
-          followup: {
-            interactionToken: event.interactionToken,
-            applicationId: event.applicationId,
-          },
+          channelId: taskChannelId,
+          threadId: targetThreadId,
+          ...(event.interactionToken.trim()
+            ? {
+                followup: {
+                  interactionToken: event.interactionToken,
+                  applicationId: event.applicationId,
+                },
+              }
+            : {}),
         });
+        if (boundProj && targetThreadId) {
+          this.store.createKanbanTask({
+            projectId: boundProj.id,
+            threadId: targetThreadId,
+            taskQueueId: task.id,
+            title: deriveTaskTitle(rawPrompt || task.id),
+            columnStatus: 'todo',
+          });
+        }
         const counts = this.store.countTasksByStatus();
         const pausedNote = this.store.getDaemonPaused()
           ? ' Daemon is currently PAUSED; use `/status` to resume.'
@@ -4104,8 +4360,9 @@ export class SingleFlightTaskQueue {
         const tierNote = requestedTier ? `, tier=\`${requestedTier}\`` : '';
         const splitNote = splitStrategy ? `, split=\`${splitStrategy}\`` : '';
         const workflowNote = rawWorkflow !== 'plan' ? `, workflow=\`${rawWorkflow}\`` : '';
+        const threadNote = targetThreadId ? ` — thread <#${targetThreadId}>` : '';
         return {
-          content: `Queued task \`${task.id}\` (mode=\`${runMode}\`${workflowNote}${harnessNote}${tierNote}${splitNote}, queued=${counts.queued}).${pausedNote}${hitlNote}`,
+          content: `Queued task \`${task.id}\` (mode=\`${runMode}\`${workflowNote}${harnessNote}${tierNote}${splitNote}, queued=${counts.queued})${threadNote}.${pausedNote}${hitlNote}`,
         };
       } catch (err) {
         const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
@@ -4140,7 +4397,11 @@ export class SingleFlightTaskQueue {
       const projectRecord = matchedByChannel ?? this.findProjectByWorkdir(task.workdir);
       const effectiveTier: ProjectDefaultTier = task.requestedTier ?? projectRecord?.defaultTier ?? 'medium';
       const effectiveHarness: ProjectHarness = task.harness ?? projectRecord?.defaultHarness ?? 'auto';
-      const effectivePreferredModel = task.preferredModel ?? projectRecord?.preferredModel ?? undefined;
+      const effectivePreferredModel = task.preferredModel
+        ? task.preferredModel
+        : task.harness
+          ? undefined
+          : (projectRecord?.preferredModel ?? undefined);
       const effectiveSplitStrategy: ProjectSplitStrategy = task.splitStrategy ?? projectRecord?.splitStrategy ?? 'auto';
       const radarChatProp = task.source === 'hot_repo_chat' && task.threadId
         ? this.store.findHotRepoProposalByChannelId(task.threadId)
@@ -4164,6 +4425,7 @@ export class SingleFlightTaskQueue {
         this.store.updateTaskMetadata(task.id, { conversationId: effectiveConversationId });
       }
       const isThreadChat = task.source === 'discord:thread' || task.source === 'hot_repo_chat';
+      const shouldPostReply = isThreadChat || task.source === 'discord' || task.source === 'discord:fanout';
       const contextBlock = !effectiveConversationId
         ? await this.buildAssistantContext({ task, project: projectRecord, tier: effectiveTier })
         : undefined;
@@ -4829,9 +5091,13 @@ export class SingleFlightTaskQueue {
           if (task.source === 'hot_repo_chat' && radarChatProp) {
             this.store.appendHotRepoChatNote(radarChatProp.id, task.prompt);
           }
-          if (isThreadChat && targetChannelId) {
-            const replyText = (outcome.reply ?? outcome.summary ?? summary).trim();
-            await this.sendMarkdownToChannel(targetChannelId, replyText, task.workdir);
+          if (shouldPostReply && targetChannelId) {
+            const replyText = isThreadChat
+              ? (outcome.reply ?? outcome.summary ?? summary).trim()
+              : (outcome.reply ?? '').trim();
+            if (replyText) {
+              await this.sendMarkdownToChannel(targetChannelId, replyText, task.workdir);
+            }
           }
           if (task.source === 'hot-repo-radar' && targetChannelId) {
             const fullReport = (outcome.reply ?? outcome.summary ?? '').trim();
@@ -5138,7 +5404,7 @@ export class SingleFlightTaskQueue {
               );
             }
             // Decided before the reply went out: still deliver it, unless the task runs again.
-            if (!applied.requeued && isThreadChat && targetChannelId && outcome.reply) {
+            if (!applied.requeued && shouldPostReply && targetChannelId && outcome.reply) {
               await this.sendMarkdownToChannel(targetChannelId, outcome.reply, task.workdir);
             }
             if (currentHitl.status === 'paused') {
@@ -5152,7 +5418,7 @@ export class SingleFlightTaskQueue {
           this.store.updateTaskStatus(task.id, 'waiting_hitl', { resultSummary: summary });
           this.store.updateKanbanTaskStatusByQueueId(task.id, 'review');
           await this.finalizeProgressCard(active, 'waiting_hitl', summary, undefined, worktreeCard);
-          if (isThreadChat && targetChannelId && outcome.reply) {
+          if (shouldPostReply && targetChannelId && outcome.reply) {
             await this.sendMarkdownToChannel(targetChannelId, outcome.reply, task.workdir);
           }
           await this.notifyResult(

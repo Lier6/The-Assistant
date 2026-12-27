@@ -272,7 +272,7 @@ test('C2: DISCORD_GATEWAY_INTENTS config parsing, cards custom_id/redaction, and
     status: 'completed',
     summary: 'Finished',
   });
-  assert.equal(finishedCard.components[0].components[0].disabled, true);
+  assert.deepEqual(finishedCard.components, []);
 
   // Gateway MESSAGE_CREATE + Stop button auth + env intents override.
   const mockWs = new MockWebSocket();
@@ -981,10 +981,10 @@ test('C2: throttled progress card edits coalesce rapid updates and final card ne
     await runtime.taskQueue.waitForIdle();
     await new Promise((r) => setTimeout(r, 120));
 
-    // Final PATCH must be COMPLETED with disabled Stop button, never overwritten by stale edit.
+    // Final PATCH must be COMPLETED with Stop button removed, never overwritten by stale edit.
     const lastPatch = patchPayloads[patchPayloads.length - 1];
     assert.match(lastPatch.embeds[0].title, /COMPLETED/);
-    assert.equal(lastPatch.components[0].components[0].disabled, true);
+    assert.deepEqual(lastPatch.components, []);
 
     await runtime.stop();
   } finally {
@@ -1174,15 +1174,15 @@ setInterval(() => {}, 1000);
     }
     assert.equal(childAlive, false, 'Subprocess must be terminated after Stop button abort');
 
-    // Verify Discord interaction updated card (type=7) and progress card PATCH had disabled Stop button.
+    // Verify Discord interaction updated card (type=7) and progress card PATCH removed Stop button.
     assert.ok(callbackCalls.some((c) => c.type === 7));
     assert.ok(patchCalls.length >= 1);
     const lastPatch = patchCalls[patchCalls.length - 1] as {
       embeds: Array<{ title: string }>;
-      components: Array<{ components: Array<{ disabled?: boolean }> }>;
+      components: unknown[];
     };
     assert.match(lastPatch.embeds[0].title, /CANCELLED/);
-    assert.equal(lastPatch.components[0].components[0].disabled, true);
+    assert.deepEqual(lastPatch.components, []);
 
     await runtime.stop();
   } finally {

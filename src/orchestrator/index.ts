@@ -69,3 +69,13 @@ export {
   type WorktreeRemoveResult,
   type WorktreeSummary,
 } from './worktree-manager.ts';
+export {
+  parseNaturalLanguageIntent,
+  stripViDiacritics,
+  type NaturalSettingUpdate,
+  type NaturalSlashDispatch,
+  type NaturalTaskOverrides,
+  type NaturalWorkflow,
+  type ParseNaturalIntentOptions,
+  type ParsedNaturalIntent,
+} from './nl-intent.ts';
