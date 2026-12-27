@@ -184,7 +184,7 @@ test('C4: THREAD_CREATE caches Forum Post (type 11), skips GET /channels/:id, pr
 
 test('C4: /bind supports explicit channel option and auto-resolves Forum Post to parent Forum (type 15)', async () => {
   const root = makeTempDir('ca-c4-bind-forum-');
-  const workspace = path.join(root, 'gamehub');
+  const workspace = path.join(root, 'demo-app');
   fs.mkdirSync(workspace, { recursive: true });
 
   const forumId = '900000000000000001';
@@ -205,7 +205,7 @@ test('C4: /bind supports explicit channel option and auto-resolves Forum Post to
       return {
         ok: true,
         status: 200,
-        async json() { return { id: forumId, type: 15, parent_id: null, name: 'gamehub' }; },
+        async json() { return { id: forumId, type: 15, parent_id: null, name: 'demo-app' }; },
         async text() { return ''; },
       };
     }
@@ -229,7 +229,7 @@ test('C4: /bind supports explicit channel option and auto-resolves Forum Post to
     // 1. /bind with explicit channel option binds that forum channel.
     const explicitRes = await runtime.taskQueue.handleSlashCommand({
       commandName: 'bind',
-      options: { name: 'gamehub-explicit', workdir: workspace, channel: explicitForumId },
+      options: { name: 'demo-app-explicit', workdir: workspace, channel: explicitForumId },
       guildId: '400000000000000001',
       channelId: '100000000000000001',
       userId: '200000000000000001',
@@ -243,7 +243,7 @@ test('C4: /bind supports explicit channel option and auto-resolves Forum Post to
     // 2. /bind run inside a Forum Post auto-resolves to parent Forum (type 15).
     const autoParentRes = await runtime.taskQueue.handleSlashCommand({
       commandName: 'bind',
-      options: { name: 'gamehub', workdir: workspace },
+      options: { name: 'demo-app', workdir: workspace },
       guildId: '400000000000000001',
       channelId: postId,
       userId: '200000000000000001',
@@ -307,7 +307,7 @@ test('C4: /forum creates type-15 Forum channel via REST and binds project; HTTP 
   try {
     const okRes = await runtime.taskQueue.handleSlashCommand({
       commandName: 'forum',
-      options: { name: 'VN Flood', workdir: workspace, category: '940000000000000001' },
+      options: { name: 'Demo Portal', workdir: workspace, category: '940000000000000001' },
       guildId: '400000000000000001',
       channelId: '100000000000000001',
       userId: '200000000000000001',
@@ -317,7 +317,7 @@ test('C4: /forum creates type-15 Forum channel via REST and binds project; HTTP 
     });
     assert.equal(createdPayloads.length, 1);
     assert.equal(createdPayloads[0].type, 15);
-    assert.equal(createdPayloads[0].name, 'vn-flood');
+    assert.equal(createdPayloads[0].name, 'demo-portal');
     assert.equal(createdPayloads[0].parent_id, '940000000000000001');
     assert.match(okRes.content, /<#950000000000000001>/);
     assert.equal(runtime.store.getProjectByChannelId('950000000000000001')?.defaultMode, 'turbo');
@@ -343,7 +343,7 @@ test('C4: /forum creates type-15 Forum channel via REST and binds project; HTTP 
 
 test('C4: async parent fallback allows /mode, /tier, /kanban, /status, /new inside a new Forum Post before any message', async () => {
   const root = makeTempDir('ca-c4-slash-fallback-');
-  const workspace = path.join(root, 'cf-spend-guard');
+  const workspace = path.join(root, 'billing-guard');
   fs.mkdirSync(workspace, { recursive: true });
 
   const forumId = '960000000000000001';
@@ -377,7 +377,7 @@ test('C4: async parent fallback allows /mode, /tier, /kanban, /status, /new insi
 
   try {
     runtime.store.upsertProject({
-      name: 'cf-spend-guard',
+      name: 'billing-guard',
       discordChannelId: forumId,
       workdir: workspace,
       defaultMode: 'turbo',
@@ -411,14 +411,14 @@ test('C4: async parent fallback allows /mode, /tier, /kanban, /status, /new insi
       commandName: 'status',
       options: {},
     });
-    assert.match(statusRes.content, /Project: \*\*cf-spend-guard\*\*/);
+    assert.match(statusRes.content, /Project: \*\*billing-guard\*\*/);
 
     const kanbanRes = await runtime.taskQueue.handleSlashCommand({
       ...baseEvent,
       commandName: 'kanban',
       options: {},
     });
-    assert.match(kanbanRes.content, /cf-spend-guard/);
+    assert.match(kanbanRes.content, /billing-guard/);
 
     const newRes = await runtime.taskQueue.handleSlashCommand({
       ...baseEvent,

@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 500" width="1100" height="500" role="img" aria-label="How the Assistant and the Core work together">
+  <defs>
+    <style>
+      .bg { fill: #0d1117; }
+      .panel { fill: #161b22; stroke: #30363d; stroke-width: 1.5; }
+      .panel-blue { fill: #112238; stroke: #388bfd; stroke-width: 2; }
+      .panel-green { fill: #0f291e; stroke: #2ea043; stroke-width: 2; }
+      .panel-purple { fill: #1f1636; stroke: #8957e5; stroke-width: 2; }
+      .panel-amber { fill: #2b2109; stroke: #d29922; stroke-width: 2; }
+      .title { font: 700 24px system-ui, -apple-system, Segoe UI, sans-serif; fill: #f0f6fc; }
+      .subtitle { font: 400 14px system-ui, -apple-system, Segoe UI, sans-serif; fill: #8b949e; }
+      .card-title { font: 700 16px system-ui, -apple-system, Segoe UI, sans-serif; fill: #f0f6fc; }
+      .card-sub { font: 600 12px system-ui, -apple-system, Segoe UI, sans-serif; fill: #79c0ff; }
+      .card-body { font: 400 13px system-ui, -apple-system, Segoe UI, sans-serif; fill: #c9d1d9; }
+      .badge-text { font: 700 11px system-ui, -apple-system, Segoe UI, sans-serif; fill: #ffffff; }
+      .arrow { stroke: #58a6ff; stroke-width: 2.5; fill: none; marker-end: url(#arrowhead-blue); }
+      .arrow-amber { stroke: #d29922; stroke-width: 2.5; stroke-dasharray: 6 4; fill: none; marker-end: url(#arrowhead-amber); }
+      .arrow-green { stroke: #3fb950; stroke-width: 2.5; fill: none; marker-end: url(#arrowhead-green); }
+      .label { font: 600 11px system-ui, -apple-system, Segoe UI, sans-serif; fill: #c9d1d9; }
+      .pill { rx: 10; ry: 10; }
+    </style>
+    <marker id="arrowhead-blue" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#58a6ff" />
+    </marker>
+    <marker id="arrowhead-amber" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#d29922" />
+    </marker>
+    <marker id="arrowhead-green" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
+      <polygon points="0 0, 10 3.5, 0 7" fill="#3fb950" />
+    </marker>
+  </defs>
+
+  <rect class="bg" width="1100" height="500" rx="16" />
+
+  <!-- Header -->
+  <text x="40" y="46" class="title">How the Assistant + the Core Work Together</text>
+  <text x="40" y="70" class="subtitle">Think of it as a private remote control on Discord connected to your own computer — safe by default, zero open internet ports.</text>
+
+  <!-- Main Row -->
+  <!-- Box 1: You on Discord -->
+  <rect class="panel-blue" x="40" y="120" width="200" height="190" rx="14" />
+  <rect x="56" y="136" width="84" height="22" class="pill" fill="#1f6feb" />
+  <text x="98" y="151" text-anchor="middle" class="badge-text">STEP 1</text>
+  <text x="56" y="182" class="card-title">You (Discord)</text>
+  <text x="56" y="206" class="card-body">Phone or laptop</text>
+  <text x="56" y="232" class="card-body">• Send plain tasks</text>
+  <text x="56" y="254" class="card-body">• Check live progress</text>
+  <text x="56" y="276" class="card-body">• Tap Approve / Reject</text>
+  <text x="56" y="298" class="card-sub">Only your User ID works</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="242" y1="215" x2="316" y2="215" class="arrow" />
+  <rect x="246" y="178" width="68" height="28" rx="6" fill="#21262d" stroke="#30363d" />
+  <text x="280" y="191" text-anchor="middle" class="label">Outbound</text>
+  <text x="280" y="202" text-anchor="middle" class="label">no port</text>
+
+  <!-- Box 2: the Assistant -->
+  <rect class="panel-green" x="320" y="120" width="230" height="190" rx="14" />
+  <rect x="336" y="136" width="110" height="22" class="pill" fill="#238636" />
+  <text x="391" y="151" text-anchor="middle" class="badge-text">THE ASSISTANT</text>
+  <text x="336" y="182" class="card-title">Remote Control</text>
+  <text x="336" y="206" class="card-body">Runs on your computer</text>
+  <text x="336" y="232" class="card-body">• Handles 1 task at a time</text>
+  <text x="336" y="254" class="card-body">• Keeps personal notes</text>
+  <text x="336" y="276" class="card-body">• Checks risky commands</text>
+  <text x="336" y="298" class="card-sub">Zero npm packages</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="552" y1="215" x2="606" y2="215" class="arrow-green" />
+  <text x="579" y="202" text-anchor="middle" class="label">JSON</text>
+
+  <!-- Box 3: the Core -->
+  <rect class="panel-purple" x="610" y="120" width="215" height="190" rx="14" />
+  <rect x="626" y="136" width="90" height="22" class="pill" fill="#6e40c9" />
+  <text x="671" y="151" text-anchor="middle" class="badge-text">THE CORE</text>
+  <text x="626" y="182" class="card-title">Smart Notebook</text>
+  <text x="626" y="206" class="card-body">Picks model &amp; remembers</text>
+  <text x="626" y="232" class="card-body">• Easy task -&gt; cheap AI</text>
+  <text x="626" y="254" class="card-body">• Hard task -&gt; strong AI</text>
+  <text x="626" y="276" class="card-body">• Saves verified lessons</text>
+  <text x="626" y="298" class="card-sub">Switches if quota runs out</text>
+
+  <!-- Arrow 3 -> 4 -->
+  <line x1="827" y1="215" x2="876" y2="215" class="arrow" />
+
+  <!-- Box 4: AI Workers + Your Code -->
+  <rect class="panel" x="880" y="120" width="180" height="190" rx="14" />
+  <rect x="896" y="136" width="102" height="22" class="pill" fill="#30363d" />
+  <text x="947" y="151" text-anchor="middle" class="badge-text">YOUR AI CLIs</text>
+  <text x="896" y="182" class="card-title">AI Helpers</text>
+  <text x="896" y="206" class="card-body">• agy (default)</text>
+  <text x="896" y="228" class="card-body">• claude (optional)</text>
+  <text x="896" y="250" class="card-body">• codex (optional)</text>
+  <text x="896" y="280" class="card-body">Works inside your</text>
+  <text x="896" y="298" class="card-sub">approved project folders</text>
+
+  <!-- Safety Gate Bottom Callout -->
+  <rect class="panel-amber" x="255" y="365" width="590" height="92" rx="14" />
+  <rect x="275" y="382" width="108" height="22" class="pill" fill="#9e6a03" />
+  <text x="329" y="397" text-anchor="middle" class="badge-text">SAFETY GATE</text>
+  <text x="398" y="398" class="card-title">Risky action? Pause and ask you first!</text>
+  <text x="275" y="424" class="card-body">Before deleting files, pushing code, touching .env passwords, or running system commands,</text>
+  <text x="275" y="444" class="card-body">the Assistant sends an Approve / Reject / Pause card to your Discord so nothing happens silently.</text>
+
+  <!-- Arrow from Assistant down to Safety Gate -->
+  <line x1="435" y1="312" x2="435" y2="361" class="arrow-amber" />
+  <!-- Arrow from Safety Gate back to Discord -->
+  <path d="M 255 411 L 140 411 L 140 314" class="arrow-amber" />
+  <text x="195" y="401" text-anchor="middle" class="label" fill="#d29922">Approve card</text>
+</svg>

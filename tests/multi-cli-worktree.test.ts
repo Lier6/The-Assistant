@@ -1004,6 +1004,8 @@ test('public privacy check: templates and fleet scripts omit personal paths, non
     '.env.example',
     'README.md',
     'README.vi.md',
+    'docs/SETUP.md',
+    'docs/SETUP.vi.md',
     'deploy/fleet/install-linux-host.sh',
     'deploy/fleet/install-arm64-node.sh',
     'deploy/systemd/the-assistant.service',

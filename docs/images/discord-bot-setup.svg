@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 580" width="1100" height="580" role="img" aria-label="4-step visual guide to creating a Discord Bot and copying required IDs">
+  <defs>
+    <style>
+      .bg { fill: #0d1117; }
+      .panel { fill: #161b22; stroke: #30363d; stroke-width: 1.5; }
+      .mockup { fill: #0b0e14; stroke: #30363d; stroke-width: 1; }
+      .title { font: 700 24px system-ui, -apple-system, Segoe UI, sans-serif; fill: #f0f6fc; }
+      .subtitle { font: 400 14px system-ui, -apple-system, Segoe UI, sans-serif; fill: #8b949e; }
+      .step-num { font: 700 12px system-ui, -apple-system, Segoe UI, sans-serif; fill: #ffffff; }
+      .h3 { font: 700 17px system-ui, -apple-system, Segoe UI, sans-serif; fill: #f0f6fc; }
+      .txt { font: 400 13px system-ui, -apple-system, Segoe UI, sans-serif; fill: #c9d1d9; }
+      .muted { font: 400 12px system-ui, -apple-system, Segoe UI, sans-serif; fill: #8b949e; }
+      .mono { font: 600 12px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #79c0ff; }
+      .ok { font: 600 12px system-ui, -apple-system, Segoe UI, sans-serif; fill: #3fb950; }
+      .warn { font: 600 12px system-ui, -apple-system, Segoe UI, sans-serif; fill: #d29922; }
+    </style>
+  </defs>
+
+  <rect class="bg" width="1100" height="580" rx="16" />
+  <text x="40" y="46" class="title">Discord Bot Setup — 4 Simple Steps</text>
+  <text x="40" y="70" class="subtitle">Visit discord.com/developers/applications — takes about 3 minutes and is completely free.</text>
+
+  <!-- Panel 1 -->
+  <rect class="panel" x="40" y="100" width="495" height="210" rx="14" />
+  <rect x="60" y="120" width="70" height="24" rx="12" fill="#1f6feb" />
+  <text x="95" y="136" text-anchor="middle" class="step-num">STEP 1</text>
+  <text x="142" y="138" class="h3">Create App &amp; Copy Bot Token</text>
+  <rect class="mockup" x="60" y="158" width="455" height="132" rx="10" />
+  <text x="78" y="182" class="txt">1. Click <tspan font-weight="700" fill="#f0f6fc">New Application</tspan> -&gt; name it (e.g. My Assistant).</text>
+  <text x="78" y="206" class="txt">2. On General Information, copy <tspan class="mono">Application ID</tspan>.</text>
+  <text x="78" y="230" class="txt">3. Open the <tspan font-weight="700" fill="#f0f6fc">Bot</tspan> tab -&gt; click <tspan font-weight="700" fill="#f0f6fc">Reset Token</tspan> -&gt; copy token.</text>
+  <text x="78" y="256" class="warn">Keep this token secret! Save it for DISCORD_BOT_TOKEN.</text>
+  <text x="78" y="276" class="muted">You do NOT need Message Content Intent for slash commands.</text>
+
+  <!-- Panel 2 -->
+  <rect class="panel" x="565" y="100" width="495" height="210" rx="14" />
+  <rect x="585" y="120" width="70" height="24" rx="12" fill="#238636" />
+  <text x="620" y="136" text-anchor="middle" class="step-num">STEP 2</text>
+  <text x="667" y="138" class="h3">Invite Bot to Your Private Server</text>
+  <rect class="mockup" x="585" y="158" width="455" height="132" rx="10" />
+  <text x="603" y="182" class="txt">Open <tspan font-weight="700" fill="#f0f6fc">OAuth2 -&gt; URL Generator</tspan>:</text>
+  <text x="603" y="206" class="ok">[x] bot    [x] applications.commands</text>
+  <text x="603" y="230" class="txt">Bot Permissions: <tspan class="ok">Send Messages</tspan>, <tspan class="ok">Create Public Threads</tspan>,</text>
+  <text x="603" y="250" class="txt"><tspan class="ok">Read Message History</tspan>, <tspan class="ok">Attach Files</tspan>, <tspan class="ok">Manage Channels</tspan>*</text>
+  <text x="603" y="276" class="muted">*Only needed if you want /project forum to create channels.</text>
+
+  <!-- Panel 3 -->
+  <rect class="panel" x="40" y="335" width="495" height="210" rx="14" />
+  <rect x="60" y="355" width="70" height="24" rx="12" fill="#6e40c9" />
+  <text x="95" y="371" text-anchor="middle" class="step-num">STEP 3</text>
+  <text x="142" y="373" class="h3">Turn On Developer Mode</text>
+  <rect class="mockup" x="60" y="393" width="455" height="132" rx="10" />
+  <text x="78" y="420" class="txt">Inside the Discord app (desktop or web):</text>
+  <text x="78" y="446" class="txt">1. Open <tspan font-weight="700" fill="#f0f6fc">User Settings</tspan> (gear icon).</text>
+  <text x="78" y="470" class="txt">2. Click <tspan font-weight="700" fill="#f0f6fc">Advanced</tspan>.</text>
+  <text x="78" y="494" class="txt">3. Toggle <tspan font-weight="700" fill="#3fb950">Developer Mode ON</tspan>.</text>
+  <rect x="405" y="476" width="60" height="26" rx="13" fill="#238636" />
+  <circle cx="451" cy="489" r="9" fill="#ffffff" />
+
+  <!-- Panel 4 -->
+  <rect class="panel" x="565" y="335" width="495" height="210" rx="14" />
+  <rect x="585" y="355" width="70" height="24" rx="12" fill="#9e6a03" />
+  <text x="620" y="371" text-anchor="middle" class="step-num">STEP 4</text>
+  <text x="667" y="373" class="h3">Right-Click to Copy 3 IDs</text>
+  <rect class="mockup" x="585" y="393" width="455" height="132" rx="10" />
+  <text x="603" y="420" class="txt">• Right-click your <tspan font-weight="700" fill="#f0f6fc">Server icon</tspan> -&gt; Copy Server ID</text>
+  <text x="620" y="438" class="mono">DISCORD_GUILD_ID</text>
+  <text x="603" y="464" class="txt">• Right-click a <tspan font-weight="700" fill="#f0f6fc">Text Channel</tspan> -&gt; Copy Channel ID</text>
+  <text x="620" y="482" class="mono">DISCORD_CHANNEL_ID</text>
+  <text x="603" y="508" class="txt">• Right-click <tspan font-weight="700" fill="#f0f6fc">your own Avatar</tspan> -&gt; Copy User ID</text>
+  <text x="900" y="508" class="mono">DISCORD_ALLOWED_USER_IDS</text>
+</svg>

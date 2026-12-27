@@ -344,7 +344,7 @@ def main():
     parser.add_argument("--node-id", default=os.environ.get("FLEET_NODE_ID", socket.gethostname()))
     parser.add_argument("--display-name", default=os.environ.get("FLEET_DISPLAY_NAME", ""))
     parser.add_argument("--platform", default=os.environ.get("FLEET_PLATFORM", "linux"))
-    parser.add_argument("--mounts", default=os.environ.get("FLEET_MOUNTS", "/,/mnt/data"))
+    parser.add_argument("--mounts", default=os.environ.get("FLEET_MOUNTS", "/"))
     parser.add_argument("--services", default=os.environ.get("FLEET_SERVICES", ""))
     parser.add_argument("--rapl-file", default=os.environ.get("FLEET_RAPL_FILE", "/run/fleet-rapl.json"))
     parser.add_argument("--dry-run", action="store_true")
