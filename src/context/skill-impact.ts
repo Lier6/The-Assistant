@@ -20,6 +20,13 @@ export const SKILL_RECOMMENDATION_LABELS_VI: Record<SkillRecommendation, string>
   reject: 'Bỏ qua',
 };
 
+export const SKILL_RECOMMENDATION_BUTTON_LABELS_VI: Record<SkillRecommendation, string> = {
+  install_full: 'Cài toàn bộ',
+  install_partial: 'Cài 1 phần',
+  merge_project: 'Gộp project',
+  reject: 'Bỏ qua',
+};
+
 export interface SkillImpactSignalsInput {
   charCount?: number;
   hardcodedPaths?: readonly string[];
