@@ -105,6 +105,8 @@ export interface ExecuteTaskInput {
   dryRun?: boolean;
   signal?: AbortSignal;
   onRunCreated?: (runId: string) => void;
+  /** Fired once a route/worker is resolved (and again on phase/failover switches). */
+  onRouteResolved?: (info: { routeDecision: RouteDecisionSummary; workerName: string }) => void;
   /** Fired after every worker step (incl. failed ones) so callers can attribute usage per CLI. */
   onStepUsage?: (info: StepUsageInfo) => void;
   isolation?: IsolationMode;
@@ -1094,6 +1096,9 @@ export class TaskExecutionEngine {
     const routeDecision = this.applyExplicitHarnessOverride(baseRoute, input.harness, input.model);
     const worker = this.resolveWorker(routeDecision);
     const effectiveHarness = this.harnessFromDriver(routeDecision.driver);
+    if (!input.dryRun) {
+      input.onRouteResolved?.({ routeDecision, workerName: worker.name });
+    }
 
     let preparedWorktree: PreparedWorktree | undefined;
     if (effectiveIsolation === 'worktree') {
@@ -1236,6 +1241,7 @@ export class TaskExecutionEngine {
       stepWorker: WorkerAdapter,
       task: ReturnType<typeof buildWorkerTask>,
     ): Promise<StepOutcome> => {
+      input.onRouteResolved?.({ routeDecision: route, workerName: stepWorker.name });
       let usage: WorkerUsage | undefined;
       try {
         return await this.orchestrator.runStep({
