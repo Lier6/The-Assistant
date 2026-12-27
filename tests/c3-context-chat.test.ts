@@ -330,6 +330,16 @@ test('C3: AgyCliAdapter supports 300s default timeout, live progress events, eff
   assert.match(embeddedRes.handoff.reply ?? '', /```bash\nsudo bash/);
   assert.doesNotMatch(embeddedRes.handoff.reply ?? '', /"touchedFiles"/);
   assert.equal(embeddedRes.handoff.lessons?.length, 1);
+
+  // Strict mode (allowPlainTextChatFallback=false) must also extract unfenced JSON after leading prose.
+  const strictEmbeddedRes = await embeddedAdapter.execute({
+    runId: 'run_embedded_strict',
+    prompt: 'check',
+    cwd: process.cwd(),
+  });
+  assert.equal(strictEmbeddedRes.handoff.status, 'blocked');
+  assert.equal(strictEmbeddedRes.handoff.verifyStatus, 'PASS');
+  assert.equal(strictEmbeddedRes.handoff.summary, 'Đã kiểm chứng xong.');
 });
 
 test('C3: schema migration upgrades legacy projects CHECK constraint to accept-edits & default_tier', () => {

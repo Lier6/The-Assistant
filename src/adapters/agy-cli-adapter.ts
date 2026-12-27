@@ -1329,7 +1329,7 @@ export class AgyCliAdapter implements WorkerAdapter {
       return wrapResult(normalizeHandoffObject(candidate.handoff, this.name));
     }
     if (typeof candidate.result === 'string') {
-      return wrapResult(parseHandoffJson(candidate.result, this.name));
+      return wrapResult(extractWorkerHandoff(candidate.result, this.name, { allowPlainTextChatFallback }));
     }
     if (candidate.result && typeof candidate.result === 'object' && !Array.isArray(candidate.result)) {
       const resultObj = candidate.result as Record<string, unknown>;
@@ -1374,25 +1374,25 @@ export class AgyCliAdapter implements WorkerAdapter {
         try {
           return wrapResult(parseHandoffJson(unwrapped, this.name));
         } catch (err) {
-          if (allowPlainTextChatFallback) {
-            const rawResponse = resultObj.response.trim();
-            const extracted = extractLastJsonBlockAndProse(rawResponse);
-            if (extracted) {
-              try {
-                const handoff = parseHandoffJson(extracted.jsonText, this.name);
-                if (!handoff.reply && extracted.proseOutside) {
-                  handoff.reply = extracted.proseOutside;
-                }
-                return wrapResult(handoff);
-              } catch {
-                // Fall through to balanced JSON extraction or plain-text synthesis.
-              }
-            }
+          const rawResponse = resultObj.response.trim();
+          const extracted = extractLastJsonBlockAndProse(rawResponse);
+          if (extracted) {
             try {
-              return wrapResult(extractWorkerHandoff(rawResponse, this.name));
+              const handoff = parseHandoffJson(extracted.jsonText, this.name);
+              if (!handoff.reply && extracted.proseOutside) {
+                handoff.reply = extracted.proseOutside;
+              }
+              return wrapResult(handoff);
             } catch {
-              // Fall through to plain-text conversational synthesis.
+              // Fall through to balanced JSON extraction or plain-text synthesis.
             }
+          }
+          try {
+            return wrapResult(extractWorkerHandoff(rawResponse, this.name));
+          } catch {
+            // Fall through to plain-text conversational synthesis (chat mode) or fail closed.
+          }
+          if (allowPlainTextChatFallback) {
             const firstLine = rawResponse
               .split(/\r?\n/)
               .map((line) => line.replace(/^#+\s*/, '').trim())
@@ -1424,11 +1424,11 @@ export class AgyCliAdapter implements WorkerAdapter {
     if (candidate.message && typeof candidate.message === 'object' && !Array.isArray(candidate.message)) {
       const msgObj = candidate.message as Record<string, unknown>;
       if (typeof msgObj.content === 'string') {
-        return wrapResult(parseHandoffJson(msgObj.content, this.name));
+        return wrapResult(extractWorkerHandoff(msgObj.content, this.name, { allowPlainTextChatFallback }));
       }
     }
     if (typeof candidate.text === 'string') {
-      return wrapResult(parseHandoffJson(candidate.text, this.name));
+      return wrapResult(extractWorkerHandoff(candidate.text, this.name, { allowPlainTextChatFallback }));
     }
     return wrapResult(normalizeHandoffObject(candidate, this.name));
   }
@@ -1560,7 +1560,7 @@ export class AgyCliAdapter implements WorkerAdapter {
       return wrapResult(normalizeHandoffObject(rec.handoff, `${this.name}:acp`));
     }
     if (typeof rec.text === 'string') {
-      return wrapResult(parseHandoffJson(rec.text, `${this.name}:acp`));
+      return wrapResult(extractWorkerHandoff(rec.text, `${this.name}:acp`));
     }
     return wrapResult(normalizeHandoffObject(rec, `${this.name}:acp`));
   }

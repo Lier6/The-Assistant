@@ -70,6 +70,7 @@ export function wrapWorkerPrompt(input: WorkerPromptEnvelopeInput): string {
     '- NEVER read or modify real .env files, private keys, or credentials.',
     ...modeRules,
     outputRule,
+    '- Output ONLY that single JSON object with no leading or trailing prose (do not emit visible status updates while waiting on background tasks or subagents).',
   ];
 
   const safeAssistant = input.contextBlock?.trim();
