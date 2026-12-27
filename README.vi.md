@@ -75,7 +75,7 @@ Toàn bộ tính năng đã được gom gọn thành đúng 15 lệnh:
 
 ### Trò chuyện & Giao việc
 - `/help [topic]` — hướng dẫn nhanh toàn bộ lệnh (chỉ mình bạn thấy).
-- `/run prompt [workflow:plan|grill|goal] [workdir] [isolation] [harness] [tier] [split]` — xếp hàng tác vụ mới (`plan` chỉ đọc an toàn, `grill` hỏi chốt yêu cầu trước, `goal` tự chủ triển khai).
+- `/run prompt [workflow:plan|grill|goal] [workdir] [isolation] [harness] [tier] [split]` — xếp hàng tác vụ mới (`plan` chỉ đọc an toàn, `grill` hỏi chốt yêu cầu trước, `goal` tự chủ triển khai). Tự tạo thread mới trong kênh đã gắn project (hoặc dùng lại thread hiện tại), gửi đầy đủ `reply` vào thread và gỡ nút `Stop` khi hoàn tất.
 - `/stop` — dừng ngay tác vụ đang chạy.
 - `/compact [focus]` — tóm tắt thread dài thành bản ghi ngắn rồi mở phiên mới cho nhẹ quota.
 - `/new` — xóa phiên hội thoại hiện tại để bắt đầu mới hoàn toàn.
@@ -100,15 +100,30 @@ Toàn bộ tính năng đã được gom gọn thành đúng 15 lệnh:
 
 ---
 
+## Ra lệnh tự nhiên (0 tốn token, không cần gõ slash)
+
+Trong kênh hoặc thread đã gắn project, bạn có thể nhắn tiếng Việt (có/không dấu) hoặc tiếng Anh tự nhiên thay vì nhớ cú pháp slash:
+
+- **Đổi model/CLI/chế độ cho 1 lượt** (đầu câu có dấu phẩy/hai chấm/khoảng trắng, kèm `để`, hoặc cuối câu/ngoặc đơn):
+  - `xài opus cho prompt này, ...` / `xài opus đọc 4 repo` → `claude • opus` (`high`)
+  - `xài claude ...` / `xài claude review code này` → CLI `claude` (`auto`, không rò model ghim cũ của project; **Haiku chỉ chạy việc Opus giao**, gọi trực tiếp `xài haiku` sẽ tự nâng lên Sonnet bậc `low` kèm ghi chú)
+  - `xài orchestrator neon ...` / `xài orchestrator carbon ...` / `neon high` / `carbon` / `helium` / `agy` / `codex`
+  - Kết hợp modifier: `xài opus + worktree + chỉ đọc + bậc medium, ...`, `grill`, `goal`, `chia 2 pha`, `1 lượt`.
+- **Gọi nhanh lệnh slash bằng lời** (tin đơn, không kèm ảnh): `nén thread` (hỗ trợ `tập trung vào ...`), `lưu bài học`, `phiên mới`, `dừng lại`, `xem trạng thái`, `xem quota`, `mở bảng model`, `hướng dẫn`.
+- **Đổi cấu hình project lâu dài:** `đổi mặc định sang claude|agy|codex|auto`, `ghim <model>` (`ghim haiku` bị từ chối), `gỡ ghim`, `quay về auto`, `đổi bậc mặc định sang ...`, `đổi chia pha sang ...`.
+- **Chống hiểu nhầm:** Các câu hỏi/so sánh (`tại sao opus tốn nhiều tiền?`, `xài claude hay neon tốt hơn?`) không tự kích hoạt override.
+
+---
+
 ## Tham khảo kỹ thuật cho lập trình viên
 
 - **Runtime:** Node.js `>=24` (`node:sqlite`, TypeScript strip-types, `WebSocket` native, **0 npm dependency**).
 - **Entrypoint:** `bin/the-assistant.ts` (`check-env`, `status`, `run --dry-run`, `register-commands --dry-run`, `smoke-hitl`, `start`).
 - **Repo đi kèm:** **the Core** (`bin/the-core.ts`), giao tiếp hoàn toàn qua CLI `--json`.
 - **Lưu ý `.env`:** `bin/the-assistant.ts` không tự nạp `.env`; khi chạy tay hãy truyền `node --env-file=/duong/dan/the-assistant.env bin/the-assistant.ts ...`, còn khi chạy systemd thì dùng `EnvironmentFile=` trong `deploy/systemd/the-assistant.service`.
-- **5 module chính (`src/`):** `store/` (SQLite WAL), `policy/` (Safety Gate fail-closed), `adapters/` (`CoreCliAdapter`, `AgyCliAdapter`, opt-in `ClaudeCodeCliAdapter` & `CodexCliAdapter`), `discord/` (outbound Gateway + 15 lệnh song ngữ EN/VI + tách khối lệnh dễ copy trên điện thoại), `orchestrator/` (single-flight queue, chia pha `Architect -> Worker`, worktree manager, skill proposals, Hot-Repo Radar).
+- **5 module chính (`src/`):** `store/` (SQLite WAL), `policy/` (Safety Gate fail-closed), `adapters/` (`CoreCliAdapter`, `AgyCliAdapter`, opt-in `ClaudeCodeCliAdapter` & `CodexCliAdapter`), `discord/` (outbound Gateway + 15 lệnh song ngữ EN/VI + tách khối lệnh dễ copy trên điện thoại), `orchestrator/` (single-flight queue, `nl-intent.ts` phân tích ý định tự nhiên 0-token, chia pha `Architect -> Worker`, worktree manager, skill proposals, Hot-Repo Radar).
 - **Lịch sử thread & Claude:** Khi được phép sửa, route Opus lập kế hoạch rồi giao Sonnet/Haiku thi công (trừ khi ghim `strict`/`split:single`). Lượt mới trong thread kèm tối đa 8 lượt gần nhất / 8000 ký tự dưới dạng dữ liệu không tin cậy.
-- **Kiểm thử:** `npm test` (226 bài test `node:test`).
+- **Kiểm thử:** `npm test` (231 bài test `node:test`).
 
 ## Giấy phép
 

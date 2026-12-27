@@ -75,7 +75,7 @@ Everything is organized into 15 clean commands:
 
 ### Chat & Tasks
 - `/help [topic]` — quick guide to every command (visible only to you).
-- `/run prompt [workflow:plan|grill|goal] [workdir] [isolation] [harness] [tier] [split]` — queue a new task (`plan` reads safely, `grill` asks clarifying questions first, `goal` carries out the work).
+- `/run prompt [workflow:plan|grill|goal] [workdir] [isolation] [harness] [tier] [split]` — queue a new task (`plan` reads safely, `grill` asks clarifying questions first, `goal` carries out the work). Auto-creates a thread in bound channels (or reuses the active thread), posts the full reply inside the thread, and removes the Stop button once finished.
 - `/stop` — stop the task running right now.
 - `/compact [focus]` — summarize a long thread into a short note and start a fresh session to save quota.
 - `/new` — clear the current thread's session and start completely fresh.
@@ -100,6 +100,21 @@ Everything is organized into 15 clean commands:
 
 ---
 
+## Natural-Language Commands (0-Token, No Slash Needed)
+
+Inside any project-bound channel or thread, you can type plain English or Vietnamese (with or without diacritics) instead of memorizing slash flags:
+
+- **Per-turn overrides** (leading phrase separated by comma/colon/space, `to`/`để`, or trailing/parenthesized):
+  - `use opus for this prompt, ...` / `xài opus đọc 4 repo` → `claude • opus` (`high`)
+  - `xài claude ...` / `use claude review this file` → `claude` harness (`auto` tier, clears project's pinned model for that turn; **Haiku only runs work delegated by Opus**, so direct `xài haiku` bumps to Sonnet `low` with a note)
+  - `xài orchestrator neon ...` / `xài orchestrator carbon ...` / `neon high` / `carbon` / `helium` / `agy` / `codex`
+  - Chain modifiers: `xài opus + worktree + chỉ đọc + bậc medium, ...`, `grill`, `goal`, `phased`, `single`.
+- **Standalone slash shortcuts** (single-line, no attachments): `compact` / `nén thread` (supports `focus ...` / `tập trung vào ...`), `learn` / `lưu bài học`, `new session` / `phiên mới`, `stop` / `dừng lại`, `status` / `xem trạng thái`, `usage` / `xem quota`, `model panel` / `mở bảng model`, `help` / `hướng dẫn`.
+- **Persistent project settings:** `đổi mặc định sang claude|agy|codex|auto`, `ghim <model>` (`ghim haiku` is rejected), `gỡ ghim` / `clear model`, `quay về auto` / `reset model`, `đổi bậc mặc định sang ...`, `đổi chia pha sang ...`.
+- **False-positive guards:** Questions and comparisons (e.g., `tại sao opus tốn nhiều tiền?`, `xài claude hay neon tốt hơn?`) do not trigger overrides.
+
+---
+
 ## Developer & Architecture Reference
 
 - **Runtime:** Node.js `>=24` (`node:sqlite`, native TypeScript strip-types, native `WebSocket`, **0 npm dependencies**).
@@ -111,9 +126,9 @@ Everything is organized into 15 clean commands:
   - `src/policy/` — Fail-closed Safety Gate (`AUTO_APPROVE` vs `HITL_REQUIRED` for secrets, destructive git, deletions, privileged commands, repeated errors, or invalid handoffs). Single read-only `systemctl is-active|is-enabled|show` checks and one literal `/tmp/agy-*` cleanup do not trigger approval cards.
   - `src/adapters/` — `CoreCliAdapter`, `AgyCliAdapter` (`stream-json` / `acp`), plus opt-in `ClaudeCodeCliAdapter` and `CodexCliAdapter`.
   - `src/discord/` — Outbound-only Discord Gateway WebSocket, bilingual EN/VI slash commands, mobile-friendly command message splitting, Embed cards, and strict `DISCORD_ALLOWED_USER_IDS` allowlist.
-  - `src/orchestrator/` — Single-flight queue, 3-stage load routing + quota failover + 2-phase `Architect -> Worker` splitting, worktree manager, skill proposals, and Hot-Repo Radar.
+  - `src/orchestrator/` — Single-flight queue, 0-token NL intent router (`nl-intent.ts`), 3-stage load routing + quota failover + 2-phase `Architect -> Worker` splitting, worktree manager, skill proposals, and Hot-Repo Radar.
 - **Claude & Thread History:** When edits are allowed, Opus plans first and delegates edits to Sonnet/Haiku (unless `strict` or `split:single` is pinned). Thread turns carry recent history (up to 8 turns / 8000 chars) as untrusted data across CLI switches.
-- **Verification:** `npm test` (226 native `node:test` tests).
+- **Verification:** `npm test` (231 native `node:test` tests).
 
 ## License
 
