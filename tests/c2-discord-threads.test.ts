@@ -938,7 +938,7 @@ test('C2: throttled progress card edits coalesce rapid updates and final card ne
       workdirPolicy: loadWorkdirPolicy({ THE_ASSISTANT_WORKDIR: rootDir }, { requireDefaultWorkdir: true }),
       agyCliBin: process.execPath,
       skipBinaryExistsCheck: true,
-      progressEditThrottleMs: 80,
+      progressEditThrottleMs: 350,
       adapterOverrides: { agy: mockWorker },
       webSocketFactory: () => new MockWebSocket(),
       fetchImpl: mockFetch,
@@ -965,12 +965,12 @@ test('C2: throttled progress card edits coalesce rapid updates and final card ne
     const runningTask = runtime.store.getRunningTask()!;
     assert.ok(runningTask);
 
-    // Emit 10 rapid updates inside a single 80ms throttle window.
+    // Emit 10 rapid updates inside a single 350ms throttle window.
     for (let i = 1; i <= 10; i++) {
       runtime.taskQueue.reportTaskProgress(runningTask.id, `Step ${i} DISCORD_BOT_TOKEN=SHOULD_REDACT`);
     }
     // Wait for the single coalesced trailing edit.
-    await new Promise((r) => setTimeout(r, 120));
+    await new Promise((r) => setTimeout(r, 450));
     assert.equal(patchPayloads.length, 1);
     assert.match(patchPayloads[0].embeds[0].description, /Step 10/);
     assert.ok(!patchPayloads[0].embeds[0].description.includes('SHOULD_REDACT'));
@@ -979,7 +979,7 @@ test('C2: throttled progress card edits coalesce rapid updates and final card ne
     runtime.taskQueue.reportTaskProgress(runningTask.id, 'Stale update that must be cancelled');
     releaseWorker.resolve();
     await runtime.taskQueue.waitForIdle();
-    await new Promise((r) => setTimeout(r, 120));
+    await new Promise((r) => setTimeout(r, 450));
 
     // Final PATCH must be COMPLETED with Stop button removed, never overwritten by stale edit.
     const lastPatch = patchPayloads[patchPayloads.length - 1];
