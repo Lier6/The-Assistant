@@ -1284,7 +1284,7 @@ export class TaskExecutionEngine {
       activeRoute.driver,
     );
     if (
-      effectiveSplit === 'auto' &&
+      (effectiveSplit === 'auto' || effectiveSplit === 'phased') &&
       nativeOrchestratorActive &&
       activeRoute.decomposition?.shouldDecompose === true
     ) {
@@ -1297,13 +1297,15 @@ export class TaskExecutionEngine {
     const shouldRunPhasedSplit =
       !input.signal?.aborted &&
       allowEdits &&
-      !input.conversationId &&
       !strictPinActive &&
+      !nativeOrchestratorActive &&
       (effectiveSplit === 'phased' ||
         (effectiveSplit === 'auto' &&
           tier === 'auto' &&
-          !nativeOrchestratorActive &&
           activeRoute.decomposition?.shouldDecompose === true));
+
+    // Phase 1 may resume the thread's session; a same-CLI phase 2 then continues it.
+    let phasedSession: { harness: string; conversationId: string } | undefined;
 
     if (shouldRunPhasedSplit) {
       const coordTier = toConcreteTier(activeRoute.decomposition?.coordinatorTier, 'high');
@@ -1344,7 +1346,7 @@ export class TaskExecutionEngine {
           prompt: buildArchitectPrompt(prompt),
           mode: 'plan',
           allowEdits: false,
-          conversationId: null,
+          conversationId: conversationIdFor(coordRoute) ?? null,
         }),
       );
 
@@ -1509,6 +1511,13 @@ export class TaskExecutionEngine {
         activeWorker = this.resolveWorker(activeRoute);
         phasedSplitUsed = true;
         activeTaskPrompt = buildImplementationPrompt(blueprintText, prompt);
+        const resumedId = conversationIdFor(coordRoute);
+        if (resumedId && phase1Outcome.outcome === 'auto_approved') {
+          phasedSession = {
+            harness: this.harnessFromDriver(coordRoute.driver),
+            conversationId: phase1Outcome.conversationId ?? resumedId,
+          };
+        }
         const workerModelLabel = activeRoute.modelId ?? activeRoute.groupId;
         input.onProgress?.(
           `🛠️ Phase 2/2 [${activeRoute.effectiveTier.toUpperCase()} • ${workerModelLabel}]: Triển khai code & chạy kiểm chứng...`,
@@ -1534,10 +1543,14 @@ export class TaskExecutionEngine {
         || input.signal?.aborted
         || !isClaudeOpusRoute(architectRoute)
       ) {
+        const resume =
+          phasedSession && this.harnessFromDriver(activeRoute.driver) === phasedSession.harness
+            ? { conversationId: phasedSession.conversationId, skipHistory: true }
+            : {};
         return runTrackedStep(
           activeRoute,
           activeWorker,
-          buildWorkerTask(activeRoute, { prompt: activeTaskPrompt }),
+          buildWorkerTask(activeRoute, { prompt: activeTaskPrompt, ...resume }),
         );
       }
 
