@@ -51,6 +51,7 @@ The fast 3-step flow:
 1. Clone both repos into `~/apps` (your normal user folder — never `/opt`, zero `sudo git clone`).
 2. Paste **one prompt** into your existing AI CLI (`agy`, `claude`, or `codex`) to copy the curated routing preset (`the-core/config/routing.preset.agy-claude.example.json`), create `.env`, and run tests.
 3. For 24/7 Linux `systemd` deployment, run **one single command**: `sudo bash ~/apps/the-assistant/deploy/install-linux.sh` (handles staging tests, backup, `/opt` runtime copies, `systemd`, and automatic rollback).
+   Before using it: enable **Message Content Intent**, sign in `agy` for the `the-assistant` service user (see [SETUP](docs/SETUP.md)), and note that new projects start in read-only `plan`. In `turbo` the safety gate reviews results only **after** the run.
 
 ---
 
@@ -111,7 +112,7 @@ Inside any project-bound channel or thread, you can type plain English or Vietna
   - Chain modifiers: `xài opus + worktree + chỉ đọc + bậc medium, ...`, `grill`, `goal`, `phased`, `single`.
 - **Standalone slash shortcuts** (single-line, no attachments): `compact` / `nén thread` (supports `focus ...` / `tập trung vào ...`), `learn` / `lưu bài học`, `new session` / `phiên mới`, `stop` / `dừng lại`, `status` / `xem trạng thái`, `usage` / `xem quota`, `model panel` / `mở bảng model`, `help` / `hướng dẫn`.
 - **Persistent project settings:** `đổi mặc định sang claude|agy|codex|auto`, `ghim <model>` (`ghim haiku` is rejected), `gỡ ghim` / `clear model`, `quay về auto` / `reset model`, `đổi bậc mặc định sang ...`, `đổi chia pha sang ...`.
-- **False-positive guards:** Questions and comparisons (e.g., `tại sao opus tốn nhiều tiền?`, `xài claude hay neon tốt hơn?`) do not trigger overrides.
+- **False-positive guards:** A directive at the end of a prompt must follow punctuation, sit in parentheses, or say `for this prompt`; negated ones (`review repo, don't use claude`) are ignored. Questions and comparisons (e.g., `tại sao opus tốn nhiều tiền?`, `xài claude hay neon tốt hơn?`) do not trigger overrides.
 
 ---
 

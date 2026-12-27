@@ -841,7 +841,8 @@ function cmdStart(): number {
       ...(userProfilePath ? { userProfilePath } : {}),
       ...(personalMemoryPath ? { personalMemoryPath } : {}),
       ...(dynamicSkillsDir ? { dynamicSkillsDir } : {}),
-      defaultBoundMode: 'turbo',
+      // Newly bound projects start read-only; raise per project with /project config.
+      defaultBoundMode: 'plan',
       autoLearning,
     },
     radarOptions,

@@ -80,7 +80,7 @@ chmod 600 ~/.config/the-assistant/the-assistant.env
 
 1. Mở `https://discord.com/developers/applications` -> **New Application**.
 2. Ở **General Information**, copy **Application ID** -> `DISCORD_APPLICATION_ID`.
-3. Vào tab **Bot** -> **Reset Token** -> copy token -> `DISCORD_BOT_TOKEN`. *(Giữ bí mật. **Không** cần bật Message Content Intent.)*
+3. Vào tab **Bot** -> **Reset Token** -> copy token -> `DISCORD_BOT_TOKEN`. *(Giữ bí mật.)* Cùng trang đó, bật **Privileged Gateway Intents -> Message Content Intent** (bắt buộc để chat trong kênh; không bật thì Discord ngắt kết nối với mã `4014`).
 4. Vào **OAuth2 -> URL Generator**:
    - **Scopes:** `bot` và `applications.commands`.
    - **Bot Permissions:** `Send Messages`, `Create Public Threads`, `Send Messages in Threads`, `Read Message History`, `Attach Files`, và `Manage Channels` *(chỉ cần nếu muốn `/project forum` tự tạo kênh)*.
@@ -121,11 +121,17 @@ sudo bash ~/apps/the-assistant/deploy/install-linux.sh
 
 Script này tự làm trọn gói an toàn:
 1. Stage mã nguồn `the-assistant` và chạy `npm test` bằng **user thường** trước khi đụng vào `/opt`.
-2. Tự tạo user/group `the-assistant` (nếu chưa có), thêm user của bạn vào group và tạo thư mục `WORKDIR` (`~/workspaces`, quyền `2775` setgid) để cả bạn/AI và daemon làm việc không xung đột quyền.
+2. Tự tạo user/group `the-assistant` (nếu chưa có), thêm user của bạn vào group và tạo thư mục `WORKDIR` (`/opt/workspaces`, quyền `2775` setgid; đường dẫn trong `/home` bị từ chối vì service không nhìn thấy) để cả bạn/AI và daemon làm việc không xung đột quyền.
 3. Tạo `/etc/the-assistant/the-assistant.env` (chỉ tạo lần đầu, copy từ `~/.config/the-assistant/the-assistant.env` nếu có, **không bao giờ** ghi đè file `.env` đã tồn tại, quyền `600`).
 4. Dừng service (nếu đang chạy) và backup code + SQLite WAL/SHM sang `/var/backups/the-assistant/<timestamp>`.
 5. Sync bản runtime sạch của `the-core` và `the-assistant` sang `/opt/` (giữ nguyên `config/routing.local.json`, tự rebuild FTS5) — **repo gốc trong `~/apps/` vẫn 100% thuộc quyền bạn**.
 6. Cài/cập nhật `/etc/systemd/system/the-assistant.service`, đối chiếu SHA-256 và khởi động dịch vụ (tự rollback nếu có bất kỳ lỗi nào).
+
+**Đăng nhập AI CLI cho user của service.** Daemon chạy bằng user `the-assistant`, không dùng được phiên đăng nhập của bạn. Cài `agy` ngoài `/home` (ví dụ `/usr/local/bin`), đăng nhập một lần rồi restart service. Script cài đặt sẽ cảnh báo khi còn thiếu bước này.
+
+```bash
+sudo -u the-assistant -H env AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true agy
+```
 
 > **Khi muốn cập nhật bản mới:** `git pull` trong `~/apps/the-core` và `~/apps/the-assistant`, rồi chạy lại đúng lệnh `sudo bash ~/apps/the-assistant/deploy/install-linux.sh`.
 > **Xem log live:** `sudo journalctl -u the-assistant -f`
@@ -148,7 +154,7 @@ Dùng script PowerShell Task Scheduler (giữ `.env` ngoài git):
 1. `/help` — mở bảng hướng dẫn nhanh (ephemeral).
 2. `/project bind` — gắn kênh hoặc forum với thư mục dự án trong `THE_ASSISTANT_WORKDIR`.
 3. `/model` — mở bảng dropdown chọn **Auto**, ghim model/CLI, **Flexible / Strict**, **Tier / Capability**, và diễn tập 0-token bằng `/model test:<nội dung>`.
-4. `/run` — giao task trong thread riêng (mặc định `plan` chỉ đọc; đổi sang `accept-edits` hoặc `turbo` trong `/project config` khi cần sửa code).
+4. `/run` — giao task trong thread riêng (mặc định `plan` chỉ đọc; đổi sang `accept-edits` hoặc `turbo` trong `/project config` khi cần sửa code). Project mới bind cũng bắt đầu ở `plan`; project đã bind giữ mode cũ. Ở `turbo`, safety gate chỉ chấm kết quả **sau khi chạy xong**, không chặn được lệnh trước khi nó thực thi.
 5. `/status` & `/usage` — theo dõi hàng đợi và lượng quota AI còn lại.
 
 ---

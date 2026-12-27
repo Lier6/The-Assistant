@@ -36,6 +36,8 @@ RUN_USER="${SUDO_USER:-}"
 TS="$(date +%Y%m%d-%H%M%S)"
 BACKUP_DIR="${BACKUP_ROOT}/${TS}"
 STAGE_DIR="$(mktemp -d /var/tmp/the-assistant-stage.XXXXXX)"
+ARMED=0
+UNIT_WRITTEN=0
 SERVICE_WAS_ACTIVE=0
 SERVICE_STOPPED=0
 COPIED_ASSISTANT=0
@@ -54,7 +56,13 @@ for cmd in rsync node systemctl python3 sha256sum find sort xargs; do
   command -v "${cmd}" >/dev/null || die "${cmd} is required"
 done
 
-NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
+# The unit runs with ProtectHome=true, so node must live outside /home and /root.
+NODE_BIN="$(command -v node)"
+case "$(readlink -f "${NODE_BIN}")" in
+  /home/*|/root/*) die "node at ${NODE_BIN} is under a home directory; the service cannot run it. Install Node.js 24 system-wide" ;;
+esac
+
+NODE_MAJOR="$("${NODE_BIN}" -p 'process.versions.node.split(".")[0]')"
 if [[ ! "${NODE_MAJOR}" =~ ^[0-9]+$ || "${NODE_MAJOR}" -lt 24 ]]; then
   die "Node.js >= 24 is required (found $(node -v))"
 fi
@@ -64,7 +72,17 @@ fi
 
 SUDO_HOME="$(getent passwd "${RUN_USER}" | cut -d: -f6)"
 [[ -n "${SUDO_HOME}" && -d "${SUDO_HOME}" ]] || die "could not resolve home directory for ${RUN_USER}"
-WORKDIR="${THE_ASSISTANT_WORKDIR:-${SUDO_HOME}/workspaces}"
+# An existing env file is never rewritten, so its workdir wins over the installer default.
+EXISTING_WORKDIR=""
+if [[ -f "${ENV_FILE}" ]]; then
+  EXISTING_WORKDIR="$(sed -n 's/^THE_ASSISTANT_WORKDIR=//p' "${ENV_FILE}" | tail -n 1 | tr -d "\"'\r")"
+fi
+WORKDIR="${EXISTING_WORKDIR:-${THE_ASSISTANT_WORKDIR:-/opt/workspaces}}"
+[[ "${WORKDIR}" == /* && "${WORKDIR}" != "/" ]] || die "workdir must be an absolute path other than /: ${WORKDIR}"
+case "$(realpath -m "${WORKDIR}")" in
+  /|/home|/home/*|/root|/root/*|/run/user/*)
+    die "workdir ${WORKDIR} is hidden from the service (ProtectHome=true). Set THE_ASSISTANT_WORKDIR=/opt/workspaces (in ${ENV_FILE} if it exists)" ;;
+esac
 USER_ENV_SEED="${SUDO_HOME}/.config/the-assistant/the-assistant.env"
 
 # Paths deploy must never copy, delete, or overwrite on the destination.
@@ -89,8 +107,7 @@ CORE_EXCLUDES=(
   --exclude='.git/'
   --exclude='node_modules/'
   --exclude='config/routing.local.json'
-  --exclude='data/memory/*.sqlite*'
-  --exclude='data/breaker*.sqlite*'
+  --exclude='/data/'
 )
 
 manifest() {
@@ -101,28 +118,46 @@ manifest() {
       -print0 | sort -z | xargs -0 sha256sum )
 }
 
-rollback() {
-  local reason="$1"
-  log "ROLLBACK: ${reason}"
-  if [[ "${COPIED_ASSISTANT}" -eq 1 && -d "${BACKUP_DIR}/assistant" ]]; then
+restore_previous() {
+  if [[ "${COPIED_ASSISTANT}" -eq 1 && -f "${BACKUP_DIR}/assistant/bin/the-assistant.ts" ]]; then
     rsync -a --delete "${ASSISTANT_EXCLUDES[@]}" "${BACKUP_DIR}/assistant/" "${ASSISTANT_DEST}/" \
       && log "restored ${ASSISTANT_DEST} from backup" \
       || log "WARNING: assistant restore failed; inspect ${BACKUP_DIR}/assistant"
   fi
-  if [[ "${COPIED_CORE}" -eq 1 && -d "${BACKUP_DIR}/core" ]]; then
+  if [[ "${COPIED_CORE}" -eq 1 && -f "${BACKUP_DIR}/core/bin/the-core.ts" ]]; then
     rsync -a --delete "${CORE_EXCLUDES[@]}" "${BACKUP_DIR}/core/" "${CORE_DEST}/" \
       && log "restored ${CORE_DEST} from backup" \
       || log "WARNING: core restore failed; inspect ${BACKUP_DIR}/core"
   fi
+  if [[ "${UNIT_WRITTEN}" -eq 1 && -f "${BACKUP_DIR}/unit.service" ]]; then
+    cp -a "${BACKUP_DIR}/unit.service" "${UNIT_FILE}" && systemctl daemon-reload \
+      && log "restored previous ${UNIT_FILE}" \
+      || log "WARNING: unit restore failed; inspect ${BACKUP_DIR}/unit.service"
+  fi
   if [[ "${SERVICE_STOPPED}" -eq 1 && "${SERVICE_WAS_ACTIVE}" -eq 1 ]]; then
-    systemctl start "${SERVICE}" && log "restarted ${SERVICE} on previous code" \
+    systemctl restart "${SERVICE}" && log "restarted ${SERVICE} on previous code" \
       || log "WARNING: failed to restart ${SERVICE}; check journalctl -u ${SERVICE}"
   fi
+}
+
+rollback() {
+  log "ROLLBACK: $1"
   exit 1
 }
 
-cleanup_stage() { rm -rf -- "${STAGE_DIR}"; }
-trap cleanup_stage EXIT
+on_exit() {
+  local rc=$?
+  trap - EXIT
+  set +e
+  if [[ "${rc}" -ne 0 && "${ARMED}" -eq 1 ]]; then
+    log "install failed (exit ${rc}); restoring previous state"
+    restore_previous
+  fi
+  rm -rf -- "${STAGE_DIR}"
+  exit "${rc}"
+}
+trap on_exit EXIT
+trap 'exit 130' INT TERM HUP
 
 # 1. Stage the-assistant and run unit tests unprivileged BEFORE touching /opt or stopping service.
 log "1/7 staging ${ASSISTANT_SRC} -> ${STAGE_DIR}"
@@ -166,14 +201,14 @@ if [[ ! -f "${ENV_FILE}" ]]; then
     cp "${ASSISTANT_SRC}/.env.example" "${ENV_FILE}"
     log "created ${ENV_FILE} from .env.example"
   fi
-  python3 - "${ENV_FILE}" "${CORE_DEST}" "${STATE_DIR}" "${WORKDIR}" <<'PY'
+  python3 - "${ENV_FILE}" "${CORE_DEST}" "${STATE_DIR}" "${WORKDIR}" "${NODE_BIN}" <<'PY'
 import re, sys
 
-env_path, core_dest, state_dir, workdir = sys.argv[1:5]
+env_path, core_dest, state_dir, workdir, node_bin = sys.argv[1:6]
 updates = {
     "THE_ASSISTANT_DB_PATH": f"{state_dir}/data/the-assistant.sqlite",
     "THE_ASSISTANT_LOG_DIR": f"{state_dir}/logs",
-    "THE_CORE_BIN": "node",
+    "THE_CORE_BIN": node_bin,
     "THE_CORE_ENTRY": f"{core_dest}/bin/the-core.ts",
     "THE_CORE_ROOT": core_dest,
     "THE_ASSISTANT_WORKDIR": workdir,
@@ -206,12 +241,24 @@ else
   log "keeping existing ${ENV_FILE} untouched"
 fi
 
+# The service user needs its own reachable, signed-in AI CLI. Warn early (non-fatal).
+AGY_BIN="$(sed -n 's/^AGY_CLI_BIN=//p' "${ENV_FILE}" | tail -n 1 | tr -d "\"'\r")"
+AGY_BIN="${AGY_BIN:-agy}"
+SERVICE_PATH="${STATE_DIR}/.local/bin:$(dirname "${NODE_BIN}"):/usr/local/bin:/usr/bin:/bin"
+if ! runuser -u "${SERVICE_USER}" -- env HOME="${STATE_DIR}" PATH="${SERVICE_PATH}" \
+  AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true AGY_CLI_DISABLE_AUTO_UPDATE=true \
+  bash -c 'cd "$HOME" && p="$(command -v "$1")" && case "$(readlink -f "$p")" in /home/*|/root/*) exit 1 ;; esac && timeout 60 "$p" models' \
+  _ "${AGY_BIN}" </dev/null >/dev/null 2>&1; then
+  log "WARNING: user ${SERVICE_USER} cannot run '${AGY_BIN} models'. Install agy outside /home and sign in as that user (see docs/SETUP.md)."
+fi
+
 # 4. Stop active service (if running) and back up existing runtime trees + SQLite state.
 if systemctl is-active --quiet "${SERVICE}" 2>/dev/null; then
   SERVICE_WAS_ACTIVE=1
   log "4/7 stopping active ${SERVICE}"
-  systemctl stop "${SERVICE}"
+  ARMED=1
   SERVICE_STOPPED=1
+  systemctl stop "${SERVICE}"
 else
   log "4/7 ${SERVICE} is not currently running"
 fi
@@ -227,7 +274,14 @@ if [[ -d "${STATE_DIR}" ]]; then
   find "${STATE_DIR}" -maxdepth 4 -type f \( -name '*.db' -o -name '*.sqlite' -o -name '*.sqlite-wal' -o -name '*.sqlite-shm' -o -name '*.db-wal' -o -name '*.db-shm' \) \
     -exec cp -a --parents {} "${BACKUP_DIR}/state/" \;
 fi
+if [[ -d "${CORE_DEST}/data" ]]; then
+  cp -a "${CORE_DEST}/data" "${BACKUP_DIR}/core-data"
+fi
+if [[ -f "${UNIT_FILE}" ]]; then
+  cp -a "${UNIT_FILE}" "${BACKUP_DIR}/unit.service"
+fi
 chmod -R go-rwx "${BACKUP_DIR}"
+ARMED=1
 log "backup saved to ${BACKUP_DIR}"
 
 # 5. Sync runtime copies of the-core and the-assistant to /opt/ (preserving routing.local.json).
@@ -238,8 +292,12 @@ if [[ -f "${CORE_SRC}/config/routing.local.json" && ! -f "${CORE_DEST}/config/ro
   cp "${CORE_SRC}/config/routing.local.json" "${CORE_DEST}/config/routing.local.json"
 fi
 mkdir -p "${CORE_DEST}/data/memory"
+# Lessons in data/ belong to the running service: add new ones, never overwrite or delete.
+if [[ -d "${CORE_SRC}/data" ]]; then
+  rsync -a --ignore-existing --exclude='*.sqlite*' "${CORE_SRC}/data/" "${CORE_DEST}/data/" || rollback "the-core data seed failed"
+fi
 chown -R "${SERVICE_USER}:${SERVICE_GROUP}" "${CORE_DEST}"
-runuser -u "${SERVICE_USER}" -- bash -c "cd '${CORE_DEST}' && node bin/the-core.ts memory rebuild --json >/dev/null" \
+runuser -u "${SERVICE_USER}" -- bash -c "cd '${CORE_DEST}' && '${NODE_BIN}' bin/the-core.ts memory rebuild --json >/dev/null" \
   || rollback "the-core memory rebuild failed"
 
 COPIED_ASSISTANT=1
@@ -249,11 +307,12 @@ chown -R "${SERVICE_USER}:${SERVICE_GROUP}" "${ASSISTANT_DEST}"
 
 # 6. Install/update systemd unit with exact runtime paths.
 log "6/7 installing systemd unit -> ${UNIT_FILE}"
+UNIT_WRITTEN=1
 python3 - "${ASSISTANT_SRC}/deploy/systemd/the-assistant.service" "${UNIT_FILE}" \
-  "${SERVICE_USER}" "${SERVICE_GROUP}" "${ASSISTANT_DEST}" "${ENV_FILE}" "${STATE_DIR}" "${WORKDIR}" <<'PY'
+  "${SERVICE_USER}" "${SERVICE_GROUP}" "${ASSISTANT_DEST}" "${ENV_FILE}" "${STATE_DIR}" "${WORKDIR}" "${CORE_DEST}" "${NODE_BIN}" "${SERVICE_PATH}" <<'PY'
 import sys
 
-src, dst, user, group, dest_dir, env_file, state_dir, workdir = sys.argv[1:9]
+src, dst, user, group, dest_dir, env_file, state_dir, workdir, core_dest, node_bin, service_path = sys.argv[1:12]
 with open(src, "r", encoding="utf-8") as f:
     text = f.read()
 
@@ -265,8 +324,9 @@ replacements = {
     "Environment=HOME=/var/lib/the-assistant": f"Environment=HOME={state_dir}",
     "Environment=XDG_CONFIG_HOME=/var/lib/the-assistant/.config": f"Environment=XDG_CONFIG_HOME={state_dir}/.config",
     "Environment=XDG_CACHE_HOME=/var/lib/the-assistant/.cache": f"Environment=XDG_CACHE_HOME={state_dir}/.cache",
-    "ExecStart=/usr/bin/node /opt/the-assistant/bin/the-assistant.ts start": f"ExecStart=/usr/bin/node {dest_dir}/bin/the-assistant.ts start",
-    "ReadWritePaths=/var/lib/the-assistant /opt/workspaces": f"ReadWritePaths={state_dir} {workdir}",
+    "ExecStart=/usr/bin/node /opt/the-assistant/bin/the-assistant.ts start": f"ExecStart={node_bin} {dest_dir}/bin/the-assistant.ts start",
+    "Environment=PATH=/var/lib/the-assistant/.local/bin:/usr/local/bin:/usr/bin:/bin": f"Environment=PATH={service_path}",
+    "ReadWritePaths=/var/lib/the-assistant /opt/workspaces /opt/the-core/data": f"ReadWritePaths={state_dir} {workdir} {core_dest}/data",
 }
 for old, new in replacements.items():
     text = text.replace(old, new)

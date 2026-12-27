@@ -821,3 +821,26 @@ test('HITL resolved card preserves original embed title, description, and fields
   assert.equal(resp.data.embeds[0].fields.find((f) => f.name === 'Run ID')?.value, 'run_abc123');
   assert.equal(resp.data.embeds[0].fields.find((f) => f.name === 'Status')?.value, 'REJECTED');
 });
+
+test('DiscordGatewayClient stops reconnecting on fatal close codes and explains the fix', async () => {
+  for (const code of [4004, 4013, 4014]) {
+    const sockets: MockWebSocket[] = [];
+    const logs: string[] = [];
+    const client = new DiscordGatewayClient({
+      config: loadDiscordConfig(VALID_ENV),
+      reconnectDelayMs: 1,
+      webSocketFactory: () => {
+        const ws = new MockWebSocket();
+        sockets.push(ws);
+        return ws;
+      },
+      onLog: (_level, eventType, message) => logs.push(`${eventType} ${message}`),
+    });
+    client.connect();
+    sockets[0]!.emit('close', { code });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(sockets.length, 1);
+    assert.ok(logs.some((l) => l.startsWith('discord_ws_fatal') && l.includes(String(code))));
+    client.disconnect();
+  }
+});
