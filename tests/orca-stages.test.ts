@@ -236,10 +236,13 @@ test('generic CLI adapter: validated spec, read-only refused without planArgs', 
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('feature config is opt-in and the default worktree root avoids git checkouts', () => {
+test('feature config has safe defaults and the default worktree root avoids git checkouts', () => {
   const off = loadFeatureConfig({});
   assert.equal(off.maxConcurrentTasks, 2);
-  assert.deepEqual(off.preExecTargets, []);
+  assert.deepEqual(off.preExecTargets, ['claude', 'agy', 'codex']);
+  assert.equal(off.turboRequiresWorktree, 'auto');
+  assert.deepEqual(loadFeatureConfig({ THE_ASSISTANT_PREEXEC_GATE: 'off' }).preExecTargets, []);
+  assert.equal(loadFeatureConfig({ THE_ASSISTANT_TURBO_REQUIRE_WORKTREE: 'false' }).turboRequiresWorktree, false);
   assert.equal(off.review, undefined);
   assert.equal(off.autoReview, false);
   assert.throws(() => loadFeatureConfig({ THE_ASSISTANT_GITHUB_SECRET: 'x' }), /REVIEW_PORT/);

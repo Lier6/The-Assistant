@@ -6,7 +6,7 @@
 
 > **Hiểu nhanh trong 30 giây:** Hãy tưởng tượng bạn nhắn vào kênh Discord riêng trên điện thoại: *"Sửa giúp lỗi này"*, *"Kiểm tra sao máy vừa khởi động lại"*, hay *"Tóm tắt dự án này"*. **the Assistant** nhận tin, nhờ **the Core** chọn model AI phù hợp và lục lại bài học cũ, rồi cho AI làm việc đúng trong thư mục cho phép. Khi kết quả có dấu hiệu rủi ro, bot **dừng lại hỏi bạn bằng nút Approve / Reject**.
 
-> **Giới hạn của lớp an toàn này:** project mới bắt đầu ở `plan` (chỉ đọc). Safety gate chấm báo cáo của AI **sau khi chạy**, nên mặc định ở `turbo` nó không chặn được lệnh trước khi lệnh thực thi; bật `THE_ASSISTANT_PREEXEC_GATE` để duyệt trước ([giới hạn](#chạy-song-song-duyệt-trước-và-review-diff)).
+> **An toàn mặc định:** project mới bắt đầu ở `plan` (chỉ đọc). Khi chuyển sang `turbo`: repo git được sửa trong **git worktree riêng** (không đụng checkout chính), và lệnh nguy hiểm phải được duyệt **trước khi chạy** ([giới hạn](#chạy-song-song-duyệt-trước-và-review-diff)).
 
 ![Cách the Assistant và the Core phối hợp với nhau](./docs/images/architecture.svg)
 
@@ -17,7 +17,7 @@
 Cần Node.js 24+, Git, một AI CLI đã đăng nhập (mặc định `agy`) và server Discord riêng. Hướng dẫn đầy đủ kèm hình: [`docs/SETUP.vi.md`](./docs/SETUP.vi.md) · [English](./docs/SETUP.md).
 
 1. **Clone** 2 repo vào `~/apps` (không clone vào `/opt`, không `sudo git clone`): [SETUP bước 1](./docs/SETUP.vi.md#bước-1--clone-2-repo-vào-thư-mục-cá-nhân-apps).
-2. **Cấu hình:** dán 1 prompt ở [SETUP bước 2](./docs/SETUP.vi.md#bước-2--nhờ-ai-tự-cấu-hình-toàn-bộ-khuyến-nghị) vào AI CLI. AI sẽ copy [preset phân loại](#preset-phân-loại-model--tự-khớp-version-mới), tạo file env và chạy test.
+2. **Cấu hình** bằng 1 lệnh (`cd ~/apps/the-assistant && node bin/the-assistant.ts setup`): hỏi 5 giá trị Discord (Enter để bỏ qua), tự điền đường dẫn, copy [preset định tuyến](#preset-phân-loại-model--tự-khớp-version-mới) và rebuild chỉ mục memory. Không ghi đè file đã có.
 3. **Tạo bot Discord**, dán 5 giá trị vào file env và chạy thử: [SETUP bước 3–4](./docs/SETUP.vi.md#bước-3--tạo-bot-discord-và-dán-5-giá-trị).
 4. **Chạy nền 24/7** trên Linux `systemd` (test staging, backup, sync runtime `/opt`, tự rollback nếu lỗi):
 
@@ -29,8 +29,8 @@ sudo bash ~/apps/the-assistant/deploy/install-linux.sh
 
 - [ ] Đã bật **Message Content Intent** cho bot.
 - [ ] Đã đăng nhập `agy` cho user service `the-assistant` (xem [SETUP](./docs/SETUP.vi.md)).
-- [ ] Đã biết project mới bắt đầu ở `plan` chỉ đọc; đổi bằng `THE_ASSISTANT_DEFAULT_MODE`.
-- [ ] Đã biết ở `turbo`, safety gate chỉ chấm kết quả **sau khi chạy**, trừ khi bật `THE_ASSISTANT_PREEXEC_GATE`.
+- [ ] Đã biết project mới bắt đầu ở `plan` chỉ đọc; muốn AI sửa file thì `/project config` đổi sang `turbo` (ở `plan`, `/run workflow:goal` cũng chỉ lập kế hoạch).
+- [ ] Đã biết ở `turbo`, thay đổi nằm trên nhánh worktree và cần merge; file chưa commit ở checkout chính không có trong worktree.
 
 Token sai hoặc thiếu intent thì service dừng (mã `78`).
 
@@ -52,8 +52,9 @@ Token sai hoặc thiếu intent thì service dừng (mã `78`).
 | Tính năng | Mặc định | Bật / chỉnh bằng |
 | --- | --- | --- |
 | Chạy song song | 2 slot | `THE_ASSISTANT_MAX_CONCURRENT_TASKS=1..8` |
-| Turbo luôn chạy trong worktree (nếu là repo git) | tắt | `THE_ASSISTANT_TURBO_REQUIRE_WORKTREE=true` |
-| Duyệt lệnh nguy hiểm **trước khi chạy** | tắt | `THE_ASSISTANT_PREEXEC_GATE=claude,agy,codex` hoặc `all` |
+| Turbo chạy trong git worktree (nếu là repo git) | **bật** | tắt: `THE_ASSISTANT_TURBO_REQUIRE_WORKTREE=false` |
+| Duyệt lệnh nguy hiểm **trước khi chạy** | **bật** (`all`) | `THE_ASSISTANT_PREEXEC_GATE=off` hoặc `claude,agy,codex` |
+| Link "Mở trong VS Code" | tắt | `THE_ASSISTANT_VSCODE_SSH_HOST=local` hoặc tên host SSH |
 | Trang review diff, comment theo dòng | tắt | `THE_ASSISTANT_REVIEW_PORT` (kèm `_HOST`, `_URL`) |
 | Nút Merge / Tạo PR trên trang review | tắt | `THE_ASSISTANT_REVIEW_ALLOW_PUBLISH=true` |
 | Model review lại diff (chỉ đọc) | tắt | `THE_ASSISTANT_AUTO_REVIEW=true` |
@@ -61,11 +62,20 @@ Token sai hoặc thiếu intent thì service dừng (mã `78`).
 | CLI tự khai báo | tắt | `THE_ASSISTANT_CLI_ADAPTERS=<file JSON>` |
 | Dọn memory định kỳ | tắt | `THE_ASSISTANT_MEMORY_MAINTENANCE_HOURS` (cần triển khai core trước) |
 
+- Worktree mặc định đặt ở `<THE_ASSISTANT_WORKDIR>/.worktrees`. Nếu workdir nằm trong một repo git và chưa đặt `WORKTREE_ROOT`, hoặc repo chưa có commit, `turbo` chạy thẳng trong checkout chính. Hết quota worktree thì task báo lỗi; dọn bằng `/worktree cleanup`.
 - Cùng thread hoặc thư mục trùng/lồng nhau vẫn chạy tuần tự. Task không dùng worktree ở thư mục gốc workspace sẽ chặn task không dùng worktree ở các project con.
 - Merge/PR bị từ chối khi còn task dùng cùng thread hoặc repo (kể cả lúc auto-review chưa xong); thử lại sau.
 - Cổng duyệt với `agy`/`codex` dùng shim trên `PATH` nên **không chặn được lệnh gọi bằng đường dẫn tuyệt đối**. Không trả lời thẻ thì lệnh bị từ chối.
 - Ai có link review đều xem và comment được. Webhook dùng chung cổng review: chỉ mở ra ngoài khi cần.
 - Tạo PR cần user chạy service đã có quyền `git push` và đăng nhập `gh`.
+
+---
+
+## Dùng với VS Code và terminal
+
+- Mở repo trong VS Code -> **Terminal -> Run Task**: `setup`, `check env`, `status`, `worktrees`, `test` (`.vscode/tasks.json`, đọc env ở `~/.config/the-assistant/the-assistant.env`).
+- Đặt `THE_ASSISTANT_VSCODE_SSH_HOST` để trang review và `worktree list` có link mở đúng worktree (`local`, hoặc host Remote-SSH).
+- Terminal: `run --prompt "..."` (chỉ `plan`) in luôn câu trả lời của AI.
 
 ---
 
@@ -150,7 +160,7 @@ Copy `the-core/config/routing.preset.agy-claude.example.json` sang `the-core/con
 ## Tham khảo kỹ thuật cho lập trình viên
 
 - **Runtime:** Node.js `>=24` (`node:sqlite`, TypeScript strip-types, `WebSocket` native, **0 npm dependency**).
-- **Entrypoint:** `bin/the-assistant.ts` (`check-env`, `status`, `run --dry-run`, `register-commands --dry-run`, `smoke-hitl`, `start`).
+- **Entrypoint:** `bin/the-assistant.ts` (`setup`, `check-env`, `status`, `run --dry-run`, `register-commands --dry-run`, `smoke-hitl`, `start`).
 - **Repo đi kèm:** **the Core** (`bin/the-core.ts`), giao tiếp hoàn toàn qua CLI `--json`.
 - **Lưu ý `.env`:** `bin/the-assistant.ts` không tự nạp `.env`; khi chạy tay hãy truyền `node --env-file=/duong/dan/the-assistant.env bin/the-assistant.ts ...`, còn khi chạy systemd thì dùng `EnvironmentFile=` trong `deploy/systemd/the-assistant.service`.
 - **Lịch sử thread & Claude:** Khi được phép sửa, route Opus lập kế hoạch rồi giao Sonnet/Haiku thi công (trừ khi ghim `strict`/`split:single`). Lượt mới trong thread kèm tối đa 8 lượt gần nhất / 8000 ký tự dưới dạng dữ liệu không tin cậy.

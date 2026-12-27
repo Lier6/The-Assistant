@@ -320,7 +320,7 @@ test('C4: /forum creates type-15 Forum channel via REST and binds project; HTTP 
     assert.equal(createdPayloads[0].name, 'demo-portal');
     assert.equal(createdPayloads[0].parent_id, '940000000000000001');
     assert.match(okRes.content, /<#950000000000000001>/);
-    assert.equal(runtime.store.getProjectByChannelId('950000000000000001')?.defaultMode, 'turbo');
+    assert.equal(runtime.store.getProjectByChannelId('950000000000000001')?.defaultMode, 'plan');
 
     statusToReturn = 403;
     const deniedRes = await runtime.taskQueue.handleSlashCommand({

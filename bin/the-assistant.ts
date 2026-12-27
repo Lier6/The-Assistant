@@ -1,5 +1,7 @@
 import path from 'node:path';
 import { defaultWorktreeRoot, loadFeatureConfig } from '../src/orchestrator/features.ts';
+import { vscodeUri } from '../src/review/editor-link.ts';
+import { nextSteps, runSetup, terminalAsk } from '../src/setup.ts';
 import {
   AdapterError,
   AdapterRegistry,
@@ -265,6 +267,7 @@ function printHelp(): void {
   console.log(`the-assistant v0.1.0 (zero dependencies, Node.js native + node:sqlite)
 
 Usage:
+  node bin/the-assistant.ts setup [--env <path>] [--workdir <dir>] [--core <dir>] [--yes]
   node bin/the-assistant.ts check-env [--json]
   node bin/the-assistant.ts status [--db <path>] [--json]
   node bin/the-assistant.ts recall --query "<text>" [--project <id>] [--limit <n>] [--db <path>] [--json]
@@ -343,6 +346,7 @@ function cmdCheckEnv(args: string[]): number {
   const autoLearning = parseAutoLearningEnv(process.env);
   const radar = parseRadarSchedulerConfig(process.env);
   const fleet = parseFleetConfig(process.env);
+  const features = loadFeatureConfig(process.env);
 
   const summary = {
     ok: true,
@@ -365,6 +369,10 @@ function cmdCheckEnv(args: string[]): number {
     hitlScheduler: {
       timeoutSec: hitlScheduler.timeoutSec,
       sweepIntervalSec: hitlScheduler.sweepIntervalSec,
+    },
+    safety: {
+      preExecGate: features.preExecTargets,
+      turboWorktree: features.turboRequiresWorktree,
     },
     execution: {
       defaultBoundMode,
@@ -617,6 +625,9 @@ async function cmdRun(args: string[]): Promise<number> {
       console.log(
         `RUN ${result.runId}: outcome=${result.stepOutcome?.outcome ?? 'unknown'} worker=${result.workerName} isolation=${result.isolation}${wtNote} group=${result.routeDecision.groupId}`,
       );
+      const outcome = result.stepOutcome;
+      const reply = outcome && 'reply' in outcome ? outcome.reply : undefined;
+      if (reply) console.log(redactSecrets(reply));
     }
 
     return result.stepOutcome?.outcome === 'step_failed' ? 1 : 0;
@@ -675,6 +686,8 @@ async function cmdWorktree(args: string[]): Promise<number> {
           console.log(
             `  ${wt.id} branch=${wt.branchName} state=${wt.isDirty ? 'dirty' : 'clean'} ahead=${wt.aheadCommits} path=${redactSecrets(wt.worktreePath)}`,
           );
+          const editor = vscodeUri(wt.worktreePath, process.env.THE_ASSISTANT_VSCODE_SSH_HOST);
+          if (editor) console.log(`    ${editor}`);
         }
       }
       return 0;
@@ -1006,6 +1019,26 @@ function cmdRecall(args: string[]): number {
   }
 }
 
+async function cmdSetup(args: string[]): Promise<number> {
+  assertAllowedFlags(args, new Set(['--env', '--workdir', '--core']), new Set(['--yes']));
+  const envPath = getFlagValue(args, '--env');
+  const workdir = getFlagValue(args, '--workdir');
+  const coreDir = getFlagValue(args, '--core');
+  const terminal = !args.includes('--yes') && process.stdin.isTTY ? terminalAsk() : undefined;
+  try {
+    const result = await runSetup({
+      ...(envPath ? { envPath } : {}),
+      ...(workdir ? { workdir } : {}),
+      ...(coreDir ? { coreDir } : {}),
+      ...(terminal ? { ask: terminal.ask } : {}),
+    });
+    for (const line of nextSteps(result)) console.log(line);
+    return 0;
+  } finally {
+    terminal?.close();
+  }
+}
+
 async function main(): Promise<number> {
   const args = process.argv.slice(2);
   if (args.length === 0 || args[0] === '--help' || args[0] === '-h') {
@@ -1018,6 +1051,7 @@ async function main(): Promise<number> {
   const asJson = cmd === 'smoke-hitl' || rest.includes('--json');
 
   try {
+    if (cmd === 'setup') return await cmdSetup(rest);
     if (cmd === 'check-env') return cmdCheckEnv(rest);
     if (cmd === 'status') return cmdStatus(rest);
     if (cmd === 'recall') return cmdRecall(rest);

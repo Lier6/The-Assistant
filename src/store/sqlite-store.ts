@@ -1907,7 +1907,7 @@ export class AssistantStore {
     if (!VALID_BUSY_INPUT_MODES.has(busyInputMode)) {
       throw new Error(`Invalid busyInputMode: ${String(busyInputMode)}`);
     }
-    const defaultMode = input.defaultMode ?? 'turbo';
+    const defaultMode = input.defaultMode ?? 'plan';
     if (!VALID_PROJECT_DEFAULT_MODES.has(defaultMode)) {
       throw new Error(`Invalid defaultMode: ${String(defaultMode)}`);
     }

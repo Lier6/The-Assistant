@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import { redactSecrets } from '../policy/redact.ts';
 import type { WorktreeRecord } from '../store/sqlite-store.ts';
+import { vscodeUri } from './editor-link.ts';
 import { createPullRequest, mergeWorktree, readWorktreeDiff } from './worktree-diff.ts';
 
 export interface ReviewComment {
@@ -29,6 +30,8 @@ export interface ReviewServerOptions {
   baseUrl?: string;
   /** Expose the Merge and PR buttons. Anyone holding a link can press them. */
   allowPublish?: boolean;
+  /** `local` or an SSH host for the "Open in VS Code" link. */
+  vscodeHost?: string;
   /** Runs Merge/PR exclusively; throws while a task is using the same thread or checkout. */
   withPublishLock?: (wt: WorktreeRecord, publish: () => Promise<string>) => Promise<string>;
   getWorktree: (id: string) => WorktreeRecord | null;
@@ -224,6 +227,7 @@ export class ReviewServer {
     const publish = this.options.allowPublish
       ? '<button id="pr">Tạo PR</button> <button id="merge">Merge</button>'
       : '';
+    const editor = vscodeUri(wt.worktreePath, this.options.vscodeHost);
     res.writeHead(200, {
       'content-type': 'text/html; charset=utf-8',
       'content-security-policy': `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; connect-src 'self'`,
@@ -235,6 +239,7 @@ export class ReviewServer {
 <style nonce="${nonce}">body{font:14px system-ui;margin:0 8px 90px;background:#111;color:#ddd}pre{margin:0;white-space:pre-wrap;word-break:break-all;padding:1px 4px}
 .a{background:#12331c}.d{background:#3b1618}.c{outline:2px solid #e3b341}.h{color:#8ab4f8}a{color:#8ab4f8}footer{position:fixed;bottom:0;left:0;right:0;background:#222;padding:8px}button{padding:10px}</style>
 <h2>${escapeHtml(wt.branchName)}</h2>
+${editor ? `<p><a href="${escapeHtml(editor)}">Mở trong VS Code</a></p>` : ''}
 ${siblings ? `<p>So sánh: ${siblings}</p>` : ''}
 ${hidden.length ? `<p>Ẩn ${hidden.length} file nhạy cảm.</p>` : ''}
 ${renderDiffRows(diff) || '<p>Không có thay đổi.</p>'}

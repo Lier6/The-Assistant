@@ -283,6 +283,10 @@ export class WorktreeManager {
     });
   }
 
+  get hasWorktreeRoot(): boolean {
+    return Boolean(this.policy.worktreeRoot);
+  }
+
   async validateRepo(repoWorkdir: string): Promise<ValidatedGitRepo> {
     let realWorkdir: string;
     try {

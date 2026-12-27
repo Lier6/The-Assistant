@@ -230,7 +230,7 @@ export interface SingleFlightTaskQueueOptions {
   /** Tasks allowed to run at once when their locks do not collide (default 1). */
   maxConcurrentTasks?: number;
   /** Run turbo tasks in a worktree whenever their workdir is a git repository. */
-  turboRequiresWorktree?: boolean;
+  turboRequiresWorktree?: boolean | 'auto';
   /** Called after a successful worktree run that left changes (auto-review, review link). */
   onWorktreeResult?: (input: {
     worktreeId: string;
@@ -310,7 +310,7 @@ export class SingleFlightTaskQueue {
   private readonly activeTasks = new Map<string, ActiveTaskState>();
   private readonly taskLocks = new Map<string, TaskLock>();
   private readonly maxConcurrentTasks: number;
-  private readonly turboRequiresWorktree: boolean;
+  private readonly turboRequiresWorktree: boolean | 'auto';
   private readonly onWorktreeResult?: SingleFlightTaskQueueOptions['onWorktreeResult'];
   private wakeDispatcher: (() => void) | null = null;
   private preferredNextTaskId: string | null = null;
@@ -353,7 +353,7 @@ export class SingleFlightTaskQueue {
     this.nowFn = options.nowFn ?? (() => Date.now());
     this.onLog = options.onLog ?? (() => {});
     const slots = options.maxConcurrentTasks ?? 1;
-    this.turboRequiresWorktree = options.turboRequiresWorktree === true;
+    this.turboRequiresWorktree = options.turboRequiresWorktree ?? false;
     this.onWorktreeResult = options.onWorktreeResult;
     this.maxConcurrentTasks = Number.isInteger(slots) && slots >= 1 ? Math.min(slots, 8) : 1;
   }
@@ -4158,7 +4158,7 @@ export class SingleFlightTaskQueue {
       const name = (event.options.name ?? '').trim();
       const rawWorkdir = (event.options.workdir ?? '').trim();
       const rawBusyMode = (event.options.busy_mode ?? 'queue').trim().toLowerCase();
-      const rawMode = (event.options.mode ?? this.contextOptions?.defaultBoundMode ?? 'turbo').trim().toLowerCase();
+      const rawMode = (event.options.mode ?? this.contextOptions?.defaultBoundMode ?? 'plan').trim().toLowerCase();
       const rawIsolation = event.options.isolation;
       const rawHarness = (event.options.harness ?? 'auto').trim().toLowerCase();
       const rawTier = (event.options.tier ?? '').trim().toLowerCase();
@@ -4228,7 +4228,7 @@ export class SingleFlightTaskQueue {
       const name = (event.options.name ?? '').trim();
       const rawWorkdir = (event.options.workdir ?? '').trim();
       const rawBusyMode = (event.options.busy_mode ?? 'queue').trim().toLowerCase();
-      const rawMode = (event.options.mode ?? this.contextOptions?.defaultBoundMode ?? 'turbo').trim().toLowerCase();
+      const rawMode = (event.options.mode ?? this.contextOptions?.defaultBoundMode ?? 'plan').trim().toLowerCase();
       const rawIsolation = event.options.isolation;
       const rawHarness = (event.options.harness ?? 'auto').trim().toLowerCase();
       const rawTier = (event.options.tier ?? '').trim().toLowerCase();
@@ -4661,7 +4661,9 @@ export class SingleFlightTaskQueue {
           ?? projectRecord?.isolationMode
           ?? this.defaultIsolation
           ?? 'none';
-        if (this.turboRequiresWorktree && task.mode === 'turbo' && effectiveIsolation === 'none' && this.worktreeManager) {
+        if (this.turboRequiresWorktree && task.mode === 'turbo' && effectiveIsolation === 'none' && this.worktreeManager
+          // 'auto' (the default) skips isolation when no worktree root exists instead of failing the task.
+          && (this.turboRequiresWorktree === true || this.worktreeManager.hasWorktreeRoot)) {
           const isRepo = await this.worktreeManager.validateRepo(task.workdir).then(() => true, () => false);
           if (isRepo) effectiveIsolation = 'worktree';
         }

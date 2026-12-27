@@ -1,0 +1,59 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "the-assistant: setup",
+      "type": "process",
+      "command": "node",
+      "args": [
+        "bin/the-assistant.ts",
+        "setup"
+      ],
+      "problemMatcher": []
+    },
+    {
+      "label": "the-assistant: check env",
+      "type": "process",
+      "command": "node",
+      "args": [
+        "--env-file=${userHome}/.config/the-assistant/the-assistant.env",
+        "bin/the-assistant.ts",
+        "check-env"
+      ],
+      "problemMatcher": []
+    },
+    {
+      "label": "the-assistant: status",
+      "type": "process",
+      "command": "node",
+      "args": [
+        "--env-file=${userHome}/.config/the-assistant/the-assistant.env",
+        "bin/the-assistant.ts",
+        "status"
+      ],
+      "problemMatcher": []
+    },
+    {
+      "label": "the-assistant: worktrees",
+      "type": "process",
+      "command": "node",
+      "args": [
+        "--env-file=${userHome}/.config/the-assistant/the-assistant.env",
+        "bin/the-assistant.ts",
+        "worktree",
+        "list"
+      ],
+      "problemMatcher": []
+    },
+    {
+      "label": "the-assistant: test",
+      "type": "process",
+      "command": "node",
+      "args": [
+        "--test",
+        "tests/*.test.ts"
+      ],
+      "problemMatcher": []
+    }
+  ]
+}

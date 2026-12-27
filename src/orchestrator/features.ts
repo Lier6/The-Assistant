@@ -3,13 +3,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { loadGenericCliSpecs, type GenericCliSpec } from '../adapters/generic-cli-adapter.ts';
 import { parsePreExecTargets, type PreExecTarget } from '../policy/preexec-gate.ts';
+import { vscodeUri } from '../review/editor-link.ts';
 
 export interface FeatureConfig {
   maxConcurrentTasks: number;
   preExecTargets: PreExecTarget[];
-  turboRequiresWorktree: boolean;
+  /** `'auto'` (unset): isolate turbo tasks whenever a worktree root is available. */
+  turboRequiresWorktree: boolean | 'auto';
   worktreeLinkPaths: string[];
   autoReview: boolean;
+  /** `local` or an SSH host; adds "Open in VS Code" links. */
+  vscodeHost?: string;
   review?: { host: string; port: number; baseUrl?: string; allowPublish: boolean };
   github?: { secret: string; repos: Map<string, string>; label: string };
   cliSpecs: GenericCliSpec[];
@@ -30,6 +34,14 @@ function intEnv(env: Env, key: string, fallback: number, min: number, max: numbe
 
 const boolEnv = (env: Env, key: string) => ['true', '1', 'yes', 'on'].includes(env[key]?.trim().toLowerCase() ?? '');
 
+function turboWorktreeEnv(env: Env): boolean | 'auto' {
+  const raw = env.THE_ASSISTANT_TURBO_REQUIRE_WORKTREE?.trim().toLowerCase();
+  if (!raw) return 'auto';
+  if (['true', '1', 'yes', 'on'].includes(raw)) return true;
+  if (['false', '0', 'no', 'off'].includes(raw)) return false;
+  throw new Error('THE_ASSISTANT_TURBO_REQUIRE_WORKTREE must be true or false.');
+}
+
 export function loadFeatureConfig(env: Env): FeatureConfig {
   const port = intEnv(env, 'THE_ASSISTANT_REVIEW_PORT', 0, 0, 65535);
   const secret = env.THE_ASSISTANT_GITHUB_SECRET?.trim();
@@ -43,16 +55,19 @@ export function loadFeatureConfig(env: Env): FeatureConfig {
   if (secret && (!port || repos.size === 0)) {
     throw new Error('GitHub webhook needs THE_ASSISTANT_REVIEW_PORT and THE_ASSISTANT_GITHUB_REPOS.');
   }
+  const vscodeHost = env.THE_ASSISTANT_VSCODE_SSH_HOST?.trim();
+  vscodeUri('/', vscodeHost); // fail at startup on a malformed host
   const specFile = env.THE_ASSISTANT_CLI_ADAPTERS?.trim();
   return {
     maxConcurrentTasks: intEnv(env, 'THE_ASSISTANT_MAX_CONCURRENT_TASKS', 2, 1, 8),
-    preExecTargets: parsePreExecTargets(env.THE_ASSISTANT_PREEXEC_GATE),
-    turboRequiresWorktree: boolEnv(env, 'THE_ASSISTANT_TURBO_REQUIRE_WORKTREE'),
+    preExecTargets: parsePreExecTargets(env.THE_ASSISTANT_PREEXEC_GATE?.trim() || 'all'),
+    turboRequiresWorktree: turboWorktreeEnv(env),
     worktreeLinkPaths: (env.THE_ASSISTANT_WORKTREE_LINK ?? '')
       .split(',')
       .map((s) => s.trim())
       .filter((s) => s && s !== '.git' && s !== '..' && !s.includes('/') && !s.includes('\\')),
     autoReview: boolEnv(env, 'THE_ASSISTANT_AUTO_REVIEW'),
+    ...(vscodeHost ? { vscodeHost } : {}),
     ...(port
       ? {
           review: {
@@ -60,6 +75,7 @@ export function loadFeatureConfig(env: Env): FeatureConfig {
             port,
             ...(env.THE_ASSISTANT_REVIEW_URL?.trim() ? { baseUrl: env.THE_ASSISTANT_REVIEW_URL.trim() } : {}),
             allowPublish: boolEnv(env, 'THE_ASSISTANT_REVIEW_ALLOW_PUBLISH'),
+            ...(vscodeHost ? { vscodeHost } : {}),
           },
         }
       : {}),

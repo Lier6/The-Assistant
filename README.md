@@ -6,7 +6,7 @@
 
 > **Understand it in 30 seconds:** Imagine texting your own private Discord channel from your phone: *"Fix this bug"*, *"Check why the server restarted"*, or *"Summarize this project"*. **the Assistant** receives the message, asks **the Core** to pick the right AI model and remember past lessons, and runs your AI CLI inside an approved folder. When a result looks risky, it **stops and asks you with Approve / Reject buttons**.
 
-> **Know the limit of that safety net:** new projects start in `plan` (read-only). The safety gate reviews what the AI reports **after** a run, so by default in `turbo` it cannot stop a command before it executes; enable `THE_ASSISTANT_PREEXEC_GATE` to approve commands first ([limits](#parallel-tasks-pre-run-approval-and-diff-review)).
+> **Safe defaults:** new projects start in read-only `plan`. Once you switch to `turbo`, git repositories are edited in a **separate git worktree** (your main checkout is untouched) and dangerous commands need approval **before they run** ([limits](#parallel-tasks-pre-run-approval-and-diff-review)).
 
 ![How the Assistant and the Core work together](./docs/images/architecture.svg)
 
@@ -17,7 +17,7 @@
 You need Node.js 24+, Git, a signed-in AI CLI (`agy` by default), and a private Discord server. Full illustrated guide: [`docs/SETUP.md`](./docs/SETUP.md) · [Tiếng Việt](./docs/SETUP.vi.md).
 
 1. **Clone** both repos into `~/apps` (never `/opt`, no `sudo git clone`): [SETUP step 1](./docs/SETUP.md#step-1--clone-both-repos-into-your-user-folder-apps).
-2. **Configure:** paste the one prompt from [SETUP step 2](./docs/SETUP.md#step-2--let-your-ai-configure-everything-recommended) into your AI CLI. It copies the [routing preset](#curated-routing-preset--auto-version-matching), creates the env file, and runs tests.
+2. **Configure** with one command (`cd ~/apps/the-assistant && node bin/the-assistant.ts setup`): it asks for the 5 Discord values (Enter to skip), fills in paths, copies the [routing preset](#curated-routing-preset--auto-version-matching) and rebuilds the memory index. It never overwrites an existing file.
 3. **Create the Discord bot**, paste its 5 values into the env file, and do a test run: [SETUP steps 3–4](./docs/SETUP.md#step-3--create-your-discord-bot--paste-5-values).
 4. **Run 24/7** on Linux `systemd` (staging tests, backup, `/opt` runtime copy, automatic rollback):
 
@@ -29,8 +29,8 @@ sudo bash ~/apps/the-assistant/deploy/install-linux.sh
 
 - [ ] **Message Content Intent** is enabled for the bot.
 - [ ] `agy` is signed in for the `the-assistant` service user (see [SETUP](./docs/SETUP.md)).
-- [ ] You know new projects start in read-only `plan`; `THE_ASSISTANT_DEFAULT_MODE` changes that.
-- [ ] You know that in `turbo` the safety gate reviews results only **after** the run.
+- [ ] You know new projects start in read-only `plan`; switch a project to `turbo` in `/project config` to let the AI edit (in `plan`, `/run workflow:goal` only plans).
+- [ ] You know that `turbo` changes land on a worktree branch that you merge; uncommitted files in the main checkout are not in the worktree.
 
 A bad token or missing intent stops the service (exit `78`).
 
@@ -52,8 +52,9 @@ A bad token or missing intent stops the service (exit `78`).
 | Feature | Default | Enable / tune with |
 | --- | --- | --- |
 | Parallel tasks | 2 slots | `THE_ASSISTANT_MAX_CONCURRENT_TASKS=1..8` |
-| Turbo always runs in a worktree (git repos) | off | `THE_ASSISTANT_TURBO_REQUIRE_WORKTREE=true` |
-| Approve dangerous commands **before they run** | off | `THE_ASSISTANT_PREEXEC_GATE=claude,agy,codex` or `all` |
+| Turbo runs in a git worktree (git repos) | **on** | off: `THE_ASSISTANT_TURBO_REQUIRE_WORKTREE=false` |
+| Approve dangerous commands **before they run** | **on** (`all`) | `THE_ASSISTANT_PREEXEC_GATE=off` or `claude,agy,codex` |
+| "Open in VS Code" links | off | `THE_ASSISTANT_VSCODE_SSH_HOST=local` or an SSH host name |
 | Diff review page with line comments | off | `THE_ASSISTANT_REVIEW_PORT` (plus `_HOST`, `_URL`) |
 | Merge / Create PR buttons on that page | off | `THE_ASSISTANT_REVIEW_ALLOW_PUBLISH=true` |
 | Second read-only model review of the diff | off | `THE_ASSISTANT_AUTO_REVIEW=true` |
@@ -61,11 +62,20 @@ A bad token or missing intent stops the service (exit `78`).
 | Bring your own CLI | off | `THE_ASSISTANT_CLI_ADAPTERS=<JSON file>` |
 | Scheduled memory maintenance | off | `THE_ASSISTANT_MEMORY_MAINTENANCE_HOURS` (needs an up-to-date `the-core`) |
 
+- Worktrees live in `<THE_ASSISTANT_WORKDIR>/.worktrees` by default. If the workdir is inside a git checkout and `WORKTREE_ROOT` is unset, or the repo has no commit yet, `turbo` runs in the main checkout. A full worktree quota fails the task; clean up with `/worktree cleanup`.
 - Tasks sharing a thread, or the same or a nested directory, still run one at a time. A non-worktree task at the workspace root blocks non-worktree tasks in the projects below it.
 - Merge/PR is refused while a task uses the same thread or repository (including a pending auto-review); try again afterwards.
 - The `agy`/`codex` gate uses `PATH` shims, so **a command called by absolute path is not intercepted**. An unanswered approval card means denied.
 - Anyone holding a review link can read and comment. The webhook shares the review port: expose it only if you need it.
 - Creating a PR needs `git push` access and a `gh` login for the user running the service.
+
+---
+
+## VS Code and Terminal
+
+- Open the repo in VS Code -> **Terminal -> Run Task**: `setup`, `check env`, `status`, `worktrees`, `test` (`.vscode/tasks.json`, reads `~/.config/the-assistant/the-assistant.env`).
+- Set `THE_ASSISTANT_VSCODE_SSH_HOST` to get links that open the exact worktree from the review page and `worktree list` (`local`, or a Remote-SSH host).
+- Terminal: `run --prompt "..."` (`plan` only) prints the AI's reply.
 
 ---
 
@@ -150,7 +160,7 @@ Copy `the-core/config/routing.preset.agy-claude.example.json` to `the-core/confi
 ## Developer & Architecture Reference
 
 - **Runtime:** Node.js `>=24` (`node:sqlite`, native TypeScript strip-types, native `WebSocket`, **0 npm dependencies**).
-- **Entrypoint:** `bin/the-assistant.ts` (CLI helpers: `check-env`, `status`, `run --dry-run`, `register-commands --dry-run`, `smoke-hitl`, `start`).
+- **Entrypoint:** `bin/the-assistant.ts` (CLI helpers: `setup`, `check-env`, `status`, `run --dry-run`, `register-commands --dry-run`, `smoke-hitl`, `start`).
 - **Companion repo:** **the Core** (`bin/the-core.ts`), invoked strictly via CLI `--json`.
 - **Note on `.env`:** `bin/the-assistant.ts` does not auto-load `.env` files. Pass `node --env-file=/path/to/the-assistant.env bin/the-assistant.ts ...` when running manually, or let `deploy/systemd/the-assistant.service` load it via `EnvironmentFile=`.
 - **Claude & Thread History:** When edits are allowed, Opus plans first and delegates edits to Sonnet/Haiku (unless `strict` or `split:single` is pinned). Thread turns carry recent history (up to 8 turns / 8000 chars) as untrusted data across CLI switches.

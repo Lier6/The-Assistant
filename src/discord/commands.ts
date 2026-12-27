@@ -445,8 +445,8 @@ export const SLASH_COMMAND_DEFINITIONS: readonly DiscordSlashCommandDefinition[]
           },
           {
             name: 'mode',
-            description: 'Default execution mode (default: turbo).',
-            description_localizations: { vi: 'Chế độ chạy mặc định (mặc định: turbo).' },
+            description: 'Default execution mode (default: plan).',
+            description_localizations: { vi: 'Chế độ chạy mặc định (mặc định: plan).' },
             type: 3,
             required: false,
             choices: MODE_CHOICES,
@@ -517,8 +517,8 @@ export const SLASH_COMMAND_DEFINITIONS: readonly DiscordSlashCommandDefinition[]
           },
           {
             name: 'mode',
-            description: 'Default execution mode (default: turbo).',
-            description_localizations: { vi: 'Chế độ chạy mặc định (mặc định: turbo).' },
+            description: 'Default execution mode (default: plan).',
+            description_localizations: { vi: 'Chế độ chạy mặc định (mặc định: plan).' },
             type: 3,
             required: false,
             choices: MODE_CHOICES,

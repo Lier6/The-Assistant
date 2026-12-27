@@ -132,7 +132,7 @@ test('C2: SQLite schema, idempotent migration on pre-C2 DB, and CRUD for project
       workdir: tmpDir,
       busyInputMode: 'queue',
     });
-    assert.equal(proj.defaultMode, 'turbo');
+    assert.equal(proj.defaultMode, 'plan');
     assert.equal(proj.defaultTier, 'medium');
     assert.equal(proj.busyInputMode, 'queue');
 

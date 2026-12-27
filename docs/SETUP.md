@@ -33,6 +33,8 @@ git clone https://github.com/Lier6/The-Assistant.git the-assistant
 
 ## Step 2 — Let Your AI Configure Everything (Recommended)
 
+**Fastest path:** `cd ~/apps/the-assistant && node bin/the-assistant.ts setup` asks for the 5 Discord values from [Step 3](#step-3--create-your-discord-bot--paste-5-values) (Enter to skip), writes `~/.config/the-assistant/the-assistant.env` (mode `600`, never overwritten), copies the routing preset and rebuilds the memory index. The AI prompt below is the alternative that also runs the tests.
+
 ![Ready-made routing preset and automatic model version matching](./images/model-mapping.svg)
 
 Start from the curated preset `config/routing.preset.agy-claude.example.json` instead of replacing placeholders by hand.
@@ -206,7 +208,7 @@ Preview first, then register from an **Administrator** PowerShell. `-RepoDir` is
 1. `/help` — quick command reference (ephemeral).
 2. `/project bind` — link a channel or forum to a project folder inside `THE_ASSISTANT_WORKDIR`.
 3. `/model` — interactive panel for **Auto**, pinning a model/CLI, **Flexible / Strict**, **Tier / Capability**, and 0-token preview via `/model test:<prompt>`.
-4. `/run` — queue a task in a dedicated thread (default mode is read-only `plan`; switch to `accept-edits` or `turbo` in `/project config` when ready). Newly bound projects also start in `plan`; already bound projects keep their mode. In `turbo` the safety gate reviews the result only **after** the run, so it cannot stop a command before it executes unless `THE_ASSISTANT_PREEXEC_GATE` is on (`agy`/`codex` shims miss commands called by absolute path). See [parallel tasks and review](../README.md#parallel-tasks-pre-run-approval-and-diff-review).
+4. `/run` — queue a task in a dedicated thread (default mode is read-only `plan`; switch to `accept-edits` or `turbo` in `/project config` when ready). Newly bound projects also start in `plan`; already bound projects keep their mode. In `turbo`, git repositories are edited in a separate worktree and dangerous commands need approval before they run (`agy`/`codex` shims miss commands called by absolute path). See [parallel tasks and review](../README.md#parallel-tasks-pre-run-approval-and-diff-review).
 5. `/status` & `/usage` — monitor queue state and remaining AI quota.
 
 ---
