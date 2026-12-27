@@ -301,6 +301,36 @@ test('/memory slash commands support view warning, compact, audit, archive, supe
               },
               effectiveScore: 1,
             },
+            {
+              entry: {
+                id: 'locked-canon',
+                title: 'Deploy before reporting fixed',
+                tags: ['z-ops', 'z-deploy'],
+                verified: true,
+                locked: true,
+                status: 'active',
+                reinforceCount: 0,
+                createdAt: '2026-09-01T00:00:00.000Z',
+                updatedAt: '2026-09-01T00:00:00.000Z',
+                content: 'x',
+              },
+              effectiveScore: 0.95,
+            },
+            {
+              entry: {
+                id: 'dup-unlocked',
+                title: 'Deploy before reporting fixed',
+                tags: ['z-ops', 'z-deploy'],
+                verified: true,
+                locked: false,
+                status: 'active',
+                reinforceCount: 0,
+                createdAt: '2026-12-20T00:00:00.000Z',
+                updatedAt: '2026-12-20T00:00:00.000Z',
+                content: 'x',
+              },
+              effectiveScore: 0.9,
+            },
           ],
         };
       },
@@ -343,6 +373,9 @@ test('/memory slash commands support view warning, compact, audit, archive, supe
     assert.match(String(auditRes.content), /old-unverified/);
     assert.match(String(auditRes.content), /dup-old.*dup-new/);
     assert.match(String(auditRes.content), /sqlite/);
+    assert.doesNotMatch(String(auditRes.content), /action:archive match:locked-canon/);
+    assert.doesNotMatch(String(auditRes.content), /action:supersede match:locked-canon/);
+    assert.match(String(auditRes.content), /action:supersede match:dup-unlocked text:locked-canon/);
 
     const compactRes = await callMem({ action: 'compact' });
     assert.match(String(compactRes.content), /gỡ \*\*1\*\* mục/);
@@ -504,7 +537,10 @@ test('Auto-tier structural guardrails bump ambiguous, stack-trace, multi-file, a
 
   const tmp = makeTmpDir('ta-autoroute-opt-');
   const store = new AssistantStore({ dbPath: path.join(tmp, 'test.db') });
-  const makeEngine = (classification: { recommendedTier: string; taskKind: string; confidence: number; ambiguous?: boolean }) => {
+  const makeEngine = (
+    classification: { recommendedTier: string; taskKind: string; confidence: number; ambiguous?: boolean },
+    capturedRouteOpts?: Array<{ tier: string; opts: unknown }>,
+  ) => {
     const mockCore = {
       async routeAuto() {
         return {
@@ -515,13 +551,16 @@ test('Auto-tier structural guardrails bump ambiguous, stack-trace, multi-file, a
           effectiveTier: classification.recommendedTier,
           classification: {
             ...classification,
+            loadLevel: 'NHE',
+            preferredCapabilities: ['fast'],
             score: 0.1,
             reason: 'mock',
             signals: [],
           },
         };
       },
-      async route(tier: string) {
+      async route(tier: string, opts?: unknown) {
+        capturedRouteOpts?.push({ tier, opts });
         return {
           ok: true,
           groupId: `${tier}-group`,
@@ -541,11 +580,19 @@ test('Auto-tier structural guardrails bump ambiguous, stack-trace, multi-file, a
   };
 
   try {
-    const ambEngine = makeEngine({ recommendedTier: 'fast', taskKind: 'simple_qa', confidence: 0.45, ambiguous: true });
+    const capturedRouteOpts: Array<{ tier: string; opts: unknown }> = [];
+    const ambEngine = makeEngine(
+      { recommendedTier: 'fast', taskKind: 'simple_qa', confidence: 0.45, ambiguous: true },
+      capturedRouteOpts,
+    );
     const ambRoute = await ambEngine.resolveRoute('auto', 1000, 'check this weird thing', { allowEdits: true });
     assert.equal(ambRoute.effectiveTier, 'medium');
+    assert.equal(ambRoute.loadLevel, 'VUA');
     assert.equal(ambRoute.autoAmbiguous, true);
     assert.match(ambRoute.tierAdjustmentReason ?? '', /ambiguous_auto_route/);
+    const bumpedPrefs = (capturedRouteOpts[0]?.opts as { preferredCapabilities?: string[] } | undefined)?.preferredCapabilities ?? [];
+    assert.equal(bumpedPrefs.includes('fast'), false);
+    assert.equal((ambRoute.preferredCapabilities ?? []).includes('fast'), false);
 
     const structEngine = makeEngine({ recommendedTier: 'fast', taskKind: 'simple_qa', confidence: 0.9, ambiguous: false });
     const structRoute = await structEngine.resolveRoute('auto', 1000, 'Fix src/foo.ts and src/bar.ts', { allowEdits: false });

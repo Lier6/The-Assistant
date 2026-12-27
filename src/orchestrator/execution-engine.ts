@@ -909,10 +909,14 @@ export class TaskExecutionEngine {
 
       if (floorTarget) {
         try {
+          const bumpPreferredCaps =
+            effectiveTier === 'fast' && floorTarget !== 'fast'
+              ? (autoPreferredCapabilities ?? []).filter((c) => c !== 'fast')
+              : (autoPreferredCapabilities ?? []);
           const bumpOpts: ResolveRouteOptions = {
             ...opts,
-            ...(autoPreferredCapabilities && autoPreferredCapabilities.length > 0 && !opts?.preferredCapabilities?.length
-              ? { preferredCapabilities: autoPreferredCapabilities }
+            ...(bumpPreferredCaps.length > 0 && !opts?.preferredCapabilities?.length
+              ? { preferredCapabilities: bumpPreferredCaps }
               : {}),
           };
           const bumpedRes = await this.invokeCoreRoute(floorTarget, nowMs, undefined, bumpOpts);
@@ -954,9 +958,13 @@ export class TaskExecutionEngine {
 
     const driver = this.mapDriverKey(resolvedProvider, resolvedExplicitDriver);
     const loadLevel: 'NHE' | 'VUA' | 'NANG' =
-      rawLoadLevel === 'NHE' || rawLoadLevel === 'VUA' || rawLoadLevel === 'NANG'
+      !tierAdjustmentReason && (rawLoadLevel === 'NHE' || rawLoadLevel === 'VUA' || rawLoadLevel === 'NANG')
         ? rawLoadLevel
         : tierToLoadLevel(resolvedEffectiveTier);
+    const effectivePreferredCapabilities =
+      tierAdjustmentReason && effectiveTier === 'fast' && resolvedEffectiveTier !== 'fast'
+        ? (autoPreferredCapabilities ?? []).filter((c) => c !== 'fast')
+        : autoPreferredCapabilities;
 
     return {
       source: 'core',
@@ -970,8 +978,8 @@ export class TaskExecutionEngine {
       loadLevel,
       ...(autoCategory ? { category: autoCategory } : {}),
       ...(autoWorkloadRole ? { workloadRole: autoWorkloadRole } : {}),
-      ...(autoPreferredCapabilities && autoPreferredCapabilities.length > 0
-        ? { preferredCapabilities: autoPreferredCapabilities }
+      ...(effectivePreferredCapabilities && effectivePreferredCapabilities.length > 0
+        ? { preferredCapabilities: effectivePreferredCapabilities }
         : opts?.preferredCapabilities && opts.preferredCapabilities.length > 0
           ? { preferredCapabilities: [...opts.preferredCapabilities] }
           : {}),

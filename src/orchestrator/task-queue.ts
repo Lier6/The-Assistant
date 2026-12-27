@@ -3261,7 +3261,12 @@ export class SingleFlightTaskQueue {
                   if (exactTitle || (sharedTags >= 2 && jaccard >= 0.5)) {
                     const tsA = Date.parse(a.entry.updatedAt || a.entry.createdAt || '') || 0;
                     const tsB = Date.parse(b.entry.updatedAt || b.entry.createdAt || '') || 0;
-                    supersedePairs.push(tsA >= tsB ? { newer: a, older: b } : { newer: b, older: a });
+                    const candidate = tsA >= tsB ? { newer: a, older: b } : { newer: b, older: a };
+                    if (!candidate.older.entry.locked) {
+                      supersedePairs.push(candidate);
+                    } else if (!candidate.newer.entry.locked) {
+                      supersedePairs.push({ newer: candidate.older, older: candidate.newer });
+                    }
                   }
                 }
               }
