@@ -281,6 +281,55 @@ test('C3: AgyCliAdapter supports 300s default timeout, live progress events, eff
     () => strictAdapter.execute({ runId: 'run_strict', prompt: 'hi', cwd: process.cwd() }),
     /not a valid WorkerHandoff JSON object/,
   );
+
+  // Leading progress lines + unfenced raw WorkerHandoff JSON (with ```bash inside reply)
+  // must extract the structured handoff instead of dumping raw JSON to chat.
+  const embeddedRaw = [
+    'Đang chờ kết quả review từ subagent.',
+    'Đang chạy bộ test cho cả 4 repo.',
+    JSON.stringify(
+      {
+        summary: 'Đã kiểm chứng xong.',
+        reply: 'Kết quả ok.\n\n```bash\nsudo bash ./scripts/release.sh\n```',
+        status: 'blocked',
+        verifyStatus: 'PASS',
+        touchedFiles: ['src/adapters/agy-cli-adapter.ts'],
+        commands: ['npm test'],
+        actions: ['Verified'],
+        lessons: [
+          {
+            title: 'Sample lesson',
+            content: 'Root cause: x. Fix: y.',
+            tags: ['ops'],
+            verified: true,
+          },
+        ],
+      },
+      null,
+      2,
+    ),
+  ].join('\n');
+  const embeddedRunner = new FakeRunner(async () => ({
+    exitCode: 0,
+    stdout: JSON.stringify({
+      event: 'result',
+      result: { status: 'SUCCESS', response: embeddedRaw },
+    }),
+    stderr: '',
+  }));
+  const embeddedAdapter = new AgyCliAdapter({ bin: 'agy', runner: embeddedRunner, preflightUsage: false });
+  const embeddedRes = await embeddedAdapter.execute({
+    runId: 'run_embedded_raw',
+    prompt: 'check',
+    cwd: process.cwd(),
+    allowPlainTextChatFallback: true,
+  });
+  assert.equal(embeddedRes.handoff.status, 'blocked');
+  assert.equal(embeddedRes.handoff.verifyStatus, 'PASS');
+  assert.equal(embeddedRes.handoff.summary, 'Đã kiểm chứng xong.');
+  assert.match(embeddedRes.handoff.reply ?? '', /```bash\nsudo bash/);
+  assert.doesNotMatch(embeddedRes.handoff.reply ?? '', /"touchedFiles"/);
+  assert.equal(embeddedRes.handoff.lessons?.length, 1);
 });
 
 test('C3: schema migration upgrades legacy projects CHECK constraint to accept-edits & default_tier', () => {

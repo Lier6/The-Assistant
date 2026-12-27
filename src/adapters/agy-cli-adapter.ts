@@ -6,6 +6,7 @@ import {
   type AgyModelCatalogEntry,
   type AgyModelResolution,
 } from './agy-model-resolver.ts';
+import { extractWorkerHandoff } from './handoff-extract.ts';
 import {
   classifyAgyAuthError,
   classifyQuotaOrRateLimitError,
@@ -1384,8 +1385,13 @@ export class AgyCliAdapter implements WorkerAdapter {
                 }
                 return wrapResult(handoff);
               } catch {
-                // Fall through to plain-text conversational synthesis.
+                // Fall through to balanced JSON extraction or plain-text synthesis.
               }
+            }
+            try {
+              return wrapResult(extractWorkerHandoff(rawResponse, this.name));
+            } catch {
+              // Fall through to plain-text conversational synthesis.
             }
             const firstLine = rawResponse
               .split(/\r?\n/)
