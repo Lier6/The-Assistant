@@ -12,92 +12,85 @@
 
 ---
 
+## Bắt đầu nhanh
+
+Cần Node.js 24+, Git, một AI CLI đã đăng nhập (mặc định `agy`) và server Discord riêng. Hướng dẫn đầy đủ kèm hình: [`docs/SETUP.vi.md`](./docs/SETUP.vi.md) · [English](./docs/SETUP.md).
+
+1. **Clone** 2 repo vào `~/apps` (không clone vào `/opt`, không `sudo git clone`): [SETUP bước 1](./docs/SETUP.vi.md#bước-1--clone-2-repo-vào-thư-mục-cá-nhân-apps).
+2. **Cấu hình:** dán 1 prompt ở [SETUP bước 2](./docs/SETUP.vi.md#bước-2--nhờ-ai-tự-cấu-hình-toàn-bộ-khuyến-nghị) vào AI CLI. AI sẽ copy [preset phân loại](#preset-phân-loại-model--tự-khớp-version-mới), tạo file env và chạy test.
+3. **Tạo bot Discord**, dán 5 giá trị vào file env và chạy thử: [SETUP bước 3–4](./docs/SETUP.vi.md#bước-3--tạo-bot-discord-và-dán-5-giá-trị).
+4. **Chạy nền 24/7** trên Linux `systemd` (test staging, backup, sync runtime `/opt`, tự rollback nếu lỗi):
+
+```bash
+sudo bash ~/apps/the-assistant/deploy/install-linux.sh
+```
+
+**Kiểm tra trước khi deploy:**
+
+- [ ] Đã bật **Message Content Intent** cho bot.
+- [ ] Đã đăng nhập `agy` cho user service `the-assistant` (xem [SETUP](./docs/SETUP.vi.md)).
+- [ ] Đã biết project mới bắt đầu ở `plan` chỉ đọc; đổi bằng `THE_ASSISTANT_DEFAULT_MODE`.
+- [ ] Đã biết ở `turbo`, safety gate chỉ chấm kết quả **sau khi chạy**.
+
+Token sai hoặc thiếu intent thì service dừng (mã `78`).
+
+---
+
 ## Nó giúp bạn làm được gì?
 
-- **Giao việc từ điện thoại mọi lúc:** Nhắn trong thread Discord, xem thẻ tiến độ trực tiếp, bấm dừng hoặc đổi hướng ngay lập tức — không cần mở terminal mỗi ngày.
-- **Cảnh báo việc nguy hiểm:** Khi một lượt chạy dính tới xóa file, đẩy code, file mật khẩu (`.env`) hay lệnh quản trị máy chủ, bước tiếp theo phải chờ bạn bấm **Approve**, **Reject**, hoặc **Pause**.
-- **Tiết kiệm quota AI tự động:** Khi đi cùng **the Core**, câu hỏi dễ tự chuyển sang model nhẹ/nhanh, việc khó dùng model mạnh (hoặc *lập kế hoạch trước -> thi công sau*), và hết quota model này sẽ tự nhảy sang model khác.
-- **Càng dùng càng hiểu việc:** Ghi chú cá nhân được tách riêng với bài học kỹ thuật của từng dự án nên bot hỗ trợ ngày càng sát ý mà không bị lẫn lộn.
-- **Tích hợp sẵn 3 rule tiện ích Discord (`config/SOUL.example.md`):** Tự tách từng khối lệnh kèm dòng phân cách `---------` dễ copy trên điện thoại, đính kèm ảnh theo đường dẫn tuyệt đối, và gắn 1 dòng Context & Quota Guard nhắc nén phiên cuối mỗi câu trả lời.
+- **Giao việc từ điện thoại:** nhắn trong thread Discord, xem thẻ tiến độ trực tiếp, dừng hoặc đổi hướng bất cứ lúc nào.
+- **Cảnh báo việc nguy hiểm:** khi lượt chạy dính tới xóa file, đẩy code, file `.env` hay lệnh quản trị, bước tiếp theo phải chờ **Approve**, **Reject**, hoặc **Pause**. Chỉ User ID Discord của bạn điều khiển được bot.
+- **Tiết kiệm quota AI:** đi cùng **the Core**, câu dễ sang model nhẹ, việc khó sang model mạnh (hoặc *lập kế hoạch trước -> thi công sau*), hết quota thì tự chuyển model.
+- **Càng dùng càng hiểu việc:** ghi chú cá nhân tách riêng với bài học từng dự án, skill mới phải chờ bạn duyệt.
+- **Nhẹ và riêng tư:** Node.js 24 với **0 gói npm**, chỉ kết nối *ra ngoài* tới Discord (không mở port), dùng tài khoản `agy` / `claude` / `codex` của bạn.
+- **Rule Discord tiện cho điện thoại (`config/SOUL.example.md`):** tách khối lệnh bằng `---------`, đính kèm ảnh theo đường dẫn tuyệt đối, 1 dòng Context & Quota Guard cuối mỗi câu trả lời.
 
 ---
 
-## Ưu & Khuyết điểm
+## 15 lệnh Discord Slash
 
-### Ưu điểm nổi bật
-- **Nhẹ, sạch, dễ kiểm tra:** Chạy trực tiếp trên Node.js 24 với **0 gói npm bên ngoài** — tốn ít RAM và không cõng theo framework cồng kềnh.
-- **Không cần mở port internet:** Bot chủ động kết nối *ra ngoài* tới Discord nên chạy an toàn ngay cả sau Wi-Fi nhà hoặc mini PC ở góc phòng.
-- **Bạn luôn giữ quyền quyết định:** Chỉ duy nhất User ID Discord của bạn được phép điều khiển; kết quả rủi ro cao phải chờ bạn bấm nút duyệt (xem giới hạn ở đầu bài).
-- **Tự tích lũy kinh nghiệm:** Lưu bài học đã kiểm chứng, đề xuất hướng dẫn (skill) để bạn duyệt trước khi dùng lại, và tách riêng thói quen cá nhân với ghi chú kỹ thuật.
-- **Tận dụng công cụ AI bạn đang có:** Mặc định chạy `agy`, hỗ trợ bật thêm `claude` và `codex` bằng tài khoản hoặc API key sẵn có của bạn.
-- **Tách bạch rõ ràng với `the Core`:** **the Core** vẫn dùng riêng được nếu bạn không cần Discord; hai bên chỉ trao đổi qua JSON sạch sẽ.
+**Trò chuyện & Giao việc**
 
-### Khuyết điểm / Đánh đổi thực tế
-- **Cần thiết lập 1 lần lúc đầu:** Cần Node.js 24, bot Discord miễn phí và `config/routing.local.json` — clone vào `~/apps` rồi dán 1 prompt để AI CLI copy preset phân loại sẵn (`routing.preset.agy-claude.example.json`) và tự cấu hình toàn bộ. Các đợt nâng cấp version model sau đó tự khớp qua `agy models`.
-- **Không thay thế trình soạn code trên máy tính:** Bạn xem tóm tắt, tiến độ và thay đổi qua Discord thread — không có giao diện sửa từng dòng code như VS Code.
-- **Tự chuẩn bị tài khoản AI:** Phần mềm miễn phí (MIT) nhưng không tặng sẵn credit AI; bạn dùng gói đăng ký hoặc API key riêng (`agy`, `claude`, `codex`).
-- **Tối ưu cho 1 người hoặc nhóm nhỏ:** Dùng dữ liệu cục bộ đơn giản (file Markdown + SQLite), không hướng tới dịch vụ cloud đa công ty.
-- **Bộ chọn model tự động đôi khi đoán lệch:** Với câu chữ quá lạ hoặc mơ hồ, AI có thể chọn nhầm mức nhẹ/mạnh — bạn chỉ cần mở `/model` để chọn tay.
-- **Bộ nhớ vẫn cần dọn nhẹ định kỳ:** Dù đã tách theo từng dự án, thỉnh thoảng bảo trì lại sẽ giúp ghi nhớ gọn và chính xác hơn.
+| Lệnh | Tác dụng |
+| --- | --- |
+| `/help [topic]` | hướng dẫn nhanh toàn bộ lệnh (chỉ mình bạn thấy). |
+| `/run prompt [workflow:plan\|grill\|goal] [workdir] [isolation] [harness] [tier] [split]` | xếp hàng tác vụ mới (`plan` chỉ đọc an toàn, `grill` hỏi chốt yêu cầu trước, `goal` tự chủ triển khai). Tự tạo thread mới trong kênh đã gắn project (hoặc dùng lại thread hiện tại), gửi đầy đủ `reply` vào thread và gỡ nút `Stop` khi hoàn tất. |
+| `/stop` | dừng ngay tác vụ đang chạy. |
+| `/compact [focus]` | tóm tắt thread dài thành bản ghi ngắn rồi mở phiên mới cho nhẹ quota. |
+| `/new` | xóa phiên hội thoại hiện tại để bắt đầu mới hoàn toàn. |
 
----
+**Chọn Model & Định tuyến**
 
-## Hướng dẫn cài đặt (Nhờ AI cấu hình + 1 lệnh deploy)
+| Lệnh | Tác dụng |
+| --- | --- |
+| `/model [test]` | mở bảng điều khiển tương tác gồm dropdown **Model**, **CLI**, **Bậc tải**, **Chia pha** và các nút **Về Tự động**, **Linh hoạt / Khóa cứng**, **Ưu tiên Bậc tải / Năng lực**, xem ma trận định tuyến. Dùng `/model test:<nội dung>` để chạy thử 0-token. |
 
-Xem hướng dẫn chi tiết kèm hình minh họa:
+**Dự án & Nhánh làm việc**
 
-- **Tiếng Việt:** [`docs/SETUP.vi.md`](./docs/SETUP.vi.md)
-- **English:** [`docs/SETUP.md`](./docs/SETUP.md)
+| Lệnh | Tác dụng |
+| --- | --- |
+| `/project <config\|bind\|forum\|kanban>` | chỉnh cấu hình dự án (`mode`, `isolation`, `busy`), gắn kênh (`bind`), tạo forum (`forum`), hoặc xem bảng Kanban (`kanban`). |
+| `/worktree <list\|inspect\|cleanup\|remove\|prune>` | xem và dọn các nhánh git worktree cô lập. |
 
-Quy trình gọn:
-1. Clone 2 repo vào `~/apps` (thư mục user thường — không clone vào `/opt`, không cần `sudo git clone`).
-2. Dán **1 prompt có sẵn** vào AI CLI (`agy`, `claude`, hoặc `codex`) để tự copy preset phân loại sẵn (`the-core/config/routing.preset.agy-claude.example.json`), tạo `.env` và chạy test.
-3. Tạo bot Discord, dán 5 giá trị vào file env và chạy thử.
-4. Muốn chạy nền 24/7 trên Linux (`systemd`), chạy **1 lệnh duy nhất**: `sudo bash ~/apps/the-assistant/deploy/install-linux.sh` (tự test staging, backup, sync runtime `/opt`, cài service và auto-rollback nếu lỗi).
-   Trước khi dùng: bật **Message Content Intent**, đăng nhập `agy` cho user service `the-assistant` (xem [SETUP](docs/SETUP.vi.md)); project mới bắt đầu ở `plan` chỉ đọc. Ở `turbo`, safety gate chỉ chấm kết quả **sau khi chạy**. Đổi mode cho project mới bằng `THE_ASSISTANT_DEFAULT_MODE`; token sai hoặc thiếu intent thì service dừng (mã `78`).
+**Ghi nhớ & Tự học**
 
----
+| Lệnh | Tác dụng |
+| --- | --- |
+| `/learn [focus]` | rút trích ghi chú cá nhân, thói quen và bài học kỹ thuật từ thread thành thẻ bấm duyệt trước khi lưu. |
+| `/memory <view\|add\|edit\|find\|profile\|maintain>` | quản lý `MEMORY.md`, tìm hội thoại cũ (`find`), hồ sơ `USER.md` (`profile`), và bảo trì bài học của **the Core** (`maintain`). |
+| `/skills <list\|candidates\|propose\|review\|preview\|decide>` | xem và duyệt các hướng dẫn kỹ năng (skill) tái sử dụng. |
+| `/radar <status\|scan\|list\|reset\|cleanup>` | tính năng tùy chọn khảo sát chỉ-đọc các repo mã nguồn mở hữu ích. |
 
-## Preset phân loại model & tự khớp version mới
+**Giám sát**
 
-Copy `the-core/config/routing.preset.agy-claude.example.json` sang `the-core/config/routing.local.json` (các nhóm `claude-*` mặc định `disabled: true`, đổi sang `false` khi bật `CLAUDE_CLI_ENABLED=true`). Bảng bậc tải nằm ở [README của the Core](https://github.com/Lier6/The-Core/blob/main/README.vi.md).
+| Lệnh | Tác dụng |
+| --- | --- |
+| `/status` | xem tác vụ đang chạy, hàng chờ, thẻ HITL đang mở, cooldown và cấu hình dự án (kèm nút Tạm dừng / Tiếp tục). |
+| `/usage [scope:limit\|project] [period:all\|7d\|24h] [target:current\|all]` | xem thanh quota AI còn lại, đếm ngược reset và tỷ trọng dùng theo từng dự án (usage Claude được tách riêng với quota `agy`). |
+| `/fleet [node]` | xem sức khỏe các máy cá nhân qua Tailscale (tùy chọn, chỉ đọc). |
 
-> **Tự khớp version mới:** Khi đã có tên họ model trong `config/routing.local.json`, **the Assistant** (`src/adapters/agy-model-resolver.ts`) tự khớp version mới từ `agy models`; alias `opus`/`sonnet`/`haiku` cũng tự bám bản mới nhất.
-
----
-
-## 15 lệnh Discord Slash hiện hành
-
-Toàn bộ tính năng đã được gom gọn thành đúng 15 lệnh:
-
-### Trò chuyện & Giao việc
-- `/help [topic]` — hướng dẫn nhanh toàn bộ lệnh (chỉ mình bạn thấy).
-- `/run prompt [workflow:plan|grill|goal] [workdir] [isolation] [harness] [tier] [split]` — xếp hàng tác vụ mới (`plan` chỉ đọc an toàn, `grill` hỏi chốt yêu cầu trước, `goal` tự chủ triển khai). Tự tạo thread mới trong kênh đã gắn project (hoặc dùng lại thread hiện tại), gửi đầy đủ `reply` vào thread và gỡ nút `Stop` khi hoàn tất.
-- `/stop` — dừng ngay tác vụ đang chạy.
-- `/compact [focus]` — tóm tắt thread dài thành bản ghi ngắn rồi mở phiên mới cho nhẹ quota.
-- `/new` — xóa phiên hội thoại hiện tại để bắt đầu mới hoàn toàn.
-
-### Chọn Model & Định tuyến
-- `/model [test]` — mở bảng điều khiển tương tác gồm dropdown **Model**, **CLI**, **Bậc tải**, **Chia pha** và các nút **Về Tự động**, **Linh hoạt / Khóa cứng**, **Ưu tiên Bậc tải / Năng lực**, xem ma trận định tuyến. Dùng `/model test:<nội dung>` để chạy thử 0-token.
-
-### Dự án & Nhánh làm việc
-- `/project <config|bind|forum|kanban>` — chỉnh cấu hình dự án (`mode`, `isolation`, `busy`), gắn kênh (`bind`), tạo forum (`forum`), hoặc xem bảng Kanban (`kanban`).
-- `/worktree <list|inspect|cleanup|remove|prune>` — xem và dọn các nhánh git worktree cô lập.
-
-### Ghi nhớ & Tự học
-- `/learn [focus]` — rút trích ghi chú cá nhân, thói quen và bài học kỹ thuật từ thread thành thẻ bấm duyệt trước khi lưu.
-- `/memory <view|add|edit|find|profile|maintain>` — quản lý `MEMORY.md`, tìm hội thoại cũ (`find`), hồ sơ `USER.md` (`profile`), và bảo trì bài học của **the Core** (`maintain`).
-- `/skills <list|candidates|propose|review|preview|decide>` — xem và duyệt các hướng dẫn kỹ năng (skill) tái sử dụng.
-- `/radar <status|scan|list|reset|cleanup>` — tính năng tùy chọn khảo sát chỉ-đọc các repo mã nguồn mở hữu ích.
-
-### Giám sát
-- `/status` — xem tác vụ đang chạy, hàng chờ, thẻ HITL đang mở, cooldown và cấu hình dự án (kèm nút Tạm dừng / Tiếp tục).
-- `/usage [scope:limit|project] [period:all|7d|24h] [target:current|all]` — xem thanh quota AI còn lại, đếm ngược reset và tỷ trọng dùng theo từng dự án (usage Claude được tách riêng với quota `agy`).
-- `/fleet [node]` — xem sức khỏe các máy cá nhân qua Tailscale (tùy chọn, chỉ đọc).
-
----
-
-## Ra lệnh tự nhiên (0 tốn token, không cần gõ slash)
+<details>
+<summary><b>Ra lệnh tự nhiên (không cần gõ slash)</b></summary>
 
 Trong kênh hoặc thread đã gắn project, bạn có thể nhắn tiếng Việt (có/không dấu) hoặc tiếng Anh tự nhiên thay vì nhớ cú pháp slash:
 
@@ -110,6 +103,26 @@ Trong kênh hoặc thread đã gắn project, bạn có thể nhắn tiếng Vi�
 - **Đổi cấu hình project lâu dài:** `đổi mặc định sang claude|agy|codex|auto`, `ghim <model>` (`ghim haiku` bị từ chối), `gỡ ghim`, `quay về auto`, `đổi bậc mặc định sang ...`, `đổi chia pha sang ...`.
 - **Chống hiểu nhầm:** Chỉ thị ở cuối câu phải đứng sau dấu câu, trong ngoặc, hoặc có `cho prompt này`; câu phủ định (`review repo, không dùng claude`) bị bỏ qua. Các câu hỏi/so sánh (`tại sao opus tốn nhiều tiền?`, `xài claude hay neon tốt hơn?`) không tự kích hoạt override.
 
+</details>
+
+---
+
+## Giới hạn
+
+- **Không phải trình soạn code:** bạn xem tóm tắt, tiến độ và diff qua Discord.
+- **Tự chuẩn bị tài khoản AI:** miễn phí (MIT) nhưng không kèm credit AI.
+- **Dành cho 1 người hoặc nhóm nhỏ:** dùng file cục bộ + SQLite, không phải dịch vụ cloud đa công ty.
+- **Bộ tự chọn model đoán** độ khó theo câu chữ; mở `/model` để chọn tay.
+- **Bộ nhớ cần dọn nhẹ** thỉnh thoảng.
+
+---
+
+## Preset phân loại model & tự khớp version mới
+
+Copy `the-core/config/routing.preset.agy-claude.example.json` sang `the-core/config/routing.local.json` (các nhóm `claude-*` mặc định `disabled: true`, đổi sang `false` khi bật `CLAUDE_CLI_ENABLED=true`). Bảng bậc tải nằm ở [README của the Core](https://github.com/Lier6/The-Core/blob/main/README.vi.md#preset-phân-loại-sẵn-configroutingpresetagy-claudeexamplejson).
+
+> **Tự khớp version mới:** Khi đã có tên họ model trong `config/routing.local.json`, **the Assistant** (`src/adapters/agy-model-resolver.ts`) tự khớp version mới từ `agy models`; alias `opus`/`sonnet`/`haiku` cũng tự bám bản mới nhất.
+
 ---
 
 ## Tham khảo kỹ thuật cho lập trình viên
@@ -118,9 +131,21 @@ Trong kênh hoặc thread đã gắn project, bạn có thể nhắn tiếng Vi�
 - **Entrypoint:** `bin/the-assistant.ts` (`check-env`, `status`, `run --dry-run`, `register-commands --dry-run`, `smoke-hitl`, `start`).
 - **Repo đi kèm:** **the Core** (`bin/the-core.ts`), giao tiếp hoàn toàn qua CLI `--json`.
 - **Lưu ý `.env`:** `bin/the-assistant.ts` không tự nạp `.env`; khi chạy tay hãy truyền `node --env-file=/duong/dan/the-assistant.env bin/the-assistant.ts ...`, còn khi chạy systemd thì dùng `EnvironmentFile=` trong `deploy/systemd/the-assistant.service`.
-- **7 module (`src/`):** `context/` (ngữ cảnh prompt, bộ nhớ cá nhân, cài skill), `fleet/` (theo dõi máy Tailscale, tùy chọn, chỉ đọc), `store/` (SQLite WAL), `policy/` (Safety Gate fail-closed), `adapters/` (`CoreCliAdapter`, `AgyCliAdapter`, opt-in `ClaudeCodeCliAdapter` & `CodexCliAdapter`), `discord/` (outbound Gateway + 15 lệnh song ngữ EN/VI + tách khối lệnh dễ copy trên điện thoại), `orchestrator/` (single-flight queue, `nl-intent.ts` phân tích ý định tự nhiên 0-token, chia pha `Architect -> Worker`, worktree manager, skill proposals, Hot-Repo Radar).
 - **Lịch sử thread & Claude:** Khi được phép sửa, route Opus lập kế hoạch rồi giao Sonnet/Haiku thi công (trừ khi ghim `strict`/`split:single`). Lượt mới trong thread kèm tối đa 8 lượt gần nhất / 8000 ký tự dưới dạng dữ liệu không tin cậy.
 - **Kiểm thử:** `npm test` (`node:test`).
+
+<details>
+<summary><b>Module (`src/`)</b></summary>
+
+- `src/store/` — trạng thái SQLite (WAL) cho run, handoff, phê duyệt, session theo từng CLI, worktree và log đã che secret.
+- `src/policy/` — Safety Gate fail-closed (`AUTO_APPROVE` hoặc `HITL_REQUIRED` với secret, git phá hoại, xóa file, lệnh đặc quyền, lỗi lặp lại, handoff không hợp lệ). Một lệnh chỉ đọc `systemctl is-active|is-enabled|show` hoặc một lần dọn đúng đường dẫn `/tmp/agy-*` không tạo thẻ duyệt.
+- `src/adapters/` — `CoreCliAdapter`, `AgyCliAdapter` (`stream-json` / `acp`), và opt-in `ClaudeCodeCliAdapter`, `CodexCliAdapter`.
+- `src/discord/` — Gateway WebSocket chỉ kết nối ra ngoài, slash command song ngữ EN/VI, tách khối lệnh dễ copy trên điện thoại, thẻ Embed và allowlist `DISCORD_ALLOWED_USER_IDS`.
+- `src/context/` — ngữ cảnh prompt, bộ nhớ và hồ sơ cá nhân, cài skill và theo dõi hiệu quả.
+- `src/fleet/` — theo dõi máy Tailscale (tùy chọn, chỉ đọc).
+- `src/orchestrator/` — hàng đợi single-flight, `nl-intent.ts` phân tích ý định 0-token, định tuyến tải 3 giai đoạn + đổi model khi hết quota + chia pha `Architect -> Worker`, worktree manager, skill proposals, Hot-Repo Radar.
+
+</details>
 
 ## Giấy phép
 

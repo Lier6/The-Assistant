@@ -12,92 +12,85 @@
 
 ---
 
+## Quick Start
+
+You need Node.js 24+, Git, a signed-in AI CLI (`agy` by default), and a private Discord server. Full illustrated guide: [`docs/SETUP.md`](./docs/SETUP.md) · [Tiếng Việt](./docs/SETUP.vi.md).
+
+1. **Clone** both repos into `~/apps` (never `/opt`, no `sudo git clone`): [SETUP step 1](./docs/SETUP.md#step-1--clone-both-repos-into-your-user-folder-apps).
+2. **Configure:** paste the one prompt from [SETUP step 2](./docs/SETUP.md#step-2--let-your-ai-configure-everything-recommended) into your AI CLI. It copies the [routing preset](#curated-routing-preset--auto-version-matching), creates the env file, and runs tests.
+3. **Create the Discord bot**, paste its 5 values into the env file, and do a test run: [SETUP steps 3–4](./docs/SETUP.md#step-3--create-your-discord-bot--paste-5-values).
+4. **Run 24/7** on Linux `systemd` (staging tests, backup, `/opt` runtime copy, automatic rollback):
+
+```bash
+sudo bash ~/apps/the-assistant/deploy/install-linux.sh
+```
+
+**Check before you deploy:**
+
+- [ ] **Message Content Intent** is enabled for the bot.
+- [ ] `agy` is signed in for the `the-assistant` service user (see [SETUP](./docs/SETUP.md)).
+- [ ] You know new projects start in read-only `plan`; `THE_ASSISTANT_DEFAULT_MODE` changes that.
+- [ ] You know that in `turbo` the safety gate reviews results only **after** the run.
+
+A bad token or missing intent stops the service (exit `78`).
+
+---
+
 ## What It Helps You Do
 
-- **Control your coding projects from your phone:** Send tasks in Discord threads, watch live progress cards, and stop or adjust work anytime — no messy terminal needed for daily use.
-- **Flag risky actions:** When a run involves deleting files, pushing code, password (`.env`) files, or admin commands, the follow-up waits for you to tap **Approve**, **Reject**, or **Pause**.
-- **Save AI quota without thinking about it:** Paired with **the Core**, easy questions go to fast/light models, hard tasks go to strong models (or split into *plan first -> build second*), and if one model hits its limit, it switches automatically.
-- **Remember what worked before:** Personal notes stay separate from technical project lessons, so the setup gets more helpful over time without mixing up projects.
-- **Built-in Discord UX rules (`config/SOUL.example.md`):** Ships ready with mobile-friendly command-block splitting (`---------` separators), automatic image attachment via absolute paths, and a 1-line Context & Quota Guard reminder at the end of every reply.
-
----
-
-## Pros & Cons
-
-### What You'll Love (Pros)
-- **Lightweight and easy to trust:** Built with plain Node.js 24 and **0 third-party npm packages** — uses very little memory and has no hidden framework bloat.
-- **No public internet ports needed:** It reaches *out* to Discord instead of exposing your computer to the internet. Even your home Wi-Fi or a mini PC works safely.
-- **You stay in the driver's seat:** Only your Discord User ID is allowed to control it, and high-risk results wait for a manual button tap (see the limit above).
-- **Gets smarter over time:** Saves verified lessons, proposes reusable skill guides for you to approve, and remembers personal preferences separately from code lessons.
-- **Works with the AI tools you already have:** Uses `agy` by default, with optional support for `claude` and `codex` using your own accounts or API keys.
-- **Cleanly separated from `the Core`:** **the Core** works by itself if you never want Discord; **the Assistant** talks to it cleanly via CLI JSON.
-
-### Honest Trade-Offs (Cons)
-- **Quick AI-assisted setup:** You need Node.js 24, a free Discord bot, and `config/routing.local.json` — clone into `~/apps` and paste one prompt so your AI CLI copies the curated preset (`routing.preset.agy-claude.example.json`) and configures everything automatically. Future model version bumps auto-match from `agy models`.
-- **Not a visual code editor:** You review summaries, progress cards, and diffs in Discord threads — it does not replace VS Code for line-by-line editing.
-- **Bring your own AI account:** This project is free (MIT), but it does not include free AI credits. You connect your own `agy`, `claude`, or `codex` subscription/API key.
-- **Built for 1 person or a small team:** Uses simple local files and SQLite, not a giant multi-company cloud service.
-- **Smart auto-picker isn't psychic:** It guesses task difficulty from your message wording; for tricky wording, tap `/model` to override it manually.
-- **Memory appreciates light tidying:** Even with separate project folders and automatic aging, occasional cleanup keeps notes crisp.
-
----
-
-## Setup Guide (AI-Assisted, Zero `/opt` Friction)
-
-Start with the illustrated guide:
-
-- **English:** [`docs/SETUP.md`](./docs/SETUP.md)
-- **Tiếng Việt:** [`docs/SETUP.vi.md`](./docs/SETUP.vi.md)
-
-The short flow:
-1. Clone both repos into `~/apps` (your normal user folder — never `/opt`, zero `sudo git clone`).
-2. Paste **one prompt** into your existing AI CLI (`agy`, `claude`, or `codex`) to copy the curated routing preset (`the-core/config/routing.preset.agy-claude.example.json`), create `.env`, and run tests.
-3. Create the Discord bot, paste its 5 values into the env file, and do a quick test run.
-4. For 24/7 Linux `systemd` deployment, run **one single command**: `sudo bash ~/apps/the-assistant/deploy/install-linux.sh` (handles staging tests, backup, `/opt` runtime copies, `systemd`, and automatic rollback).
-   Before using it: enable **Message Content Intent**, sign in `agy` for the `the-assistant` service user (see [SETUP](docs/SETUP.md)), and note that new projects start in read-only `plan`. In `turbo` the safety gate reviews results only **after** the run. Set `THE_ASSISTANT_DEFAULT_MODE` to change the mode for new projects; a bad token or missing intent stops the service (exit `78`).
-
----
-
-## Curated Routing Preset & Auto Version Matching
-
-Copy `the-core/config/routing.preset.agy-claude.example.json` to `the-core/config/routing.local.json` (`claude-*` groups start `disabled: true`; set `false` when `CLAUDE_CLI_ENABLED=true`). The tier table lives in [the Core README](https://github.com/Lier6/The-Core#curated-routing-preset-configroutingpresetagy-claudeexamplejson).
-
-> **Auto version matching:** Once family names are in `config/routing.local.json`, **the Assistant** (`src/adapters/agy-model-resolver.ts`) automatically matches future version bumps from `agy models`, and Claude short aliases (`opus`/`sonnet`/`haiku`) track the latest release.
+- **Control projects from your phone:** send tasks in Discord threads, watch live progress cards, and stop or adjust anytime.
+- **Flag risky actions:** when a run involves deleting files, pushing code, `.env` files, or admin commands, the follow-up waits for **Approve**, **Reject**, or **Pause**. Only your Discord User ID can control the bot.
+- **Save AI quota:** with **the Core**, easy questions go to light models, hard tasks to strong ones (or *plan first -> build second*), with automatic failover when a model hits its limit.
+- **Remember what worked:** personal notes stay separate from per-project lessons, and new skill guides wait for your approval.
+- **Light and private:** Node.js 24 with **0 npm packages**, outbound-only connection to Discord (no open ports), and your own `agy` / `claude` / `codex` accounts.
+- **Mobile-friendly Discord rules (`config/SOUL.example.md`):** command blocks split with `---------`, images attached by absolute path, and a 1-line Context & Quota Guard after each reply.
 
 ---
 
 ## 15 Discord Slash Commands
 
-Everything is organized into 15 clean commands:
+**Chat & Tasks**
 
-### Chat & Tasks
-- `/help [topic]` — quick guide to every command (visible only to you).
-- `/run prompt [workflow:plan|grill|goal] [workdir] [isolation] [harness] [tier] [split]` — queue a new task (`plan` reads safely, `grill` asks clarifying questions first, `goal` carries out the work). Auto-creates a thread in bound channels (or reuses the active thread), posts the full reply inside the thread, and removes the Stop button once finished.
-- `/stop` — stop the task running right now.
-- `/compact [focus]` — summarize a long thread into a short note and start a fresh session to save quota.
-- `/new` — clear the current thread's session and start completely fresh.
+| Command | What it does |
+| --- | --- |
+| `/help [topic]` | quick guide to every command (visible only to you). |
+| `/run prompt [workflow:plan\|grill\|goal] [workdir] [isolation] [harness] [tier] [split]` | queue a new task (`plan` reads safely, `grill` asks clarifying questions first, `goal` carries out the work). Auto-creates a thread in bound channels (or reuses the active thread), posts the full reply inside the thread, and removes the Stop button once finished. |
+| `/stop` | stop the task running right now. |
+| `/compact [focus]` | summarize a long thread into a short note and start a fresh session to save quota. |
+| `/new` | clear the current thread's session and start completely fresh. |
 
-### Models & Routing
-- `/model [test]` — interactive panel with dropdowns for **Model**, **CLI**, **Load Tier**, and **Phase Split**, plus buttons for **Reset to Auto**, **Flexible / Strict**, **Tier / Capability priority**, and the routing matrix. Use `/model test:<prompt>` for a 0-token preview.
+**Models & Routing**
 
-### Projects & Worktrees
-- `/project <config|bind|forum|kanban>` — edit project settings (`mode`, `isolation`, `busy`), connect a channel (`bind`), create a forum (`forum`), or open the Kanban board (`kanban`).
-- `/worktree <list|inspect|cleanup|remove|prune>` — inspect or clean up isolated git worktree branches.
+| Command | What it does |
+| --- | --- |
+| `/model [test]` | interactive panel with dropdowns for **Model**, **CLI**, **Load Tier**, and **Phase Split**, plus buttons for **Reset to Auto**, **Flexible / Strict**, **Tier / Capability priority**, and the routing matrix. Use `/model test:<prompt>` for a 0-token preview. |
 
-### Memory & Learning
-- `/learn [focus]` — pull helpful personal notes, habits, and technical lessons from the thread into an approval card before saving.
-- `/memory <view|add|edit|find|profile|maintain>` — manage personal `MEMORY.md`, search past chats (`find`), edit `USER.md` (`profile`), or tidy **the Core** lessons (`maintain`).
-- `/skills <list|candidates|propose|review|preview|decide>` — review and approve reusable AI skill guides.
-- `/radar <status|scan|list|reset|cleanup>` — optional read-only survey of interesting open-source repositories.
+**Projects & Worktrees**
 
-### Monitoring
-- `/status` — see active task, queue, open approval cards, cooldowns, and project settings (with Pause/Resume buttons).
-- `/usage [scope:limit|project] [period:all|7d|24h] [target:current|all]` — check remaining AI quota bars, reset countdowns, and per-project usage (Claude usage is tracked separately from `agy` quota).
-- `/fleet [node]` — check health of your personal Tailscale machines (optional, read-only).
+| Command | What it does |
+| --- | --- |
+| `/project <config\|bind\|forum\|kanban>` | edit project settings (`mode`, `isolation`, `busy`), connect a channel (`bind`), create a forum (`forum`), or open the Kanban board (`kanban`). |
+| `/worktree <list\|inspect\|cleanup\|remove\|prune>` | inspect or clean up isolated git worktree branches. |
 
----
+**Memory & Learning**
 
-## Natural-Language Commands (0-Token, No Slash Needed)
+| Command | What it does |
+| --- | --- |
+| `/learn [focus]` | pull helpful personal notes, habits, and technical lessons from the thread into an approval card before saving. |
+| `/memory <view\|add\|edit\|find\|profile\|maintain>` | manage personal `MEMORY.md`, search past chats (`find`), edit `USER.md` (`profile`), or tidy **the Core** lessons (`maintain`). |
+| `/skills <list\|candidates\|propose\|review\|preview\|decide>` | review and approve reusable AI skill guides. |
+| `/radar <status\|scan\|list\|reset\|cleanup>` | optional read-only survey of interesting open-source repositories. |
+
+**Monitoring**
+
+| Command | What it does |
+| --- | --- |
+| `/status` | see active task, queue, open approval cards, cooldowns, and project settings (with Pause/Resume buttons). |
+| `/usage [scope:limit\|project] [period:all\|7d\|24h] [target:current\|all]` | check remaining AI quota bars, reset countdowns, and per-project usage (Claude usage is tracked separately from `agy` quota). |
+| `/fleet [node]` | check health of your personal Tailscale machines (optional, read-only). |
+
+<details>
+<summary><b>Natural-language commands (no slash needed)</b></summary>
 
 Inside any project-bound channel or thread, you can type plain English or Vietnamese (with or without diacritics) instead of memorizing slash flags:
 
@@ -110,6 +103,26 @@ Inside any project-bound channel or thread, you can type plain English or Vietna
 - **Persistent project settings:** `đổi mặc định sang claude|agy|codex|auto`, `ghim <model>` (`ghim haiku` is rejected), `gỡ ghim` / `clear model`, `quay về auto` / `reset model`, `đổi bậc mặc định sang ...`, `đổi chia pha sang ...`.
 - **False-positive guards:** A directive at the end of a prompt must follow punctuation, sit in parentheses, or say `for this prompt`; negated ones (`review repo, don't use claude`) are ignored. Questions and comparisons (e.g., `tại sao opus tốn nhiều tiền?`, `xài claude hay neon tốt hơn?`) do not trigger overrides.
 
+</details>
+
+---
+
+## Limits
+
+- **Not a code editor:** you review summaries, progress cards, and diffs in Discord.
+- **Bring your own AI account:** free (MIT), but no AI credits included.
+- **Built for 1 person or a small team:** local files and SQLite, not a multi-company cloud service.
+- **The auto-picker guesses** difficulty from your wording; use `/model` to override.
+- **Memory needs light tidying** now and then.
+
+---
+
+## Curated Routing Preset & Auto Version Matching
+
+Copy `the-core/config/routing.preset.agy-claude.example.json` to `the-core/config/routing.local.json` (`claude-*` groups start `disabled: true`; set `false` when `CLAUDE_CLI_ENABLED=true`). The tier table lives in [the Core README](https://github.com/Lier6/The-Core#curated-routing-preset-configroutingpresetagy-claudeexamplejson).
+
+> **Auto version matching:** Once family names are in `config/routing.local.json`, **the Assistant** (`src/adapters/agy-model-resolver.ts`) automatically matches future version bumps from `agy models`, and Claude short aliases (`opus`/`sonnet`/`haiku`) track the latest release.
+
 ---
 
 ## Developer & Architecture Reference
@@ -118,16 +131,21 @@ Inside any project-bound channel or thread, you can type plain English or Vietna
 - **Entrypoint:** `bin/the-assistant.ts` (CLI helpers: `check-env`, `status`, `run --dry-run`, `register-commands --dry-run`, `smoke-hitl`, `start`).
 - **Companion repo:** **the Core** (`bin/the-core.ts`), invoked strictly via CLI `--json`.
 - **Note on `.env`:** `bin/the-assistant.ts` does not auto-load `.env` files. Pass `node --env-file=/path/to/the-assistant.env bin/the-assistant.ts ...` when running manually, or let `deploy/systemd/the-assistant.service` load it via `EnvironmentFile=`.
-- **Modules (`src/`):**
-  - `src/store/` — SQLite (WAL) state for runs, handoffs, approvals, per-CLI sessions, worktrees, and secret-redacted logs.
-  - `src/policy/` — Fail-closed Safety Gate (`AUTO_APPROVE` vs `HITL_REQUIRED` for secrets, destructive git, deletions, privileged commands, repeated errors, or invalid handoffs). Single read-only `systemctl is-active|is-enabled|show` checks and one literal `/tmp/agy-*` cleanup do not trigger approval cards.
-  - `src/adapters/` — `CoreCliAdapter`, `AgyCliAdapter` (`stream-json` / `acp`), plus opt-in `ClaudeCodeCliAdapter` and `CodexCliAdapter`.
-  - `src/discord/` — Outbound-only Discord Gateway WebSocket, bilingual EN/VI slash commands, mobile-friendly command message splitting, Embed cards, and strict `DISCORD_ALLOWED_USER_IDS` allowlist.
-  - `src/context/` — Prompt context, personal memory and user profile, skill installation and impact tracking.
-  - `src/fleet/` — Optional read-only health monitor for your Tailscale machines.
-  - `src/orchestrator/` — Single-flight queue, 0-token NL intent router (`nl-intent.ts`), 3-stage load routing + quota failover + 2-phase `Architect -> Worker` splitting, worktree manager, skill proposals, and Hot-Repo Radar.
 - **Claude & Thread History:** When edits are allowed, Opus plans first and delegates edits to Sonnet/Haiku (unless `strict` or `split:single` is pinned). Thread turns carry recent history (up to 8 turns / 8000 chars) as untrusted data across CLI switches.
 - **Verification:** `npm test` (native `node:test`).
+
+<details>
+<summary><b>Modules (`src/`)</b></summary>
+
+- `src/store/` — SQLite (WAL) state for runs, handoffs, approvals, per-CLI sessions, worktrees, and secret-redacted logs.
+- `src/policy/` — Fail-closed Safety Gate (`AUTO_APPROVE` vs `HITL_REQUIRED` for secrets, destructive git, deletions, privileged commands, repeated errors, or invalid handoffs). Single read-only `systemctl is-active|is-enabled|show` checks and one literal `/tmp/agy-*` cleanup do not trigger approval cards.
+- `src/adapters/` — `CoreCliAdapter`, `AgyCliAdapter` (`stream-json` / `acp`), plus opt-in `ClaudeCodeCliAdapter` and `CodexCliAdapter`.
+- `src/discord/` — Outbound-only Discord Gateway WebSocket, bilingual EN/VI slash commands, mobile-friendly command message splitting, Embed cards, and strict `DISCORD_ALLOWED_USER_IDS` allowlist.
+- `src/context/` — Prompt context, personal memory and user profile, skill installation and impact tracking.
+- `src/fleet/` — Optional read-only health monitor for your Tailscale machines.
+- `src/orchestrator/` — Single-flight queue, 0-token NL intent router (`nl-intent.ts`), 3-stage load routing + quota failover + 2-phase `Architect -> Worker` splitting, worktree manager, skill proposals, and Hot-Repo Radar.
+
+</details>
 
 ## License
 
