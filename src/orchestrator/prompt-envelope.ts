@@ -44,7 +44,7 @@ export function wrapWorkerPrompt(input: WorkerPromptEnvelopeInput): string {
       : [
           `- Execution mode "${allowedMode}": you MAY read/edit files and run normal dev/test/build/git-read commands inside the workspace.`,
           '- NEVER read/modify real .env files, private keys, or credentials.',
-          '- NEVER run destructive git ops (`git push`, `git merge main`, `git reset --hard`, `git clean -f`), file deletions (`rm`, `rmdir`), or privileged system commands (`sudo`, `systemctl`, `chmod`, `chown`, `apt`). If a task requires those, set `"status": "blocked"` and explain in `"reply"` so the user can approve via HITL. Exception: a single, unchained `systemctl is-active <unit>`, `systemctl is-enabled <unit>`, or `systemctl show <unit> -p <ActiveState|SubState|ActiveEnterTimestamp|NRestarts>` is allowed for status checks.',
+          '- NEVER run destructive git ops (`git push`, `git merge main`, `git reset --hard`, `git clean -f`), file deletions (`rm`, `rmdir`), or privileged system commands (`sudo`, `systemctl`, `chmod`, `chown`, `apt`). If a task requires those, set `"status": "blocked"` and explain in `"reply"` what command the user should run (blocked status warns the user without raising a HITL card). Exception: a single, unchained `systemctl is-active <unit>`, `systemctl is-enabled <unit>`, or `systemctl show <unit> -p <ActiveState|SubState|ActiveEnterTimestamp|NRestarts>` is allowed for status checks.',
         ];
 
   const outputRule = input.conversational

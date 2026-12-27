@@ -77,9 +77,10 @@ flowchart LR
 
 ## Claude CLI & lịch sử thread
 
-- Khi được phép sửa, route Opus chỉ lập blueprint ở chế độ plan rồi giao Sonnet hoặc Haiku thi công (không áp dụng khi ghim `strict` hoặc `split:single`).
+- Khi được phép sửa, route Opus chỉ lập blueprint ở chế độ plan rồi giao Sonnet hoặc Haiku thi công (không áp dụng khi ghim `strict` hoặc `split:single`). Haiku chỉ chạy khi Opus giao việc, không dùng cho chat trực tiếp.
 - Khi `agy` hết quota và Claude đang bật, failover chuyển sang Claude CLI.
 - Task trong thread Discord được kèm các lượt trước (tối đa 8 lượt / 8000 ký tự) dưới dạng dữ liệu không tin cậy, nên đổi CLI hay phiên mới không mất ngữ cảnh. Mỗi lượt tốn thêm token.
+- Các khối lệnh shell (và code block 1 dòng không ghi ngôn ngữ) được tách thành tin nhắn raw riêng để dễ copy trên Discord điện thoại.
 
 ## Lệnh CLI & Discord Slash Commands
 
