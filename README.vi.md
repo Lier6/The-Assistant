@@ -51,6 +51,7 @@ Quy trình gọn 3 bước:
 1. Clone 2 repo vào `~/apps` (thư mục user thường — không clone vào `/opt`, không cần `sudo git clone`).
 2. Dán **1 prompt có sẵn** vào AI CLI (`agy`, `claude`, hoặc `codex`) để tự copy preset phân loại sẵn (`the-core/config/routing.preset.agy-claude.example.json`), tạo `.env` và chạy test.
 3. Muốn chạy nền 24/7 trên Linux (`systemd`), chạy **1 lệnh duy nhất**: `sudo bash ~/apps/the-assistant/deploy/install-linux.sh` (tự test staging, backup, sync runtime `/opt`, cài service và auto-rollback nếu lỗi).
+   Trước khi dùng: bật **Message Content Intent**, đăng nhập `agy` cho user service `the-assistant` (xem [SETUP](docs/SETUP.vi.md)); project mới bắt đầu ở `plan` chỉ đọc. Ở `turbo`, safety gate chỉ chấm kết quả **sau khi chạy**. Đổi mode cho project mới bằng `THE_ASSISTANT_DEFAULT_MODE`; token sai hoặc thiếu intent thì service dừng (mã `78`).
 
 ---
 
@@ -111,7 +112,7 @@ Trong kênh hoặc thread đã gắn project, bạn có thể nhắn tiếng Vi�
   - Kết hợp modifier: `xài opus + worktree + chỉ đọc + bậc medium, ...`, `grill`, `goal`, `chia 2 pha`, `1 lượt`.
 - **Gọi nhanh lệnh slash bằng lời** (tin đơn, không kèm ảnh): `nén thread` (hỗ trợ `tập trung vào ...`), `lưu bài học`, `phiên mới`, `dừng lại`, `xem trạng thái`, `xem quota`, `mở bảng model`, `hướng dẫn`.
 - **Đổi cấu hình project lâu dài:** `đổi mặc định sang claude|agy|codex|auto`, `ghim <model>` (`ghim haiku` bị từ chối), `gỡ ghim`, `quay về auto`, `đổi bậc mặc định sang ...`, `đổi chia pha sang ...`.
-- **Chống hiểu nhầm:** Các câu hỏi/so sánh (`tại sao opus tốn nhiều tiền?`, `xài claude hay neon tốt hơn?`) không tự kích hoạt override.
+- **Chống hiểu nhầm:** Chỉ thị ở cuối câu phải đứng sau dấu câu, trong ngoặc, hoặc có `cho prompt này`; câu phủ định (`review repo, không dùng claude`) bị bỏ qua. Các câu hỏi/so sánh (`tại sao opus tốn nhiều tiền?`, `xài claude hay neon tốt hơn?`) không tự kích hoạt override.
 
 ---
 

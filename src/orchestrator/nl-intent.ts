@@ -668,6 +668,9 @@ function tryParseLeadingDirective(raw: string): { overrides: NaturalTaskOverride
   return null;
 }
 
+const NEGATION_BEFORE_VERB_RE =
+  /(?:^|[\s,;.:!?(])(?:không|khong|ko|đừng|chớ|chưa|don't|don’t|dont|do not|never|not)(?:\s+(?:được|nên|cần|muốn|phải|to))?\s*$/i;
+
 function tryParseTrailingDirective(raw: string): { overrides: NaturalTaskOverrides; rest: string } | null {
   // Parenthesized suffix: "review repo (xài opus cho prompt này)" or "review repo (dùng claude)"
   const parenMatch = raw.match(
@@ -680,14 +683,21 @@ function tryParseTrailingDirective(raw: string): { overrides: NaturalTaskOverrid
     }
   }
 
-  // Comma / dash / period suffix: "review 4 repo, xài opus" or "fix auth - dùng orchestrator neon cho lượt này"
-  const suffixMatch = raw.match(
-    /^([\s\S]+?)[\s,;.\-–—]+(?:xài|xai|dùng|dung|chạy|chay|use|run\s+with)\s+([^\n]{1,100}?)\s*$/i,
-  );
-  if (suffixMatch) {
-    const overrides = parseDirectiveSegment(suffixMatch[2]!);
+  // Unparenthesized suffix: "review 4 repo, xài opus" or "fix auth - dùng orchestrator neon".
+  // Mid-sentence mentions ("app này đang dùng codex") stay part of the prompt: the verb must follow
+  // punctuation, or the directive must carry an explicit per-turn scope ("... cho prompt này").
+  const verbRe = /(?<=[\s,;.:!?\-–—])(?:xài|xai|dùng|dung|chạy|chay|use|run\s+with)\s+/gi;
+  for (let m = verbRe.exec(raw); m !== null; m = verbRe.exec(raw)) {
+    const before = raw.slice(0, m.index);
+    const segment = raw.slice(m.index + m[0].length).trim();
+    if (!segment || segment.length > 100 || segment.includes('\n')) continue;
+    const afterPunctuation = /(?:[,;.:!?\n]|\s[-–—])[ \t]*$/.test(before);
+    if (!afterPunctuation && !EXPLICIT_SCOPE_RE.test(normalizeText(segment))) continue;
+    if (NEGATION_BEFORE_VERB_RE.test(before.normalize('NFC'))) continue;
+    const overrides = parseDirectiveSegment(segment);
     if (overrides) {
-      return { overrides, rest: suffixMatch[1]!.replace(/[\s,;.\-–—]+$/, '').trim() };
+      const rest = before.replace(/[\s,;:.\-–—]+$/, '').trim();
+      if (rest) return { overrides, rest };
     }
   }
 

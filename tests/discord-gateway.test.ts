@@ -821,3 +821,54 @@ test('HITL resolved card preserves original embed title, description, and fields
   assert.equal(resp.data.embeds[0].fields.find((f) => f.name === 'Run ID')?.value, 'run_abc123');
   assert.equal(resp.data.embeds[0].fields.find((f) => f.name === 'Status')?.value, 'REJECTED');
 });
+
+test('DiscordGatewayClient stops reconnecting on fatal close codes and explains the fix', async () => {
+  for (const code of [4004, 4013, 4014]) {
+    const sockets: MockWebSocket[] = [];
+    const logs: string[] = [];
+    const client = new DiscordGatewayClient({
+      config: loadDiscordConfig(VALID_ENV),
+      reconnectDelayMs: 1,
+      webSocketFactory: () => {
+        const ws = new MockWebSocket();
+        sockets.push(ws);
+        return ws;
+      },
+      onLog: (_level, eventType, message) => logs.push(`${eventType} ${message}`),
+    });
+    client.connect();
+    sockets[0]!.emit('close', { code });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(sockets.length, 1);
+    assert.ok(logs.some((l) => l.startsWith('discord_ws_fatal') && l.includes(String(code))));
+    client.disconnect();
+  }
+});
+
+test('DiscordGatewayClient calls onFatal exactly once on close code 4014', () => {
+  const sockets: MockWebSocket[] = [];
+  const fatal: number[] = [];
+  const client = new DiscordGatewayClient({
+    config: loadDiscordConfig(VALID_ENV),
+    webSocketFactory: () => {
+      const ws = new MockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+    onFatal: (code) => fatal.push(code),
+  });
+  client.connect();
+  sockets[0]!.emit('close', { code: 4014 });
+  sockets[0]!.emit('close', { code: 4014 });
+  assert.deepEqual(fatal, [4014]);
+  client.disconnect();
+});
+
+test('check-env reports THE_ASSISTANT_DEFAULT_MODE and rejects unknown values', async () => {
+  const run = (mode: string) => execFileAsync(process.execPath, ['bin/the-assistant.ts', 'check-env', '--json'], {
+    env: { ...VALID_ENV, THE_ASSISTANT_WORKDIR: process.cwd(), THE_ASSISTANT_DEFAULT_MODE: mode },
+  });
+  assert.equal(JSON.parse((await run('turbo')).stdout).execution.defaultBoundMode, 'turbo');
+  assert.equal(JSON.parse((await run('')).stdout).execution.defaultBoundMode, 'plan');
+  await assert.rejects(run('yolo'), (err: { stdout?: string }) => /THE_ASSISTANT_DEFAULT_MODE/.test(err.stdout ?? ''));
+});

@@ -90,6 +90,7 @@ export interface DaemonRuntimeOptions {
   webSocketFactory?: WebSocketFactory;
   fetchImpl?: FetchLike;
   onLogLine?: (line: string) => void;
+  onFatal?: (code: number) => void;
 }
 
 export interface DaemonRuntime {
@@ -193,6 +194,7 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
         && channelId === options.radarOptions.forumChannelId,
       ),
     onLog: emitLog,
+    onFatal: options.onFatal,
     webSocketFactory: options.webSocketFactory,
     fetchImpl: options.fetchImpl,
   });

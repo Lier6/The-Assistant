@@ -507,3 +507,20 @@ test('DiscordGatewayClient.createThreadInChannel posts guild public thread and c
     auto_archive_duration: 1440,
   });
 });
+
+test('NL parser: trailing mentions and negations are not treated as directives', () => {
+  for (const prompt of [
+    'review repo, không dùng claude',
+    'review repo, đừng dùng claude cho prompt này',
+    "review repo, don't use codex",
+    'app này đang dùng codex',
+  ]) {
+    const parsed = parseNaturalLanguageIntent(prompt);
+    assert.equal(parsed.taskOverrides, undefined, prompt);
+    assert.equal(parsed.cleanedPrompt, prompt);
+  }
+
+  const scoped = parseNaturalLanguageIntent('sửa lỗi auth dùng opus cho prompt này');
+  assert.equal(scoped.taskOverrides?.preferredModel, 'opus');
+  assert.equal(scoped.cleanedPrompt, 'sửa lỗi auth');
+});

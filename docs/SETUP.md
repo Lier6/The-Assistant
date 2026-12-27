@@ -80,7 +80,7 @@ This is the only browser step (~3 minutes):
 
 1. Open `https://discord.com/developers/applications` -> **New Application**.
 2. On **General Information**, copy **Application ID** -> `DISCORD_APPLICATION_ID`.
-3. Under **Bot**, click **Reset Token** and copy the token -> `DISCORD_BOT_TOKEN`. *(Keep it secret. You do **not** need Message Content Intent.)*
+3. Under **Bot**, click **Reset Token** and copy the token -> `DISCORD_BOT_TOKEN`. *(Keep it secret.)* On the same page, enable **Privileged Gateway Intents -> Message Content Intent** (required to chat in channels; without it Discord closes the connection with code `4014`).
 4. Under **OAuth2 -> URL Generator**:
    - **Scopes:** `bot` and `applications.commands`.
    - **Bot Permissions:** `Send Messages`, `Create Public Threads`, `Send Messages in Threads`, `Read Message History`, `Attach Files`, and `Manage Channels` *(only needed if you want `/project forum` to create channels)*.
@@ -121,11 +121,30 @@ sudo bash ~/apps/the-assistant/deploy/install-linux.sh
 
 What this single command does automatically:
 1. Stages `the-assistant` and runs `npm test` as your **normal user** before touching `/opt`.
-2. Creates the `the-assistant` system user/group (if missing), adds your user to the group, and sets up a shared setgid workspace folder (`~/workspaces`, mode `2775`) so both you/your AI and the daemon can collaborate without permission loops.
+2. Creates the `the-assistant` system user/group (if missing), adds your user to the group, and sets up a shared setgid workspace folder (`/opt/workspaces`, mode `2775`; paths under `/home` are rejected because the service cannot see them) so both you/your AI and the daemon can collaborate without permission loops.
 3. Seeds `/etc/the-assistant/the-assistant.env` from `~/.config/the-assistant/the-assistant.env` (only on first install; **never** overwrites an existing `/etc/the-assistant/the-assistant.env`, mode `600`).
 4. Stops any running service and backs up existing runtime code + SQLite WAL/SHM state to `/var/backups/the-assistant/<timestamp>`.
 5. Syncs clean runtime copies of `the-core` and `the-assistant` to `/opt/` (preserving `config/routing.local.json` and rebuilding the FTS5 index) — **your git repos in `~/apps/` stay 100% owned by you**.
 6. Installs/updates `/etc/systemd/system/the-assistant.service`, verifies SHA-256 hashes, and starts/restarts the service (auto-rolling back on any failure).
+
+**Sign in the AI CLI for the service user.** The daemon runs as `the-assistant`, not as you, so it does not see your login. Install `agy` outside `/home` (e.g. `/usr/local/bin`), sign in once, then restart the service. The installer prints a warning while this is missing.
+
+```bash
+sudo -u the-assistant -H env AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true agy
+```
+
+**What the installer also sets up (only when missing):**
+- `/opt/the-core/config/routing.local.json` from the `agy-claude` preset. Edit this file for routing changes after install.
+- `/var/lib/the-assistant/.gitconfig` for the service user, with `safe.directory=*` (that user trusts every repo it opens) and a generic commit identity.
+- A default ACL so new files in the workspace stay group-writable (needs `setfacl`, package `acl`).
+
+**Mode and errors:** `THE_ASSISTANT_DEFAULT_MODE=plan|accept-edits|turbo` sets the mode for newly bound projects (default `plan`). A rejected bot token or missing intent stops the service with exit code `78` instead of restarting; check `journalctl -u the-assistant`.
+
+**Enable Claude (optional):** install `claude` outside `/home`, set `CLAUDE_CLI_ENABLED=true` and `CLAUDE_CONFIG_DIR=/var/lib/the-assistant/.claude` in `/etc/the-assistant/the-assistant.env`, set `"disabled": false` on the `claude-*` groups in `/opt/the-core/config/routing.local.json`, sign in as below, then restart.
+
+```bash
+sudo -u the-assistant -H env CLAUDE_CONFIG_DIR=/var/lib/the-assistant/.claude claude auth login
+```
 
 > **Upgrading later:** Pull new commits in `~/apps/the-core` and `~/apps/the-assistant`, then re-run that exact same command: `sudo bash ~/apps/the-assistant/deploy/install-linux.sh`.
 > **Live logs:** `sudo journalctl -u the-assistant -f`
@@ -148,7 +167,7 @@ Use the PowerShell Task Scheduler helper (keeps `.env` outside git):
 1. `/help` — quick command reference (ephemeral).
 2. `/project bind` — link a channel or forum to a project folder inside `THE_ASSISTANT_WORKDIR`.
 3. `/model` — interactive panel for **Auto**, pinning a model/CLI, **Flexible / Strict**, **Tier / Capability**, and 0-token preview via `/model test:<prompt>`.
-4. `/run` — queue a task in a dedicated thread (default mode is read-only `plan`; switch to `accept-edits` or `turbo` in `/project config` when ready).
+4. `/run` — queue a task in a dedicated thread (default mode is read-only `plan`; switch to `accept-edits` or `turbo` in `/project config` when ready). Newly bound projects also start in `plan`; already bound projects keep their mode. In `turbo` the safety gate reviews the result only **after** the run, so it cannot stop a command before it executes.
 5. `/status` & `/usage` — monitor queue state and remaining AI quota.
 
 ---

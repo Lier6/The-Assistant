@@ -213,6 +213,8 @@ export interface DiscordGatewayClientOptions {
   onReady?: () => void;
   onHitlResolved?: (event: HitlDecisionEvent, outcome: HitlDecisionOutcome) => void;
   onLog?: (level: 'info' | 'warn' | 'error', eventType: string, message: string) => void;
+  /** Called when the Gateway closes with a code that only an operator can fix. */
+  onFatal?: (code: number) => void;
   webSocketFactory?: WebSocketFactory;
   fetchImpl?: FetchLike;
   intents?: number;
@@ -256,6 +258,11 @@ const EPHEMERAL_DEFER_SLASH_COMMANDS = new Set<string>([
   'model',
 ]);
 export const DEFAULT_DISCORD_GATEWAY_INTENTS = 33281; // GUILDS (1) | GUILD_MESSAGES (512) | MESSAGE_CONTENT (32768)
+const FATAL_GATEWAY_CLOSE_HINTS: Readonly<Record<number, string>> = {
+  4004: 'Authentication failed: check DISCORD_BOT_TOKEN.',
+  4013: 'Invalid intents value.',
+  4014: 'Disallowed intents: enable "Message Content Intent" in Discord Developer Portal > Bot > Privileged Gateway Intents.',
+};
 const DEFAULT_CHANNEL_CACHE_TTL_MS = 5 * 60_000;
 const CHANNEL_CACHE_MAX_SIZE = 500;
 const DISCORD_THREAD_NAME_MAX_LEN = 100;
@@ -357,6 +364,7 @@ export class DiscordGatewayClient implements HitlNotifier {
   private readonly onReady?: () => void;
   private readonly onHitlResolved?: DiscordGatewayClientOptions['onHitlResolved'];
   private readonly onLog: NonNullable<DiscordGatewayClientOptions['onLog']>;
+  private readonly onFatal?: DiscordGatewayClientOptions['onFatal'];
   private readonly webSocketFactory: WebSocketFactory;
   private readonly fetchImpl: FetchLike;
   private readonly intents: number;
@@ -403,6 +411,7 @@ export class DiscordGatewayClient implements HitlNotifier {
     this.onReady = options.onReady;
     this.onHitlResolved = options.onHitlResolved;
     this.onLog = options.onLog ?? (() => {});
+    this.onFatal = options.onFatal;
     this.webSocketFactory = options.webSocketFactory
       ?? ((url: string) => new WebSocket(url) as unknown as WebSocketLike);
     this.fetchImpl = options.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
@@ -2258,6 +2267,15 @@ export class DiscordGatewayClient implements HitlNotifier {
       this.sessionId = null;
       this.lastSeq = null;
       this.resumeGatewayUrl = null;
+    }
+
+    const fatalHint = code === undefined ? undefined : FATAL_GATEWAY_CLOSE_HINTS[code];
+    if (!this.closedByUser && fatalHint) {
+      // Retrying cannot succeed until the operator fixes the configuration and restarts.
+      this.clearReconnectTimer();
+      this.onLog('error', 'discord_ws_fatal', `Discord Gateway closed (code=${code}). ${fatalHint} Not reconnecting; restart after fixing.`);
+      this.onFatal?.(code!);
+      return;
     }
 
     if (!this.closedByUser) {
