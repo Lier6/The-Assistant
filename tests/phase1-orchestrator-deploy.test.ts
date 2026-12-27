@@ -252,3 +252,25 @@ test('deploy/windows/register-task.ps1 passes PowerShell AST validation with -Lo
   assert.equal(res.status, 0, `PowerShell AST check failed: ${res.stderr || res.stdout}`);
   assert.ok(res.stdout.includes('AST_OK'));
 });
+
+test('Orchestrator-wrapped prompts are not wrapped a second time by adapters', async () => {
+  const store = new AssistantStore({ dbPath: ':memory:' });
+  try {
+    const { notifier } = mockNotifier();
+    const orch = new TheAssistantOrchestrator({ store, policyGate: new PolicyGate(), hitlNotifier: notifier });
+    const run = store.createRun({ taskTitle: 'Single envelope', workerName: 'claude-code-cli' });
+    let seen: { prompt: string; skipPromptEnvelope?: boolean } | undefined;
+    const worker: WorkerAdapter = {
+      name: 'claude-code-cli',
+      async execute(task) {
+        seen = task;
+        throw new AdapterError('EXECUTION_FAILED', 'stop after capture');
+      },
+    };
+    await orch.runStep({ runId: run.id, worker, task: { runId: run.id, prompt: 'Analyze build log' } });
+    assert.equal(seen?.skipPromptEnvelope, true);
+    assert.equal(seen?.prompt.split('[TRUSTED_TASK]\n').length, 2);
+  } finally {
+    store.close();
+  }
+});

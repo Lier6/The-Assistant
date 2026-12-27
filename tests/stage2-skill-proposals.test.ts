@@ -14,6 +14,7 @@ import {
 } from '../src/adapters/index.ts';
 import {
   buildProposalCustomId,
+  buildSkillProposalCardPayload,
   parseProposalCustomId,
   SLASH_COMMAND_DEFINITIONS,
   type DiscordConfig,
@@ -883,6 +884,61 @@ test('Skill impact review (VI): static check, async review button, partial insta
     assert.ok(editedMessages.length >= 1);
     const editedCard = editedMessages[editedMessages.length - 1].body as unknown as DiscordMessagePayload;
     assert.equal(editedCard.components[0].components[2].disabled, false); // Cài 1 phần now enabled!
+    const editedRecField = editedCard.embeds[0]?.fields?.find((f) => f.name === 'Khuyến nghị');
+    assert.match(editedRecField?.value ?? '', /→ Bấm \*\*/);
+
+    const staticMergeCard = buildSkillProposalCardPayload({
+      proposalId: 'prop_merge_hint',
+      slug: 'merge-hint-skill',
+      description: 'Test merge hint',
+      checklistPassed: true,
+      previewMarkdown: '# Skill',
+      staticImpact: {
+        recommendation: 'merge_project',
+        recommendationLabelVi: 'Gộp ý tưởng vào project',
+        hubSkillCount: 1,
+        hubMaxSkills: 40,
+        hubUsedChars: 100,
+        hubMaxChars: 2800,
+        estimatedPromptDeltaChars: 50,
+        overlappingSkills: [],
+        matchedProjects: [],
+        hardcodedPaths: [],
+        hostOrPortRefs: [],
+        projectSpecificScore: 0.9,
+        riskWarnings: [],
+        summaryVi: 'Tĩnh',
+      },
+    });
+    const mergeRecField = staticMergeCard.embeds[0]?.fields?.find((f) => f.name === 'Khuyến nghị');
+    assert.match(mergeRecField?.value ?? '', /Gộp ý tưởng vào project/);
+    assert.match(mergeRecField?.value ?? '', /→ Bấm \*\*Gộp ý tưởng\*\*/);
+
+    const staticPartialCard = buildSkillProposalCardPayload({
+      proposalId: 'prop_partial_hint',
+      slug: 'partial-hint-skill',
+      description: 'Test partial hint',
+      checklistPassed: true,
+      previewMarkdown: '# Skill',
+      staticImpact: {
+        recommendation: 'install_partial',
+        recommendationLabelVi: 'Chỉ lấy 1 phần',
+        hubSkillCount: 1,
+        hubMaxSkills: 40,
+        hubUsedChars: 100,
+        hubMaxChars: 2800,
+        estimatedPromptDeltaChars: 50,
+        overlappingSkills: [],
+        matchedProjects: [],
+        hardcodedPaths: [],
+        hostOrPortRefs: [],
+        projectSpecificScore: 0.6,
+        riskWarnings: [],
+        summaryVi: 'Tĩnh',
+      },
+    });
+    const partialRecField = staticPartialCard.embeds[0]?.fields?.find((f) => f.name === 'Khuyến nghị');
+    assert.match(partialRecField?.value ?? '', /→ Bấm \*\*Thẩm định\*\* trước, rồi \*\*Cài 1 phần\*\*/);
 
     // Install partial writes the distilled Vietnamese SKILL.md (not the legacy one with D:\demo-shop\v3)
     const partialOutcome = await runtime.taskQueue.handleProposalDecision({

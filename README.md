@@ -77,9 +77,10 @@ flowchart LR
 
 ## Claude CLI & Thread History
 
-- With edits allowed, an Opus route only writes the blueprint in plan mode and delegates implementation to Sonnet or Haiku (not when `strict` or `split:single` is pinned).
+- With edits allowed, an Opus route only writes the blueprint in plan mode and delegates implementation to Sonnet or Haiku (not when `strict` or `split:single` is pinned). Haiku only serves as a delegated worker, never for direct chat turns.
 - When `agy` runs out of quota and Claude is enabled, failover goes to the Claude CLI.
 - Tasks in a Discord thread receive earlier turns (up to 8 turns / 8000 characters) as untrusted data, so context survives a CLI or session switch. This adds tokens to each turn.
+- Shell command blocks (and single-line unlabelled code fences) are sent as separate raw messages so they are easy to copy on Discord mobile.
 
 ## CLI & Discord Slash Commands
 

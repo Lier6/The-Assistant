@@ -1,6 +1,10 @@
 import { redactSecrets } from '../policy/redact.ts';
 import type { ClaudeUsageSummaryRow, ProjectUsageAnalytics, ThreadUsageAnalytics } from '../store/sqlite-store.ts';
-import type { AiSkillImpactReview, StaticSkillImpactReport } from '../context/skill-impact.ts';
+import {
+  SKILL_RECOMMENDATION_BUTTON_LABELS_VI,
+  type AiSkillImpactReview,
+  type StaticSkillImpactReport,
+} from '../context/skill-impact.ts';
 
 export type HitlButtonAction = 'approve' | 'reject' | 'pause';
 export type ProposalButtonAction =
@@ -598,9 +602,21 @@ export function buildSkillProposalCardPayload(input: SkillProposalCardInput): Di
   const hasValidPartial = Boolean(aiReview?.partialSkillMarkdown && aiReview.partialSkillMarkdown.trim());
 
   const recLabel = aiReview
-    ? aiReview.recommendationLabelVi
+    ? (() => {
+        const btn = SKILL_RECOMMENDATION_BUTTON_LABELS_VI[aiReview.recommendation];
+        const hint = aiReview.recommendation === 'install_partial' && !hasValidPartial
+          ? '→ Bấm **Thẩm định lại** để tạo bản rút gọn'
+          : `→ Bấm **${btn}**`;
+        return `${aiReview.recommendationLabelVi}\n${hint}`;
+      })()
     : staticImpact
-      ? `(tĩnh) ${staticImpact.recommendationLabelVi}`
+      ? (() => {
+          const btn = SKILL_RECOMMENDATION_BUTTON_LABELS_VI[staticImpact.recommendation];
+          const hint = staticImpact.recommendation === 'install_partial'
+            ? '→ Bấm **Thẩm định** trước, rồi **Cài 1 phần**'
+            : `→ Bấm **${btn}**`;
+          return `(tĩnh) ${staticImpact.recommendationLabelVi}\n${hint}`;
+        })()
       : 'Chưa thẩm định';
 
   const descParts = [input.description.trim()];
@@ -739,7 +755,7 @@ export function buildSkillProposalCardPayload(input: SkillProposalCardInput): Di
           {
             type: 2,
             style: 2,
-            label: 'Gộp project',
+            label: 'Gộp ý tưởng',
             custom_id: buildProposalCustomId('merge', input.proposalId),
           },
           {
@@ -842,7 +858,7 @@ export function buildProposalResolvedCardUpdate(input: {
           {
             type: 2,
             style: 2,
-            label: 'Gộp project',
+            label: 'Gộp ý tưởng',
             custom_id: buildProposalCustomId('merge', input.proposalId),
             disabled: true,
           },

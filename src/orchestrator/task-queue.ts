@@ -3880,6 +3880,24 @@ export class SingleFlightTaskQueue {
             active.runId = runId;
             this.reportTaskProgress(task.id, `Executing run \`${runId}\` (${task.mode})...`);
           },
+          onRouteResolved: ({ routeDecision, workerName }) => {
+            const resolvedModelDisplay =
+              routeDecision.resolvedModel ?? routeDecision.modelId ?? routeDecision.groupId;
+            const resolvedLoadBadge = routeDecision.loadLevel ? ` (${routeDecision.loadLevel})` : '';
+            const nextTierLabel = routeDecision.requestedTier === 'auto'
+              ? `AUTO → ${routeDecision.effectiveTier.toUpperCase()}${resolvedLoadBadge}`
+              : `${routeDecision.effectiveTier.toUpperCase()}${resolvedLoadBadge}`;
+            const nextModelLabel = `${workerName} • ${resolvedModelDisplay}`;
+            if (active.tierLabel === nextTierLabel && active.modelLabel === nextModelLabel) {
+              return;
+            }
+            active.tierLabel = nextTierLabel;
+            active.modelLabel = nextModelLabel;
+            this.reportTaskProgress(
+              task.id,
+              `Đã chọn **${nextModelLabel}** (${nextTierLabel})...`,
+            );
+          },
         });
         } finally {
           const isAgyWorker = (name?: string): boolean => name === 'agy-cli' || name === 'agy';

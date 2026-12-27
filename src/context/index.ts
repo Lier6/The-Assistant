@@ -53,6 +53,7 @@ export {
 export {
   HUB_MAX_CHARS,
   HUB_MAX_SKILLS,
+  SKILL_RECOMMENDATION_BUTTON_LABELS_VI,
   SKILL_RECOMMENDATION_LABELS_VI,
   assessStaticSkillImpact,
   buildProjectMergePlanPrompt,
