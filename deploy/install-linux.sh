@@ -1,0 +1,316 @@
+#!/usr/bin/env bash
+# One-shot, idempotent Linux installer & upgrader for the-assistant + the-core.
+#
+# Keep your working git repos in a normal user-owned folder (e.g. ~/apps/the-assistant
+# and ~/apps/the-core). This script NEVER modifies files or ownership inside your git repos.
+# It consolidates every sudo step into ONE command:
+#   1. Stages the-assistant & runs npm test unprivileged as $SUDO_USER
+#   2. Ensures system user/group, /opt runtime dirs, /var/lib state dirs, and setgid WORKDIR
+#   3. Creates /etc/the-assistant/the-assistant.env (once, never overwrites existing)
+#   4. Stops the service (if active) and backs up runtime code + SQLite WAL/SHM state
+#   5. Syncs clean runtime copies of the-core and the-assistant to /opt/ & rebuilds FTS5 index
+#   6. Installs/updates the systemd unit and verifies SHA-256 hashes (auto-rollback on failure)
+#
+# Never touches existing real .env files (/etc/the-assistant/the-assistant.env), data/, logs/,
+# .git/, or keys.
+#
+# Usage (first install AND future upgrades):
+#   sudo bash ~/apps/the-assistant/deploy/install-linux.sh
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ASSISTANT_SRC="${THE_ASSISTANT_SRC:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
+CORE_SRC="${THE_CORE_SRC:-$(cd "${ASSISTANT_SRC}/.." && pwd)/the-core}"
+ASSISTANT_DEST="${THE_ASSISTANT_DEST:-/opt/the-assistant}"
+CORE_DEST="${THE_CORE_DEST:-/opt/the-core}"
+SERVICE="${THE_ASSISTANT_SERVICE:-the-assistant}"
+SERVICE_USER="${THE_ASSISTANT_USER:-the-assistant}"
+SERVICE_GROUP="${THE_ASSISTANT_GROUP:-the-assistant}"
+ENV_DIR="${THE_ASSISTANT_ENV_DIR:-/etc/the-assistant}"
+ENV_FILE="${ENV_DIR}/the-assistant.env"
+STATE_DIR="${THE_ASSISTANT_STATE:-/var/lib/the-assistant}"
+BACKUP_ROOT="${THE_ASSISTANT_BACKUP_ROOT:-/var/backups/the-assistant}"
+UNIT_FILE="/etc/systemd/system/${SERVICE}.service"
+
+RUN_USER="${SUDO_USER:-}"
+TS="$(date +%Y%m%d-%H%M%S)"
+BACKUP_DIR="${BACKUP_ROOT}/${TS}"
+STAGE_DIR="$(mktemp -d /var/tmp/the-assistant-stage.XXXXXX)"
+SERVICE_WAS_ACTIVE=0
+SERVICE_STOPPED=0
+COPIED_ASSISTANT=0
+COPIED_CORE=0
+
+log() { printf '[install] %s\n' "$*"; }
+die() { printf '[install] ERROR: %s\n' "$*" >&2; exit 1; }
+
+if [[ "${EUID}" -ne 0 ]]; then
+  die "run with sudo: sudo bash $0"
+fi
+[[ -n "${RUN_USER}" ]] || die "SUDO_USER is empty; run via sudo from your normal user so tests run unprivileged"
+id "${RUN_USER}" >/dev/null 2>&1 || die "unknown SUDO_USER: ${RUN_USER}"
+
+for cmd in rsync node systemctl python3 sha256sum find sort xargs; do
+  command -v "${cmd}" >/dev/null || die "${cmd} is required"
+done
+
+NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
+if [[ ! "${NODE_MAJOR}" =~ ^[0-9]+$ || "${NODE_MAJOR}" -lt 24 ]]; then
+  die "Node.js >= 24 is required (found $(node -v))"
+fi
+
+[[ -d "${ASSISTANT_SRC}" && -f "${ASSISTANT_SRC}/bin/the-assistant.ts" ]] || die "the-assistant source not found: ${ASSISTANT_SRC}"
+[[ -d "${CORE_SRC}" && -f "${CORE_SRC}/bin/the-core.ts" ]] || die "sibling the-core repo not found: ${CORE_SRC} (set THE_CORE_SRC=/path/to/the-core)"
+
+SUDO_HOME="$(getent passwd "${RUN_USER}" | cut -d: -f6)"
+[[ -n "${SUDO_HOME}" && -d "${SUDO_HOME}" ]] || die "could not resolve home directory for ${RUN_USER}"
+WORKDIR="${THE_ASSISTANT_WORKDIR:-${SUDO_HOME}/workspaces}"
+USER_ENV_SEED="${SUDO_HOME}/.config/the-assistant/the-assistant.env"
+
+# Paths deploy must never copy, delete, or overwrite on the destination.
+# rsync uses the first matching rule, so .env.example include must stay ahead of '.env.*'.
+ASSISTANT_EXCLUDES=(
+  --include='.env.example'
+  --exclude='.env'
+  --exclude='.env.*'
+  --exclude='*.pem'
+  --exclude='*.key'
+  --exclude='data/'
+  --exclude='logs/'
+  --exclude='.git/'
+  --exclude='node_modules/'
+)
+
+CORE_EXCLUDES=(
+  --exclude='.env'
+  --exclude='.env.*'
+  --exclude='*.pem'
+  --exclude='*.key'
+  --exclude='.git/'
+  --exclude='node_modules/'
+  --exclude='config/routing.local.json'
+  --exclude='data/memory/*.sqlite*'
+  --exclude='data/breaker*.sqlite*'
+)
+
+manifest() {
+  ( cd "$1" && find . -type f \
+      -not -path './.git/*' -not -path './data/*' -not -path './logs/*' \
+      -not -path './node_modules/*' \
+      -not -name '.env' \( -name '.env.example' -o -not -name '.env.*' \) -not -name '*.pem' -not -name '*.key' \
+      -print0 | sort -z | xargs -0 sha256sum )
+}
+
+rollback() {
+  local reason="$1"
+  log "ROLLBACK: ${reason}"
+  if [[ "${COPIED_ASSISTANT}" -eq 1 && -d "${BACKUP_DIR}/assistant" ]]; then
+    rsync -a --delete "${ASSISTANT_EXCLUDES[@]}" "${BACKUP_DIR}/assistant/" "${ASSISTANT_DEST}/" \
+      && log "restored ${ASSISTANT_DEST} from backup" \
+      || log "WARNING: assistant restore failed; inspect ${BACKUP_DIR}/assistant"
+  fi
+  if [[ "${COPIED_CORE}" -eq 1 && -d "${BACKUP_DIR}/core" ]]; then
+    rsync -a --delete "${CORE_EXCLUDES[@]}" "${BACKUP_DIR}/core/" "${CORE_DEST}/" \
+      && log "restored ${CORE_DEST} from backup" \
+      || log "WARNING: core restore failed; inspect ${BACKUP_DIR}/core"
+  fi
+  if [[ "${SERVICE_STOPPED}" -eq 1 && "${SERVICE_WAS_ACTIVE}" -eq 1 ]]; then
+    systemctl start "${SERVICE}" && log "restarted ${SERVICE} on previous code" \
+      || log "WARNING: failed to restart ${SERVICE}; check journalctl -u ${SERVICE}"
+  fi
+  exit 1
+}
+
+cleanup_stage() { rm -rf -- "${STAGE_DIR}"; }
+trap cleanup_stage EXIT
+
+# 1. Stage the-assistant and run unit tests unprivileged BEFORE touching /opt or stopping service.
+log "1/7 staging ${ASSISTANT_SRC} -> ${STAGE_DIR}"
+rsync -a "${ASSISTANT_EXCLUDES[@]}" "${ASSISTANT_SRC}/" "${STAGE_DIR}/"
+chown -R "${RUN_USER}" "${STAGE_DIR}"
+log "1/7 running npm test in staging as ${RUN_USER}"
+if ! runuser -u "${RUN_USER}" -- bash -c "cd '${STAGE_DIR}' && npm test" >"${STAGE_DIR}.test.log" 2>&1; then
+  tail -n 40 "${STAGE_DIR}.test.log" >&2 || true
+  die "staging tests failed; nothing was changed in /opt (log: ${STAGE_DIR}.test.log)"
+fi
+log "1/7 tests passed"
+
+# 2. Prepare system account, group membership, runtime dirs, and setgid WORKDIR.
+log "2/7 ensuring user/group (${SERVICE_USER}) and runtime directories"
+if ! getent group "${SERVICE_GROUP}" >/dev/null 2>&1; then
+  groupadd --system "${SERVICE_GROUP}"
+fi
+if ! id -u "${SERVICE_USER}" >/dev/null 2>&1; then
+  useradd --system --gid "${SERVICE_GROUP}" --home "${STATE_DIR}" --create-home --shell /usr/sbin/nologin "${SERVICE_USER}"
+fi
+# Add invoking user to service group so both can collaborate cleanly inside setgid WORKDIR.
+if ! id -nG "${RUN_USER}" | tr ' ' '\n' | grep -qx "${SERVICE_GROUP}"; then
+  usermod -aG "${SERVICE_GROUP}" "${RUN_USER}"
+  log "added ${RUN_USER} to group ${SERVICE_GROUP} (re-login to pick up new group membership)"
+fi
+
+mkdir -p "${ASSISTANT_DEST}" "${CORE_DEST}" "${ENV_DIR}" \
+  "${STATE_DIR}/data" "${STATE_DIR}/logs" "${STATE_DIR}/skills" "${WORKDIR}"
+chown -R "${SERVICE_USER}:${SERVICE_GROUP}" "${STATE_DIR}"
+chmod 0750 "${STATE_DIR}" "${STATE_DIR}/data" "${STATE_DIR}/logs" "${STATE_DIR}/skills"
+chown "${RUN_USER}:${SERVICE_GROUP}" "${WORKDIR}"
+chmod 2775 "${WORKDIR}"
+
+# 3. Create /etc/the-assistant/the-assistant.env once (never overwrite an existing real env file).
+log "3/7 checking env file at ${ENV_FILE}"
+if [[ ! -f "${ENV_FILE}" ]]; then
+  if [[ -f "${USER_ENV_SEED}" ]]; then
+    cp "${USER_ENV_SEED}" "${ENV_FILE}"
+    log "seeded ${ENV_FILE} from ${USER_ENV_SEED}"
+  else
+    cp "${ASSISTANT_SRC}/.env.example" "${ENV_FILE}"
+    log "created ${ENV_FILE} from .env.example"
+  fi
+  python3 - "${ENV_FILE}" "${CORE_DEST}" "${STATE_DIR}" "${WORKDIR}" <<'PY'
+import re, sys
+
+env_path, core_dest, state_dir, workdir = sys.argv[1:5]
+updates = {
+    "THE_ASSISTANT_DB_PATH": f"{state_dir}/data/the-assistant.sqlite",
+    "THE_ASSISTANT_LOG_DIR": f"{state_dir}/logs",
+    "THE_CORE_BIN": "node",
+    "THE_CORE_ENTRY": f"{core_dest}/bin/the-core.ts",
+    "THE_CORE_ROOT": core_dest,
+    "THE_ASSISTANT_WORKDIR": workdir,
+}
+with open(env_path, "r", encoding="utf-8") as f:
+    lines = f.read().splitlines()
+
+seen = set()
+out = []
+for line in lines:
+    m = re.match(r'^([A-Z0-9_]+)=', line)
+    if m and m.group(1) in updates:
+        key = m.group(1)
+        out.append(f"{key}={updates[key]}")
+        seen.add(key)
+    else:
+        out.append(line)
+for key, val in updates.items():
+    if key not in seen:
+        out.append(f"{key}={val}")
+
+with open(env_path, "w", encoding="utf-8") as f:
+    f.write("\n".join(out) + "\n")
+PY
+  chown "root:${SERVICE_GROUP}" "${ENV_FILE}"
+  chmod 0600 "${ENV_FILE}"
+else
+  chown "root:${SERVICE_GROUP}" "${ENV_FILE}"
+  chmod 0600 "${ENV_FILE}"
+  log "keeping existing ${ENV_FILE} untouched"
+fi
+
+# 4. Stop active service (if running) and back up existing runtime trees + SQLite state.
+if systemctl is-active --quiet "${SERVICE}" 2>/dev/null; then
+  SERVICE_WAS_ACTIVE=1
+  log "4/7 stopping active ${SERVICE}"
+  systemctl stop "${SERVICE}"
+  SERVICE_STOPPED=1
+else
+  log "4/7 ${SERVICE} is not currently running"
+fi
+
+mkdir -p "${BACKUP_DIR}/assistant" "${BACKUP_DIR}/core" "${BACKUP_DIR}/state"
+if [[ -f "${ASSISTANT_DEST}/bin/the-assistant.ts" ]]; then
+  rsync -a "${ASSISTANT_EXCLUDES[@]}" "${ASSISTANT_DEST}/" "${BACKUP_DIR}/assistant/"
+fi
+if [[ -f "${CORE_DEST}/bin/the-core.ts" ]]; then
+  rsync -a "${CORE_EXCLUDES[@]}" "${CORE_DEST}/" "${BACKUP_DIR}/core/"
+fi
+if [[ -d "${STATE_DIR}" ]]; then
+  find "${STATE_DIR}" -maxdepth 4 -type f \( -name '*.db' -o -name '*.sqlite' -o -name '*.sqlite-wal' -o -name '*.sqlite-shm' -o -name '*.db-wal' -o -name '*.db-shm' \) \
+    -exec cp -a --parents {} "${BACKUP_DIR}/state/" \;
+fi
+chmod -R go-rwx "${BACKUP_DIR}"
+log "backup saved to ${BACKUP_DIR}"
+
+# 5. Sync runtime copies of the-core and the-assistant to /opt/ (preserving routing.local.json).
+log "5/7 syncing runtime copies -> ${CORE_DEST} and ${ASSISTANT_DEST}"
+COPIED_CORE=1
+rsync -a --delete "${CORE_EXCLUDES[@]}" "${CORE_SRC}/" "${CORE_DEST}/" || rollback "the-core sync failed"
+if [[ -f "${CORE_SRC}/config/routing.local.json" && ! -f "${CORE_DEST}/config/routing.local.json" ]]; then
+  cp "${CORE_SRC}/config/routing.local.json" "${CORE_DEST}/config/routing.local.json"
+fi
+mkdir -p "${CORE_DEST}/data/memory"
+chown -R "${SERVICE_USER}:${SERVICE_GROUP}" "${CORE_DEST}"
+runuser -u "${SERVICE_USER}" -- bash -c "cd '${CORE_DEST}' && node bin/the-core.ts memory rebuild --json >/dev/null" \
+  || rollback "the-core memory rebuild failed"
+
+COPIED_ASSISTANT=1
+rsync -a --delete "${ASSISTANT_EXCLUDES[@]}" "${STAGE_DIR}/" "${ASSISTANT_DEST}/" || rollback "the-assistant sync failed"
+mkdir -p "${ASSISTANT_DEST}/data" "${ASSISTANT_DEST}/logs"
+chown -R "${SERVICE_USER}:${SERVICE_GROUP}" "${ASSISTANT_DEST}"
+
+# 6. Install/update systemd unit with exact runtime paths.
+log "6/7 installing systemd unit -> ${UNIT_FILE}"
+python3 - "${ASSISTANT_SRC}/deploy/systemd/the-assistant.service" "${UNIT_FILE}" \
+  "${SERVICE_USER}" "${SERVICE_GROUP}" "${ASSISTANT_DEST}" "${ENV_FILE}" "${STATE_DIR}" "${WORKDIR}" <<'PY'
+import sys
+
+src, dst, user, group, dest_dir, env_file, state_dir, workdir = sys.argv[1:9]
+with open(src, "r", encoding="utf-8") as f:
+    text = f.read()
+
+replacements = {
+    "User=the-assistant": f"User={user}",
+    "Group=the-assistant": f"Group={group}",
+    "WorkingDirectory=/opt/the-assistant": f"WorkingDirectory={dest_dir}",
+    "EnvironmentFile=/etc/the-assistant/the-assistant.env": f"EnvironmentFile={env_file}",
+    "Environment=HOME=/var/lib/the-assistant": f"Environment=HOME={state_dir}",
+    "Environment=XDG_CONFIG_HOME=/var/lib/the-assistant/.config": f"Environment=XDG_CONFIG_HOME={state_dir}/.config",
+    "Environment=XDG_CACHE_HOME=/var/lib/the-assistant/.cache": f"Environment=XDG_CACHE_HOME={state_dir}/.cache",
+    "ExecStart=/usr/bin/node /opt/the-assistant/bin/the-assistant.ts start": f"ExecStart=/usr/bin/node {dest_dir}/bin/the-assistant.ts start",
+    "ReadWritePaths=/var/lib/the-assistant /opt/workspaces": f"ReadWritePaths={state_dir} {workdir}",
+}
+for old, new in replacements.items():
+    text = text.replace(old, new)
+
+with open(dst, "w", encoding="utf-8") as f:
+    f.write(text)
+PY
+chmod 0644 "${UNIT_FILE}"
+systemctl daemon-reload
+systemctl enable "${SERVICE}" >/dev/null
+
+# 7. Verify SHA-256 manifest, then start only if DISCORD_BOT_TOKEN is configured.
+log "7/7 verifying deployed hashes"
+if ! diff <(manifest "${STAGE_DIR}") <(manifest "${ASSISTANT_DEST}") >/dev/null; then
+  diff <(manifest "${STAGE_DIR}") <(manifest "${ASSISTANT_DEST}") | head -n 20 >&2 || true
+  rollback "hash mismatch between staged source and ${ASSISTANT_DEST}"
+fi
+
+HAS_REAL_TOKEN="$(python3 - "${ENV_FILE}" <<'PY'
+import sys
+val = ""
+with open(sys.argv[1], "r", encoding="utf-8") as f:
+    for line in f:
+        s = line.strip()
+        if s.startswith("DISCORD_BOT_TOKEN="):
+            val = s.split("=", 1)[1].strip().strip('"').strip("'")
+            break
+print("yes" if val and "REPLACE_WITH" not in val else "no")
+PY
+)"
+
+if [[ "${HAS_REAL_TOKEN}" != "yes" ]]; then
+  log "OK: installed runtime copies ($(manifest "${ASSISTANT_DEST}" | wc -l) files) & systemd unit."
+  log "Skipping service start because DISCORD_BOT_TOKEN in ${ENV_FILE} is still a placeholder."
+  log "Next steps:"
+  log "  1. Edit ${ENV_FILE} with your Discord token and 3 IDs (sudo nano ${ENV_FILE})"
+  log "  2. Start the service: sudo systemctl start ${SERVICE}"
+  exit 0
+fi
+
+systemctl restart "${SERVICE}" || rollback "service failed to start"
+sleep 5
+systemctl is-active --quiet "${SERVICE}" || rollback "service not active after restart"
+
+log "OK: deployed $(manifest "${ASSISTANT_DEST}" | wc -l) files; backup at ${BACKUP_DIR}"
+log "service status: $(systemctl is-active "${SERVICE}")"
+log "view logs: sudo journalctl -u ${SERVICE} -f"

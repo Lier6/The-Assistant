@@ -19,7 +19,7 @@
 
 ---
 
-## Pros & Cons (Plain-Language Guide)
+## Pros & Cons
 
 ### What You'll Love (Pros)
 - **Lightweight and easy to trust:** Built with plain Node.js 24 and **0 third-party npm packages** — uses very little memory and has no hidden framework bloat.
@@ -30,7 +30,7 @@
 - **Cleanly separated from `the Core`:** **the Core** works by itself if you never want Discord; **the Assistant** talks to it cleanly via CLI JSON.
 
 ### Honest Trade-Offs (Cons)
-- **Takes a little setup the first time:** Before daily Discord use, you need to install Node.js 24, create a free Discord bot, copy a few IDs, and replace placeholder model names with real ones. (Our visual guide below makes this easy.)
+- **Quick AI-assisted setup:** You need Node.js 24, a free Discord bot, and real model names — just clone into `~/apps` and paste one prompt into your existing AI CLI to configure everything automatically.
 - **Not a visual code editor:** You review summaries, progress cards, and diffs in Discord threads — it does not replace VS Code for line-by-line editing.
 - **Bring your own AI account:** This project is free (MIT), but it does not include free AI credits. You connect your own `agy`, `claude`, or `codex` subscription/API key.
 - **Built for 1 person or a small team:** Uses simple local files and SQLite, not a giant multi-company cloud service.
@@ -39,18 +39,17 @@
 
 ---
 
-## Setup Guide (Step-by-Step With Visuals)
+## Setup Guide (AI-Assisted, Zero `/opt` Friction)
 
-Ready to try it? Start with the dedicated illustrated guide:
+Start with the illustrated guide:
 
 - **English:** [`docs/SETUP.md`](./docs/SETUP.md)
 - **Tiếng Việt:** [`docs/SETUP.vi.md`](./docs/SETUP.vi.md)
 
-The guide includes visual diagrams for:
-1. Replacing placeholder model names in `config/routing.local.json`
-2. Creating your free Discord Bot and copying the 3 required IDs
-3. Running safely with `node --env-file=...` or 24/7 with `systemd` / Windows Task Scheduler
-4. Your first 5 minutes on Discord
+The fast 3-step flow:
+1. Clone both repos into `~/apps` (your normal user folder — never `/opt`, zero `sudo git clone`).
+2. Paste **one prompt** into your existing AI CLI (`agy`, `claude`, or `codex`) to map real models, create `.env`, and run tests.
+3. For 24/7 Linux `systemd` deployment, run **one single command**: `sudo bash ~/apps/the-assistant/deploy/install-linux.sh` (handles staging tests, backup, `/opt` runtime copies, `systemd`, and automatic rollback).
 
 ---
 

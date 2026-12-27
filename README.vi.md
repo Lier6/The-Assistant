@@ -19,7 +19,7 @@
 
 ---
 
-## Ưu & Khuyết điểm (Dễ hiểu cho cả người không chuyên)
+## Ưu & Khuyết điểm
 
 ### Ưu điểm nổi bật
 - **Nhẹ, sạch, dễ kiểm tra:** Chạy trực tiếp trên Node.js 24 với **0 gói npm bên ngoài** — tốn ít RAM và không cõng theo framework cồng kềnh.
@@ -30,7 +30,7 @@
 - **Tách bạch rõ ràng với `the Core`:** **the Core** vẫn dùng riêng được nếu bạn không cần Discord; hai bên chỉ trao đổi qua JSON sạch sẽ.
 
 ### Khuyết điểm / Đánh đổi thực tế
-- **Cần thiết lập 1 lần lúc đầu:** Trước khi dùng hàng ngày, bạn cần cài Node.js 24, tạo bot Discord miễn phí, copy vài mã ID và thay tên model mẫu bằng tên thật. (Xem hướng dẫn có hình minh họa bên dưới.)
+- **Cần thiết lập 1 lần lúc đầu:** Cần Node.js 24, bot Discord miễn phí và điền tên model thật — chỉ cần clone vào `~/apps` rồi dán 1 prompt để AI CLI sẵn có tự cấu hình gần như toàn bộ.
 - **Không thay thế trình soạn code trên máy tính:** Bạn xem tóm tắt, tiến độ và thay đổi qua Discord thread — không có giao diện sửa từng dòng code như VS Code.
 - **Tự chuẩn bị tài khoản AI:** Phần mềm miễn phí (MIT) nhưng không tặng sẵn credit AI; bạn dùng gói đăng ký hoặc API key riêng (`agy`, `claude`, `codex`).
 - **Tối ưu cho 1 người hoặc nhóm nhỏ:** Dùng dữ liệu cục bộ đơn giản (file Markdown + SQLite), không hướng tới dịch vụ cloud đa công ty.
@@ -39,18 +39,17 @@
 
 ---
 
-## Hướng dẫn cài đặt (Từng bước kèm hình minh họa)
+## Hướng dẫn cài đặt (Nhờ AI cấu hình + 1 lệnh deploy)
 
-Mời bạn xem mục hướng dẫn cài đặt riêng có hình vẽ rõ ràng:
+Xem hướng dẫn chi tiết kèm hình minh họa:
 
 - **Tiếng Việt:** [`docs/SETUP.vi.md`](./docs/SETUP.vi.md)
 - **English:** [`docs/SETUP.md`](./docs/SETUP.md)
 
-Trong hướng dẫn có hình minh họa cho:
-1. Cách thay tên model mẫu trong `config/routing.local.json`
-2. 4 bước tạo bot Discord miễn phí và lấy 3 mã ID
-3. Cách chạy thử với `node --env-file=...` và chạy nền 24/7 trên Linux / Windows
-4. 5 phút đầu tiên sử dụng trên Discord
+Quy trình gọn 3 bước:
+1. Clone 2 repo vào `~/apps` (thư mục user thường — không clone vào `/opt`, không cần `sudo git clone`).
+2. Dán **1 prompt có sẵn** vào AI CLI (`agy`, `claude`, hoặc `codex`) để tự map tên model thật, tạo `.env` và chạy test.
+3. Muốn chạy nền 24/7 trên Linux (`systemd`), chạy **1 lệnh duy nhất**: `sudo bash ~/apps/the-assistant/deploy/install-linux.sh` (tự test staging, backup, sync runtime `/opt`, cài service và auto-rollback nếu lỗi).
 
 ---
 

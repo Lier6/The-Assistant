@@ -1008,6 +1008,7 @@ test('public privacy check: templates and fleet scripts omit personal paths, non
     'docs/SETUP.vi.md',
     'deploy/fleet/install-linux-host.sh',
     'deploy/fleet/install-arm64-node.sh',
+    'deploy/install-linux.sh',
     'deploy/systemd/the-assistant.service',
     'src/fleet/config.ts',
   ];
@@ -1030,6 +1031,20 @@ test('public privacy check: templates and fleet scripts omit personal paths, non
     assert.equal(nonExampleCgnatRe.test(content), false, `${rel} must only use 100.64.0.* example CGNAT IPs`);
     assert.equal(legacyNamesRe.test(content), false, `${rel} must not contain legacy project/brand names`);
   }
+});
+
+test('deploy/install-linux.sh passes bash -n and enforces root/SUDO_USER, .env protection, and rollback', () => {
+  const repoRoot = path.resolve(import.meta.dirname, '..');
+  const scriptPath = path.join(repoRoot, 'deploy/install-linux.sh');
+  const content = fs.readFileSync(scriptPath, 'utf8');
+  execFileSync('bash', ['-n', scriptPath], { stdio: 'pipe' });
+  assert.match(content, /EUID\}"\s*-ne\s*0/);
+  assert.match(content, /SUDO_USER/);
+  assert.match(content, /--include='\.env\.example'/);
+  assert.match(content, /--exclude='\.env\.\*'/);
+  assert.match(content, /rollback\(/);
+  assert.match(content, /chmod 2775 "\$\{WORKDIR\}"/);
+  assert.doesNotMatch(content, /sed\s+-i/);
 });
 
 async function waitForTaskDone(store: AssistantStore, taskId: string, timeoutMs = 5_000): Promise<void> {

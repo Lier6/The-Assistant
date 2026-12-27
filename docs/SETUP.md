@@ -1,188 +1,138 @@
-# Illustrated Setup Guide — the Assistant + the Core
+# Setup Guide — the Assistant + the Core
 
-This step-by-step guide walks you from zero to a working Discord remote control for your AI coding tools — written for both beginners and experienced users.
+This guide walks you through setting up **the Assistant** + **the Core** in a few minutes by keeping your repos in your normal user folder (`~/apps`), letting your existing AI CLI handle config & checks, and consolidating all Linux `sudo` steps into **one** installer command.
 
 ![How the Assistant and the Core work together](./images/architecture.svg)
 
 ---
 
-## Step 0 — What You Need Before Starting
+## Step 0 — Prerequisites
 
-Check off these 4 items:
+- [ ] **Node.js 24 or newer** (`node -v`). Both repositories have **0 npm dependencies**.
+- [ ] **Git** (`git --version`).
+- [ ] **An AI CLI / subscription already signed in**: `agy` (default), or optionally `claude` / `codex`.
+- [ ] **A Discord account** and a **private Discord server**.
 
-- [ ] **Node.js 24 or newer** (check with `node -v`). Both repositories use **0 external npm packages**.
-- [ ] **Git** (check with `git --version`).
-- [ ] **At least one AI CLI tool installed and signed in**:
-  - `agy` (default), or optionally `claude` / `codex` using your own subscription or API key.
-- [ ] **A free Discord account** and a **private Discord server** where only you (or your trusted teammates) are members.
-
-> **No public internet ports required.** The Assistant connects outward to Discord, so it works behind home Wi-Fi, NAT, homelab routers, or a small VPS.
+> **No public inbound ports required.** **the Assistant** connects outward to Discord, so it runs cleanly behind home Wi-Fi, NAT, homelab routers, or a small VPS.
 
 ---
 
-## Step 1 — Download Both Repositories
+## Step 1 — Clone Both Repos Into Your User Folder (`~/apps`)
 
-Put both repositories side by side (for example under `/opt/` on Linux, or any folder you prefer):
+Always clone into a folder **you own** (such as `~/apps`), **not** `/opt`:
 
 ```bash
+mkdir -p ~/apps && cd ~/apps
 git clone https://github.com/Lier6/The-Core.git the-core
 git clone https://github.com/Lier6/The-Assistant.git the-assistant
 ```
 
-Quick health check:
-
-```bash
-node -v
-cd the-core && npm test
-cd ../the-assistant && npm test
-```
-
-You do **not** need to run `npm install`.
+> **Why `~/apps` instead of `/opt`?** `/opt` is owned by `root`. Cloning there causes `Permission denied` errors or tempts you to run `sudo git clone`, which locks the repos under `root` and breaks AI editing, `npm test`, and `git pull` in a loop. Keeping your repos in `~/apps` keeps every file owned by you. The one-shot installer in Step 5 handles `/opt` safely for 24/7 systemd runtime copies.
 
 ---
 
-## Step 2 — Replace Placeholder Model Names in `the-core`
+## Step 2 — Let Your AI Configure Everything (Recommended)
 
 ![Replace placeholder model names with real models](./images/model-mapping.svg)
 
-The starter file `the-core/config/routing.example.json` uses neutral placeholder labels (`heavy-high`, `heavy-medium`, `light-low`, `fast-low`). If you skip this step, your AI CLI will receive those fake names and fail.
+Since you already have an AI CLI (`agy`, `claude`, or `codex`), open it inside `~/apps` and paste this single prompt:
 
-1. List the real models available on your account:
+```text
+Set up my local the-core and the-assistant repos inside ~/apps:
+1. Check node -v (>= 24) and git --version.
+2. Run `agy models` (and check if `claude` / `codex` are installed).
+3. Copy `the-core/config/routing.example.json` to `the-core/config/routing.local.json` and replace the placeholder model names (`heavy-high`, `heavy-medium`, `light-low`, `fast-low`) with real models from `agy models`. Do not leave placeholder model names.
+4. Run `node bin/the-core.ts memory rebuild --json`, `node bin/the-core.ts selfcheck --strict --json`, and `npm test` inside `the-core`.
+5. Run `npm test` inside `the-assistant`.
+6. Create `~/.config/the-assistant/the-assistant.env` (mode 600, outside git) from `the-assistant/.env.example` with my actual paths for `THE_CORE_ENTRY`, `THE_CORE_ROOT`, `THE_ASSISTANT_DB_PATH` (`~/.local/share/the-assistant/the-assistant.sqlite`), `THE_ASSISTANT_LOG_DIR` (`~/.local/share/the-assistant/logs`), and `THE_ASSISTANT_WORKDIR` (`~/workspaces`). Leave `DISCORD_BOT_TOKEN` and the 3 Discord IDs as placeholders for me to fill in.
+7. Never read, print, or modify any existing real `.env` files, keys, or tokens, and do not run `sudo`.
+8. Summarize what passed and list the exact Discord values I still need to paste.
+```
+
+<details>
+<summary>Prefer running commands manually?</summary>
 
 ```bash
+cd ~/apps/the-core
 agy models
-```
-
-2. Copy the template to a private local file (already gitignored):
-
-```bash
-cd the-core
 cp config/routing.example.json config/routing.local.json
-```
-
-3. Open `config/routing.local.json` and replace the placeholder strings in `models` and `defaultModel` (for `heavy-high`, `heavy-medium`, `light-low`, `fast-low`) with real names printed by `agy models`.
-   - If you also use `claude` or `codex`, remove `"disabled": true` for that group and plug in your real model IDs.
-4. Build the local search index and verify your config:
-
-```bash
+# Edit config/routing.local.json and replace heavy-high, heavy-medium, light-low, fast-low with real names
 node bin/the-core.ts memory rebuild --json
 node bin/the-core.ts selfcheck --strict --json
+npm test
+
+cd ~/apps/the-assistant
+npm test
+mkdir -p ~/.config/the-assistant ~/.local/share/the-assistant/logs ~/workspaces
+cp .env.example ~/.config/the-assistant/the-assistant.env
+chmod 600 ~/.config/the-assistant/the-assistant.env
 ```
 
-You should see `"ok": true` and `"error": 0`.
+</details>
 
 ---
 
-## Step 3 — Create Your Discord Bot & Copy 3 IDs
+## Step 3 — Create Your Discord Bot & Paste 4 Values
 
 ![4-step visual guide to creating a Discord Bot](./images/discord-bot-setup.svg)
 
-1. Go to `https://discord.com/developers/applications` and click **New Application**.
-2. On **General Information**, copy your **Application ID** (`DISCORD_APPLICATION_ID`).
-3. Open the **Bot** tab, click **Reset Token**, and copy the token (`DISCORD_BOT_TOKEN`). **Never share or commit this token.**
-   - You do **not** need to turn on *Message Content Intent* because slash commands handle everything cleanly.
-4. Open **OAuth2 -> URL Generator**:
-   - Under **Scopes**, tick `bot` and `applications.commands`.
-   - Under **Bot Permissions**, tick `Send Messages`, `Create Public Threads`, `Send Messages in Threads`, `Read Message History`, `Attach Files`, and `Manage Channels` *(only needed if you want `/project forum` to create forum channels for you)*.
-   - Open the generated URL and invite the bot to your private server.
-5. In the Discord app, go to **User Settings -> Advanced** and turn **Developer Mode ON**.
-6. Right-click to copy 3 IDs:
-   - Your **Server icon** -> **Copy Server ID** (`DISCORD_GUILD_ID`)
-   - A **Text Channel** -> **Copy Channel ID** (`DISCORD_CHANNEL_ID`)
-   - **Your own avatar** -> **Copy User ID** (`DISCORD_ALLOWED_USER_IDS`)
+This is the only browser step (~3 minutes):
+
+1. Open `https://discord.com/developers/applications` -> **New Application**.
+2. On **General Information**, copy **Application ID** -> `DISCORD_APPLICATION_ID`.
+3. Under **Bot**, click **Reset Token** and copy the token -> `DISCORD_BOT_TOKEN`. *(Keep it secret. You do **not** need Message Content Intent.)*
+4. Under **OAuth2 -> URL Generator**:
+   - **Scopes:** `bot` and `applications.commands`.
+   - **Bot Permissions:** `Send Messages`, `Create Public Threads`, `Send Messages in Threads`, `Read Message History`, `Attach Files`, and `Manage Channels` *(only needed if you want `/project forum` to create channels)*.
+   - Invite the bot to your private server.
+5. In Discord: **User Settings -> Advanced -> Developer Mode ON**, then right-click to copy:
+   - Server icon -> `DISCORD_GUILD_ID`
+   - A text channel -> `DISCORD_CHANNEL_ID`
+   - Your own avatar -> `DISCORD_ALLOWED_USER_IDS`
+6. Paste those values into `~/.config/the-assistant/the-assistant.env` (or `/etc/the-assistant/the-assistant.env` after running Step 5).
+
+> **Optional adapters:** Leave `CLAUDE_CLI_ENABLED` / `CODEX_CLI_ENABLED` commented out until needed. If using a Claude Pro/Max subscription, do **not** set `ANTHROPIC_API_KEY` (it overrides OAuth and bills pay-per-token).
 
 ---
 
-## Step 4 — Create Your `.env` File Outside Git
+## Step 4 — Quick Test Run (No `sudo`)
 
-Always store your secrets **outside** the repository folder (for example `/etc/the-assistant/the-assistant.env` on Linux):
+`bin/the-assistant.ts` does **not** auto-load `.env` files. Pass Node 24's built-in `--env-file` flag when running directly:
 
 ```bash
-mkdir -p /etc/the-assistant
-cp the-assistant/.env.example /etc/the-assistant/the-assistant.env
-chmod 600 /etc/the-assistant/the-assistant.env
+cd ~/apps/the-assistant
+node --env-file="$HOME/.config/the-assistant/the-assistant.env" bin/the-assistant.ts check-env --json
+node --env-file="$HOME/.config/the-assistant/the-assistant.env" bin/the-assistant.ts start
 ```
 
-Fill in the **essential variables** first:
-
-```env
-# 1. Discord Bot & access lock
-DISCORD_BOT_TOKEN=paste_your_bot_token_here
-DISCORD_APPLICATION_ID=paste_your_application_id_here
-DISCORD_GUILD_ID=paste_your_server_id_here
-DISCORD_CHANNEL_ID=paste_your_channel_id_here
-DISCORD_ALLOWED_USER_IDS=paste_your_user_id_here
-DISCORD_SLASH_COMMANDS_ENABLED=true
-
-# 2. Where the Assistant stores its database & logs
-THE_ASSISTANT_DB_PATH=/var/lib/the-assistant/data/the-assistant.sqlite
-THE_ASSISTANT_LOG_DIR=/var/lib/the-assistant/logs
-
-# 3. Link to the-core (adjust paths if you cloned elsewhere)
-THE_CORE_BIN=node
-THE_CORE_ENTRY=/opt/the-core/bin/the-core.ts
-THE_CORE_ROOT=/opt/the-core
-
-# 4. Default AI CLI & allowed project folder
-AGY_CLI_BIN=agy
-THE_ASSISTANT_WORKDIR=/opt/workspaces
-```
-
-> **Optional features (leave commented out until you need them):**
-> - **Claude CLI / Codex CLI:** set `CLAUDE_CLI_ENABLED=true` or `CODEX_CLI_ENABLED=true`. If you use a Claude Pro/Max subscription, do **not** set `ANTHROPIC_API_KEY` (it overrides OAuth and bills pay-per-token).
-> - **Skill auto-proposals & Hot-Repo Radar:** opt-in via `THE_ASSISTANT_AUTO_PROPOSE_SKILLS=true` and `THE_ASSISTANT_RADAR_ENABLED=true`.
-> - **Fleet Monitor (multi-machine health checks):** opt-in via `THE_ASSISTANT_FLEET_ENABLED=true` over localhost or a private Tailscale VPN.
+Press `Ctrl+C` once the bot appears online in Discord and registers slash commands.
 
 ---
 
-## Step 5 — Test Run Manually (Important: Use `--env-file`)
+## Step 5 — Run 24/7 (One Command on Linux, or Windows Task Scheduler)
 
-`bin/the-assistant.ts` does **not** automatically read `.env` files on its own. When running by hand (outside systemd), pass Node 24's built-in `--env-file` flag:
+### Linux / Ubuntu 24.04 (`systemd` — 1 Command for Install & Future Upgrades)
 
-```bash
-cd the-assistant
-node --env-file=/etc/the-assistant/the-assistant.env bin/the-assistant.ts check-env --json
-```
-
-When `check-env` returns `"ok": true`, start the bot interactively to verify everything connects:
+Instead of running separate `sudo useradd`, `chown`, `cp`, `chmod`, and `systemctl` commands by hand (which triggers repeated permission prompts), run the bundled idempotent installer **once**:
 
 ```bash
-node --env-file=/etc/the-assistant/the-assistant.env bin/the-assistant.ts start
+sudo bash ~/apps/the-assistant/deploy/install-linux.sh
 ```
 
-Press `Ctrl+C` once you see the bot come online in your Discord server and register slash commands.
+What this single command does automatically:
+1. Stages `the-assistant` and runs `npm test` as your **normal user** before touching `/opt`.
+2. Creates the `the-assistant` system user/group (if missing), adds your user to the group, and sets up a shared setgid workspace folder (`~/workspaces`, mode `2775`) so both you/your AI and the daemon can collaborate without permission loops.
+3. Seeds `/etc/the-assistant/the-assistant.env` from `~/.config/the-assistant/the-assistant.env` (only on first install; **never** overwrites an existing `/etc/the-assistant/the-assistant.env`, mode `600`).
+4. Stops any running service and backs up existing runtime code + SQLite WAL/SHM state to `/var/backups/the-assistant/<timestamp>`.
+5. Syncs clean runtime copies of `the-core` and `the-assistant` to `/opt/` (preserving `config/routing.local.json` and rebuilding the FTS5 index) — **your git repos in `~/apps/` stay 100% owned by you**.
+6. Installs/updates `/etc/systemd/system/the-assistant.service`, verifies SHA-256 hashes, and starts/restarts the service (auto-rolling back on any failure).
 
----
+> **Upgrading later:** Pull new commits in `~/apps/the-core` and `~/apps/the-assistant`, then re-run that exact same command: `sudo bash ~/apps/the-assistant/deploy/install-linux.sh`.
+> **Live logs:** `sudo journalctl -u the-assistant -f`
 
-## Step 6 — Run 24/7 (Linux systemd or Windows)
+### Windows 10/11 / Windows Server
 
-### Option A: Ubuntu 24.04 / Linux (`systemd`)
-
-1. Create a dedicated low-privilege user (or use your own service account) and prepare writable folders:
-
-```bash
-sudo useradd --system --home /var/lib/the-assistant --create-home --shell /usr/sbin/nologin the-assistant
-sudo chown root:the-assistant /etc/the-assistant/the-assistant.env
-sudo chmod 600 /etc/the-assistant/the-assistant.env
-```
-
-2. Edit `deploy/systemd/the-assistant.service` if your repo paths differ from `/opt/the-assistant` and `/opt/workspaces`, then install it:
-
-```bash
-sudo cp deploy/systemd/the-assistant.service /etc/systemd/system/the-assistant.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now the-assistant
-```
-
-3. Watch live logs:
-
-```bash
-sudo journalctl -u the-assistant -f
-```
-
-### Option B: Windows 10/11 / Windows Server
-
-Run the included PowerShell helper (keeps your `.env` outside git and uses Task Scheduler):
+Use the PowerShell Task Scheduler helper (keeps `.env` outside git):
 
 ```powershell
 .\deploy\windows\register-task.ps1 -WhatIf
@@ -191,27 +141,27 @@ Run the included PowerShell helper (keeps your `.env` outside git and uses Task 
 
 ---
 
-## Step 7 — Your First 5 Minutes on Discord
+## Step 6 — First 5 Minutes on Discord
 
 ![Preview of the Discord /model panel, live progress, and safety card](./images/discord-workflow.svg)
 
-Open your private Discord server and try these commands:
-
-1. `/help` — opens the quick cheat sheet (visible only to you).
-2. `/project bind` — connect a Discord channel or forum to a project folder inside `THE_ASSISTANT_WORKDIR`.
-3. `/model` — opens the interactive dropdown panel to pick **Auto** (smart picker), force a specific model/CLI, toggle **Flexible / Strict** pinning, or run a 0-token routing test via `/model test:<your prompt>`.
-4. `/run` — start a task in a dedicated thread (default mode is safe read-only `plan`; switch to `turbo` or `accept-edits` via `/project config` when you're ready for edits).
-5. `/status` & `/usage` — check queue health, active runs, and remaining AI quota.
+1. `/help` — quick command reference (ephemeral).
+2. `/project bind` — link a channel or forum to a project folder inside `THE_ASSISTANT_WORKDIR`.
+3. `/model` — interactive panel for **Auto**, pinning a model/CLI, **Flexible / Strict**, **Tier / Capability**, and 0-token preview via `/model test:<prompt>`.
+4. `/run` — queue a task in a dedicated thread (default mode is read-only `plan`; switch to `accept-edits` or `turbo` in `/project config` when ready).
+5. `/status` & `/usage` — monitor queue state and remaining AI quota.
 
 ---
 
-## Step 8 — Troubleshooting FAQ
+## Step 7 — Troubleshooting FAQ
 
 | Problem | Most Likely Cause | Quick Fix |
 | --- | --- | --- |
-| `node:sqlite` or syntax error on start | Node.js is older than v24 | Install Node.js 24 LTS+ and verify with `node -v`. |
-| `Missing required env: DISCORD_BOT_TOKEN` | Ran `node bin/the-assistant.ts` without `--env-file` | Add `--env-file=/path/to/the-assistant.env` before `bin/the-assistant.ts`. |
-| AI CLI fails complaining about model `heavy-high` | Forgot to replace placeholder names in `routing.local.json` | Run `agy models`, copy `routing.example.json` to `routing.local.json`, and fill in real model names (see Step 2). |
-| Bot ignores your slash commands | Your Discord User ID is missing or wrong | Re-check `DISCORD_ALLOWED_USER_IDS` (Developer Mode -> Right-click your avatar -> Copy User ID). |
-| Discord `403 Missing Permissions` when using `/project forum` | Bot lacks `Manage Channels` | Re-invite the bot with `Manage Channels` checked, or create the forum channel manually and run `/project bind`. |
-| `selfcheck` warns about memory index drift | Edited or pulled new `data/memory/*.md` lessons | Run `node bin/the-core.ts memory rebuild --json` inside `the-core`. |
+| `Permission denied` when cloning or editing in `/opt` | Cloned directly into root-owned `/opt` or ran `sudo git clone` | Clone into `~/apps` instead (Step 1) and let `sudo bash ~/apps/the-assistant/deploy/install-linux.sh` manage `/opt` runtime copies. |
+| Repeated `sudo` / root-owned file errors during AI edits | AI tried running `sudo` or editing files under `/opt` | Keep working repos in `~/apps` and run `install-linux.sh` once after changes. |
+| `Missing required env: DISCORD_BOT_TOKEN` | Started `bin/the-assistant.ts` without `--env-file` | Pass `--env-file="$HOME/.config/the-assistant/the-assistant.env"` (Step 4). |
+| AI CLI fails mentioning model `heavy-high` | `routing.local.json` still has placeholder names | Re-run the Step 2 prompt or replace placeholders with exact `agy models` names. |
+| `node:sqlite` or syntax error | Node.js older than v24 | Install Node.js 24 LTS+ (`node -v`). |
+| Bot ignores slash commands | `DISCORD_ALLOWED_USER_IDS` mismatch | Enable Developer Mode -> right-click your avatar -> Copy User ID and update `.env`. |
+| `403 Missing Permissions` on `/project forum` | Bot lacks `Manage Channels` | Re-invite with `Manage Channels`, or create the forum manually and run `/project bind`. |
+| `selfcheck` warns about memory drift | Edited or pulled new `data/memory/*.md` files | Run `node bin/the-core.ts memory rebuild --json` inside `~/apps/the-core`. |
