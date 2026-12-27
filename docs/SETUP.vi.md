@@ -33,7 +33,9 @@ git clone https://github.com/Lier6/The-Assistant.git the-assistant
 
 ## Bước 2 — Nhờ AI tự cấu hình toàn bộ (Khuyến nghị)
 
-![Hướng dẫn thay tên model mẫu bằng tên model thật](./images/model-mapping.svg)
+![Preset phân loại sẵn và cơ chế tự khớp version model](./images/model-mapping.svg)
+
+`the-core` là lõi JSON offline thuần túy (không tự gọi `agy models`). Thay vì tự sửa từng tên mẫu, bạn dùng thẳng preset phân loại sẵn `config/routing.preset.agy-claude.example.json` (`neon-coding`, `orchestrator-neon`, `carbon-deep`, `orchestrator-carbon`, `light-ops`, `fast-triage`, kèm tùy chọn `claude-opus`/`claude-sonnet`). Khi có tên họ model trong `config/routing.local.json`, **the Assistant** tự khớp version mới từ `agy models` qua từng đợt cập nhật (alias `opus`/`sonnet`/`haiku` cũng tự theo bản mới).
 
 Vì bạn đã có sẵn AI CLI (`agy`, `claude`, hoặc `codex`), chỉ cần mở AI trong thư mục `~/apps` và dán đúng 1 prompt này:
 
@@ -41,7 +43,7 @@ Vì bạn đã có sẵn AI CLI (`agy`, `claude`, hoặc `codex`), chỉ cần m
 Hãy thiết lập sẵn the-core và the-assistant trong ~/apps giúp mình:
 1. Kiểm tra node -v (>= 24) và git --version.
 2. Chạy `agy models` (và kiểm tra xem máy có cài `claude` / `codex` không).
-3. Copy `the-core/config/routing.example.json` sang `the-core/config/routing.local.json` và thay các tên mẫu (`heavy-high`, `heavy-medium`, `light-low`, `fast-low`) bằng tên model thật từ `agy models`. Không để lại tên mẫu.
+3. Copy `the-core/config/routing.preset.agy-claude.example.json` sang `the-core/config/routing.local.json`. Đối chiếu tên model với `agy models` và chỉ sửa nếu tài khoản của mình dùng tên khác. Chỉ đổi `claude-opus` / `claude-sonnet` từ `"disabled": true` sang `false` nếu mình dùng Claude CLI.
 4. Chạy `node bin/the-core.ts memory rebuild --json`, `node bin/the-core.ts selfcheck --strict --json`, và `npm test` trong `the-core`.
 5. Chạy `npm test` trong `the-assistant`.
 6. Tạo `~/.config/the-assistant/the-assistant.env` (chmod 600, ngoài git) từ `the-assistant/.env.example`, điền sẵn đường dẫn thực tế cho `THE_CORE_ENTRY`, `THE_CORE_ROOT`, `THE_ASSISTANT_DB_PATH` (`~/.local/share/the-assistant/the-assistant.sqlite`), `THE_ASSISTANT_LOG_DIR` (`~/.local/share/the-assistant/logs`), và `THE_ASSISTANT_WORKDIR` (`~/workspaces`). Để trống/placeholder cho `DISCORD_BOT_TOKEN` và 3 mã ID Discord để mình tự dán.
@@ -54,9 +56,7 @@ Hãy thiết lập sẵn the-core và the-assistant trong ~/apps giúp mình:
 
 ```bash
 cd ~/apps/the-core
-agy models
-cp config/routing.example.json config/routing.local.json
-# Mở config/routing.local.json và thay heavy-high, heavy-medium, light-low, fast-low bằng tên thật
+cp config/routing.preset.agy-claude.example.json config/routing.local.json
 node bin/the-core.ts memory rebuild --json
 node bin/the-core.ts selfcheck --strict --json
 npm test

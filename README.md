@@ -30,7 +30,7 @@
 - **Cleanly separated from `the Core`:** **the Core** works by itself if you never want Discord; **the Assistant** talks to it cleanly via CLI JSON.
 
 ### Honest Trade-Offs (Cons)
-- **Quick AI-assisted setup:** You need Node.js 24, a free Discord bot, and real model names — just clone into `~/apps` and paste one prompt into your existing AI CLI to configure everything automatically.
+- **Quick AI-assisted setup:** You need Node.js 24, a free Discord bot, and `config/routing.local.json` — clone into `~/apps` and paste one prompt so your AI CLI copies the curated preset (`routing.preset.agy-claude.example.json`) and configures everything automatically. Future model version bumps auto-match from `agy models`.
 - **Not a visual code editor:** You review summaries, progress cards, and diffs in Discord threads — it does not replace VS Code for line-by-line editing.
 - **Bring your own AI account:** This project is free (MIT), but it does not include free AI credits. You connect your own `agy`, `claude`, or `codex` subscription/API key.
 - **Built for 1 person or a small team:** Uses simple local files and SQLite, not a giant multi-company cloud service.
@@ -48,7 +48,7 @@ Start with the illustrated guide:
 
 The fast 3-step flow:
 1. Clone both repos into `~/apps` (your normal user folder — never `/opt`, zero `sudo git clone`).
-2. Paste **one prompt** into your existing AI CLI (`agy`, `claude`, or `codex`) to map real models, create `.env`, and run tests.
+2. Paste **one prompt** into your existing AI CLI (`agy`, `claude`, or `codex`) to copy the curated routing preset (`the-core/config/routing.preset.agy-claude.example.json`), create `.env`, and run tests.
 3. For 24/7 Linux `systemd` deployment, run **one single command**: `sudo bash ~/apps/the-assistant/deploy/install-linux.sh` (handles staging tests, backup, `/opt` runtime copies, `systemd`, and automatic rollback).
 
 ---

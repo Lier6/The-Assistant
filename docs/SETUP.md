@@ -33,7 +33,9 @@ git clone https://github.com/Lier6/The-Assistant.git the-assistant
 
 ## Step 2 — Let Your AI Configure Everything (Recommended)
 
-![Replace placeholder model names with real models](./images/model-mapping.svg)
+![Ready-made routing preset and automatic model version matching](./images/model-mapping.svg)
+
+`the-core` stays a pure offline JSON router (it does not call `agy models` itself). Instead of replacing placeholders by hand, start from the curated preset `config/routing.preset.agy-claude.example.json` (`neon-coding`, `orchestrator-neon`, `carbon-deep`, `orchestrator-carbon`, `light-ops`, `fast-triage`, plus opt-in `claude-opus`/`claude-sonnet`). Once family names are in `config/routing.local.json`, **the Assistant** automatically matches new version bumps from `agy models` across releases (and Claude aliases `opus`/`sonnet`/`haiku` auto-track updates).
 
 Since you already have an AI CLI (`agy`, `claude`, or `codex`), open it inside `~/apps` and paste this single prompt:
 
@@ -41,7 +43,7 @@ Since you already have an AI CLI (`agy`, `claude`, or `codex`), open it inside `
 Set up my local the-core and the-assistant repos inside ~/apps:
 1. Check node -v (>= 24) and git --version.
 2. Run `agy models` (and check if `claude` / `codex` are installed).
-3. Copy `the-core/config/routing.example.json` to `the-core/config/routing.local.json` and replace the placeholder model names (`heavy-high`, `heavy-medium`, `light-low`, `fast-low`) with real models from `agy models`. Do not leave placeholder model names.
+3. Copy `the-core/config/routing.preset.agy-claude.example.json` to `the-core/config/routing.local.json`. Check the model names against `agy models` and adjust only if my account uses different names. Only change `claude-opus` / `claude-sonnet` from `"disabled": true` to `false` if I use Claude CLI.
 4. Run `node bin/the-core.ts memory rebuild --json`, `node bin/the-core.ts selfcheck --strict --json`, and `npm test` inside `the-core`.
 5. Run `npm test` inside `the-assistant`.
 6. Create `~/.config/the-assistant/the-assistant.env` (mode 600, outside git) from `the-assistant/.env.example` with my actual paths for `THE_CORE_ENTRY`, `THE_CORE_ROOT`, `THE_ASSISTANT_DB_PATH` (`~/.local/share/the-assistant/the-assistant.sqlite`), `THE_ASSISTANT_LOG_DIR` (`~/.local/share/the-assistant/logs`), and `THE_ASSISTANT_WORKDIR` (`~/workspaces`). Leave `DISCORD_BOT_TOKEN` and the 3 Discord IDs as placeholders for me to fill in.
@@ -54,9 +56,7 @@ Set up my local the-core and the-assistant repos inside ~/apps:
 
 ```bash
 cd ~/apps/the-core
-agy models
-cp config/routing.example.json config/routing.local.json
-# Edit config/routing.local.json and replace heavy-high, heavy-medium, light-low, fast-low with real names
+cp config/routing.preset.agy-claude.example.json config/routing.local.json
 node bin/the-core.ts memory rebuild --json
 node bin/the-core.ts selfcheck --strict --json
 npm test

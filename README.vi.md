@@ -30,7 +30,7 @@
 - **Tách bạch rõ ràng với `the Core`:** **the Core** vẫn dùng riêng được nếu bạn không cần Discord; hai bên chỉ trao đổi qua JSON sạch sẽ.
 
 ### Khuyết điểm / Đánh đổi thực tế
-- **Cần thiết lập 1 lần lúc đầu:** Cần Node.js 24, bot Discord miễn phí và điền tên model thật — chỉ cần clone vào `~/apps` rồi dán 1 prompt để AI CLI sẵn có tự cấu hình gần như toàn bộ.
+- **Cần thiết lập 1 lần lúc đầu:** Cần Node.js 24, bot Discord miễn phí và `config/routing.local.json` — clone vào `~/apps` rồi dán 1 prompt để AI CLI copy preset phân loại sẵn (`routing.preset.agy-claude.example.json`) và tự cấu hình toàn bộ. Các đợt nâng cấp version model sau đó tự khớp qua `agy models`.
 - **Không thay thế trình soạn code trên máy tính:** Bạn xem tóm tắt, tiến độ và thay đổi qua Discord thread — không có giao diện sửa từng dòng code như VS Code.
 - **Tự chuẩn bị tài khoản AI:** Phần mềm miễn phí (MIT) nhưng không tặng sẵn credit AI; bạn dùng gói đăng ký hoặc API key riêng (`agy`, `claude`, `codex`).
 - **Tối ưu cho 1 người hoặc nhóm nhỏ:** Dùng dữ liệu cục bộ đơn giản (file Markdown + SQLite), không hướng tới dịch vụ cloud đa công ty.
@@ -48,7 +48,7 @@ Xem hướng dẫn chi tiết kèm hình minh họa:
 
 Quy trình gọn 3 bước:
 1. Clone 2 repo vào `~/apps` (thư mục user thường — không clone vào `/opt`, không cần `sudo git clone`).
-2. Dán **1 prompt có sẵn** vào AI CLI (`agy`, `claude`, hoặc `codex`) để tự map tên model thật, tạo `.env` và chạy test.
+2. Dán **1 prompt có sẵn** vào AI CLI (`agy`, `claude`, hoặc `codex`) để tự copy preset phân loại sẵn (`the-core/config/routing.preset.agy-claude.example.json`), tạo `.env` và chạy test.
 3. Muốn chạy nền 24/7 trên Linux (`systemd`), chạy **1 lệnh duy nhất**: `sudo bash ~/apps/the-assistant/deploy/install-linux.sh` (tự test staging, backup, sync runtime `/opt`, cài service và auto-rollback nếu lỗi).
 
 ---
