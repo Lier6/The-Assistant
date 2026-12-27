@@ -410,6 +410,7 @@ function applyModifierToken(rawToken: string, state: {
   overrides: NaturalTaskOverrides;
   hasExplicitTier: boolean;
   matchedCount: number;
+  modelOrHarnessCount: number;
 }): boolean {
   let token = stripOuterPunctuation(normalizeText(rawToken));
   if (!token) return false;
@@ -441,6 +442,7 @@ function applyModifierToken(rawToken: string, state: {
     }
     state.overrides.labels.push(model.label);
     state.matchedCount += 1;
+    state.modelOrHarnessCount += 1;
     return true;
   }
 
@@ -454,6 +456,7 @@ function applyModifierToken(rawToken: string, state: {
     }
     state.overrides.labels.push(harness.label);
     state.matchedCount += 1;
+    state.modelOrHarnessCount += 1;
     return true;
   }
 
@@ -529,15 +532,18 @@ function parseDirectiveSegment(segment: string): NaturalTaskOverrides | null {
     ),
   );
   if (!cleaned) return null;
+  if (/(?:\+|\/|;|,|\b(?:va|voi|kem|and))$/.test(cleaned)) return null;
 
   const state: {
     overrides: NaturalTaskOverrides;
     hasExplicitTier: boolean;
     matchedCount: number;
+    modelOrHarnessCount: number;
   } = {
     overrides: { labels: [], rejectedNotes: [] },
     hasExplicitTier: false,
     matchedCount: 0,
+    modelOrHarnessCount: 0,
   };
 
   // First try splitting by explicit separators: +, /, ;, comma, và, với, kèm
@@ -573,7 +579,7 @@ function parseDirectiveSegment(segment: string): NaturalTaskOverrides | null {
     break;
   }
 
-  if (!allMatched || state.matchedCount === 0) return null;
+  if (!allMatched || state.matchedCount === 0 || state.modelOrHarnessCount > 1) return null;
   return state.overrides;
 }
 
@@ -637,7 +643,7 @@ function tryParseLeadingDirective(raw: string): { overrides: NaturalTaskOverride
   // Candidate 5: longest valid whitespace-separated directive prefix
   // (e.g. "xài claude review code này", "xài orchestrator neon sửa lỗi auth")
   const QUESTION_OR_COMPARE_CONNECTOR_RE =
-    /^(?:thi|co|la|voi|hay|hoac|duoc khong|tot hon|hon|vs|or|is|are|better|cost|expensive)\b/;
+    /^(?:thi|co|la|voi|hay|hoac|cai nao|duoc khong|tot hon|hon|vs|or|is|are|better|cost|expensive)\b/;
   const wsMatches: number[] = [];
   const wsRe = /\s+/g;
   let m: RegExpExecArray | null;
@@ -651,13 +657,12 @@ function tryParseLeadingDirective(raw: string): { overrides: NaturalTaskOverride
     const seg = afterVerb.slice(0, pos).trim();
     const rest = afterVerb.slice(pos).trim();
     if (!seg || !rest) continue;
+    const overrides = parseDirectiveSegment(seg);
+    if (!overrides) continue;
     if (QUESTION_OR_COMPARE_CONNECTOR_RE.test(normalizeText(rest))) {
       return null;
     }
-    const overrides = parseDirectiveSegment(seg);
-    if (overrides) {
-      return { overrides, rest };
-    }
+    return { overrides, rest };
   }
 
   return null;

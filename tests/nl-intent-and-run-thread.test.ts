@@ -172,6 +172,29 @@ test('NL parser: per-turn model, harness, tier, workflow, split, worktree overri
   assert.equal(wsOpus.taskOverrides?.harness, 'claude');
   assert.equal(wsOpus.taskOverrides?.preferredModel, 'opus');
   assert.equal(wsOpus.cleanedPrompt, 'đọc 4 repo');
+
+  // Regression: "với" appearing as the 6th word inside the task body must NOT abort Candidate 5
+  const realOpus = parseNaturalLanguageIntent(
+    'Xài opus kiểm tra thử core với assistant còn cần ưu hoá gì không, nhất là readme',
+  );
+  assert.equal(realOpus.taskOverrides?.harness, 'claude');
+  assert.equal(realOpus.taskOverrides?.preferredModel, 'opus');
+  assert.equal(realOpus.taskOverrides?.requestedTier, 'high');
+  assert.equal(
+    realOpus.cleanedPrompt,
+    'kiểm tra thử core với assistant còn cần ưu hoá gì không, nhất là readme',
+  );
+
+  const realClaude = parseNaturalLanguageIntent(
+    'Xài claude kiểm tra thử core với assistant còn cần ưu hoá gì không, và kiểm tra thử tại sao đoạn văn trước không được giao cho opus chạy',
+  );
+  assert.equal(realClaude.taskOverrides?.harness, 'claude');
+  assert.equal(realClaude.taskOverrides?.requestedTier, 'auto');
+  assert.equal(realClaude.taskOverrides?.preferredModel, null);
+  assert.equal(
+    realClaude.cleanedPrompt,
+    'kiểm tra thử core với assistant còn cần ưu hoá gì không, và kiểm tra thử tại sao đoạn văn trước không được giao cho opus chạy',
+  );
 });
 
 test('NL parser: false-positive guards, bare directive hint, slash commands, persistent settings', () => {
@@ -197,6 +220,10 @@ test('NL parser: false-positive guards, bare directive hint, slash commands, per
   const qCompare = parseNaturalLanguageIntent('xài claude hay neon tốt hơn?');
   assert.equal(qCompare.kind, 'task');
   assert.equal(qCompare.taskOverrides, undefined);
+
+  const qComparePair = parseNaturalLanguageIntent('Xài claude với neon cái nào tốt hơn?');
+  assert.equal(qComparePair.kind, 'task');
+  assert.equal(qComparePair.taskOverrides, undefined);
 
   // Scoped directive STILL triggers even when starting with a question lead
   const q4 = parseNaturalLanguageIntent('tại sao test fail, xài opus cho prompt này');
