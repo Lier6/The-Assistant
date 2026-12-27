@@ -63,9 +63,10 @@ A bad token or missing intent stops the service (exit `78`).
 | Scheduled memory maintenance | off | `THE_ASSISTANT_MEMORY_MAINTENANCE_HOURS` (needs an up-to-date `the-core`) |
 
 - Worktrees live in `<THE_ASSISTANT_WORKDIR>/.worktrees` by default. If the workdir is inside a git checkout and `WORKTREE_ROOT` is unset, or the repo has no commit yet, `turbo` runs in the main checkout. A full worktree quota fails the task; clean up with `/worktree cleanup`.
-- Tasks sharing a thread, or the same or a nested directory, still run one at a time. A non-worktree task at the workspace root blocks non-worktree tasks in the projects below it.
+- Tasks sharing a thread, or the same or a nested directory, still run one at a time; isolated worktree runs from `harness:all` (`discord:fanout`) and `workflow:decompose` (`discord:subtask`) run truly in parallel up to `THE_ASSISTANT_MAX_CONCURRENT_TASKS`.
 - Merge/PR is refused while a task uses the same thread or repository (including a pending auto-review); try again afterwards.
-- The `agy`/`codex` gate uses `PATH` shims, so **a command called by absolute path is not intercepted**. An unanswered approval card means denied.
+- The pre-run gate is ON by default for all 3 CLIs: `claude` uses a `PreToolUse` hook, `agy` uses a native `PreToolUse` plugin hook (created/removed dynamically) plus shims, and `codex` uses `PATH`/`SHELL` (`bash`/`sh`/`zsh`) plus fast-filtered `node`/`python`/`python3`/`perl`/`ruby` shims to catch absolute paths (`/bin/rm`, `/usr/bin/git push`) and script deletions (`os.remove`, `shutil.rmtree`, `fs.rmSync`, `find -delete`, `shred`). Duplicate prompts from an approved wrapper command are suppressed for 15s, and timeouts or cancelled tasks clear stale buttons automatically.
+- Whenever the agent waits for you (HITL, pre-run approval, `decompose` plan, or `grill` question), the bot `@mention`s your allowlisted Discord User ID so your phone receives a push notification.
 - Anyone holding a review link can read and comment. The webhook shares the review port: expose it only if you need it.
 - Creating a PR needs `git push` access and a `gh` login for the user running the service.
 
@@ -86,7 +87,7 @@ A bad token or missing intent stops the service (exit `78`).
 | Command | What it does |
 | --- | --- |
 | `/help [topic]` | quick guide to every command (visible only to you). |
-| `/run prompt [workflow:plan\|grill\|goal] [workdir] [isolation] [harness] [tier] [split]` | queue a new task (`plan` reads safely, `grill` asks clarifying questions first, `goal` carries out the work). Auto-creates a thread in bound channels (or reuses the active thread), posts the full reply inside the thread, and removes the Stop button once finished. |
+| `/run prompt [workflow:plan\|grill\|goal\|decompose] [workdir] [isolation] [harness] [tier] [split]` | queue a new task (`plan` reads safely, `grill` asks clarifying questions first, `goal` carries out the work, `decompose` splits a big task into 2–6 independent worktree subtasks with a **Run in parallel** button). Auto-creates a thread in bound channels (or reuses the active thread), posts the full reply inside the thread, and removes the Stop button once finished. |
 | `/stop` | stop the task running right now. |
 | `/compact [focus]` | summarize a long thread into a short note and start a fresh session to save quota. |
 | `/new` | clear the current thread's session and start completely fresh. |

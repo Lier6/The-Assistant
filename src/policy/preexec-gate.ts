@@ -6,6 +6,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PolicyGate } from './policy-gate.ts';
@@ -16,7 +17,28 @@ export type PreExecTarget = 'claude' | 'agy' | 'codex';
 export const SHIMMED_COMMANDS = [
   'git', 'rm', 'rmdir', 'unlink', 'sudo', 'systemctl', 'chmod', 'chown', 'apt', 'apt-get',
   'dpkg', 'ufw', 'iptables', 'reboot', 'shutdown', 'crontab', 'pkill',
+  'find', 'shred', 'truncate', 'dd', 'kill', 'service', 'mkfs', 'passwd', 'useradd', 'usermod',
+  'env', 'xargs',
 ] as const;
+
+const SENSITIVE_SHIM_CASE = '*.env*|*.pem*|*.key*|*id_rsa*|*id_ed25519*|*id_ecdsa*';
+
+/** Shells & interpreters checked only when invoked with inline-code flags or sensitive file markers. */
+export const FAST_FILTERED_SHIMS: ReadonlyArray<{ name: string; casePattern: string }> = [
+  { name: 'bash', casePattern: `-c|-[!-]*c|${SENSITIVE_SHIM_CASE}` },
+  { name: 'sh', casePattern: `-c|-[!-]*c|${SENSITIVE_SHIM_CASE}` },
+  { name: 'zsh', casePattern: `-c|-[!-]*c|${SENSITIVE_SHIM_CASE}` },
+  { name: 'node', casePattern: `-e|--eval|-p|--print|${SENSITIVE_SHIM_CASE}` },
+  { name: 'python', casePattern: `-c|-c*|${SENSITIVE_SHIM_CASE}` },
+  { name: 'python3', casePattern: `-c|-c*|${SENSITIVE_SHIM_CASE}` },
+  { name: 'perl', casePattern: `-e|-E|-e*|-E*|${SENSITIVE_SHIM_CASE}` },
+  { name: 'ruby', casePattern: `-e|-E|-e*|-E*|${SENSITIVE_SHIM_CASE}` },
+];
+
+const AGY_PRETOOL_MATCHER =
+  'run_command|read_file|write_file|edit_file|view_file|replace_file_content|multi_replace_file_content|write_to_file';
+
+const APPROVAL_SUPPRESS_TTL_MS = 15_000;
 
 export interface PreExecRequest {
   id: string;
@@ -30,6 +52,8 @@ export interface PreExecGateOptions {
   targets: readonly PreExecTarget[];
   /** Directory for generated PATH shims (agy/codex). */
   shimDir: string;
+  /** Directory for generated native agy PreToolUse plugin hook; empty string disables it. */
+  agyPluginDir?: string;
   timeoutMs?: number;
   onRequest: (request: PreExecRequest) => Promise<void>;
   onSettled?: (request: PreExecRequest, approved: boolean, by: string) => void;
@@ -67,13 +91,19 @@ export class PreExecGate {
   private readonly options: PreExecGateOptions;
   private readonly token = crypto.randomBytes(24).toString('hex');
   private readonly pending = new Map<string, (approved: boolean, by: string) => void>();
+  private readonly recentApprovals: Array<{ runId: string; command: string; expiresAtMs: number }> = [];
   private server: http.Server | null = null;
   private url = '';
   private shimsReady = false;
+  private agyPluginWritten = false;
+  private readonly agyPluginDir: string;
   private readonly clientPath = fileURLToPath(new URL('./preexec-client.ts', import.meta.url));
 
   constructor(options: PreExecGateOptions) {
     this.options = options;
+    this.agyPluginDir = options.agyPluginDir !== undefined
+      ? options.agyPluginDir
+      : path.join(os.homedir(), '.gemini', 'config', 'plugins', 'the-assistant-preexec');
   }
 
   async start(): Promise<void> {
@@ -90,16 +120,19 @@ export class PreExecGate {
     this.server = server;
     this.url = `http://127.0.0.1:${(server.address() as { port: number }).port}/check`;
     if (this.covers('agy') || this.covers('codex')) this.writeShims();
+    if (this.covers('agy') && this.agyPluginDir) this.writeAgyPlugin();
   }
 
   async stop(): Promise<void> {
     for (const settle of [...this.pending.values()]) settle(false, 'daemon-stop');
+    this.recentApprovals.length = 0;
     const server = this.server;
     this.server = null;
     if (server) {
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+    this.removeAgyPlugin();
   }
 
   covers(target: PreExecTarget): boolean {
@@ -115,6 +148,13 @@ export class PreExecGate {
     };
     if (target !== 'claude' && this.shimsReady) {
       env.PATH = `${this.options.shimDir}${path.delimiter}${baseEnv.PATH ?? ''}`;
+      const bashShim = path.join(this.options.shimDir, 'bash');
+      const shShim = path.join(this.options.shimDir, 'sh');
+      if (fs.existsSync(bashShim)) {
+        env.SHELL = bashShim;
+      } else if (fs.existsSync(shShim)) {
+        env.SHELL = shShim;
+      }
     }
     return env;
   }
@@ -148,8 +188,9 @@ export class PreExecGate {
     const dir = path.resolve(this.options.shimDir);
     fs.mkdirSync(dir, { recursive: true, mode: 0o750 });
     const searchPath = (process.env.PATH ?? '').split(path.delimiter).filter((p) => p && path.resolve(p) !== dir);
+    const findReal = (name: string) => searchPath.map((p) => path.join(p, name)).find((p) => fs.existsSync(p));
     for (const name of SHIMMED_COMMANDS) {
-      const real = searchPath.map((p) => path.join(p, name)).find((p) => fs.existsSync(p));
+      const real = findReal(name);
       if (!real) continue;
       const script = [
         '#!/bin/sh',
@@ -159,7 +200,89 @@ export class PreExecGate {
       ].join('\n');
       fs.writeFileSync(path.join(dir, name), script, { mode: 0o755 });
     }
+    for (const { name, casePattern } of FAST_FILTERED_SHIMS) {
+      const real = findReal(name);
+      if (!real) continue;
+      const script = [
+        '#!/bin/sh',
+        '_ca_check=0',
+        'for _ca_arg in "$@"; do',
+        '  case "$_ca_arg" in',
+        `    ${casePattern}) _ca_check=1; break ;;`,
+        '  esac',
+        'done',
+        'if [ "$_ca_check" = 1 ]; then',
+        `  ${shellQuote(process.execPath)} ${shellQuote(this.clientPath)} --shim ${name} "$@" || exit 126`,
+        'fi',
+        `exec ${shellQuote(real)} "$@"`,
+        '',
+      ].join('\n');
+      fs.writeFileSync(path.join(dir, name), script, { mode: 0o755 });
+    }
     this.shimsReady = true;
+  }
+
+  private writeAgyPlugin(): void {
+    try {
+      const dir = path.resolve(this.agyPluginDir);
+      fs.mkdirSync(dir, { recursive: true, mode: 0o750 });
+      const timeoutSec = Math.ceil((this.options.timeoutMs ?? 300_000) / 1000) + 30;
+      fs.writeFileSync(
+        path.join(dir, 'plugin.json'),
+        `${JSON.stringify({ name: 'the-assistant-preexec' }, null, 2)}\n`,
+        { mode: 0o644 },
+      );
+      fs.writeFileSync(
+        path.join(dir, 'hooks.json'),
+        `${JSON.stringify({
+          'the-assistant-preexec': {
+            enabled: true,
+            PreToolUse: [{
+              matcher: AGY_PRETOOL_MATCHER,
+              hooks: [{
+                type: 'command',
+                command: `${shellQuote(process.execPath)} ${shellQuote(this.clientPath)} --agy-hook`,
+                timeout: timeoutSec,
+              }],
+            }],
+          },
+        }, null, 2)}\n`,
+        { mode: 0o644 },
+      );
+      this.agyPluginWritten = true;
+    } catch {
+      // Read-only home directories fall back cleanly to PATH/SHELL/interpreter shims.
+      this.agyPluginWritten = false;
+    }
+  }
+
+  private removeAgyPlugin(): void {
+    if (!this.agyPluginWritten || !this.agyPluginDir) return;
+    this.agyPluginWritten = false;
+    const dir = path.resolve(this.agyPluginDir);
+    for (const file of ['hooks.json', 'plugin.json']) {
+      try {
+        fs.unlinkSync(path.join(dir, file));
+      } catch {
+        // Ignore cleanup errors.
+      }
+    }
+  }
+
+  private pruneRecentApprovals(nowMs: number): void {
+    for (let i = this.recentApprovals.length - 1; i >= 0; i -= 1) {
+      if (this.recentApprovals[i]!.expiresAtMs <= nowMs) {
+        this.recentApprovals.splice(i, 1);
+      }
+    }
+  }
+
+  private isRecentlyApproved(runId: string, command: string): boolean {
+    if (!runId || !command) return false;
+    this.pruneRecentApprovals(Date.now());
+    return this.recentApprovals.some(
+      (entry) => entry.runId === runId && (entry.command === command || entry.command.includes(command)),
+    );
   }
 
   private async handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -183,14 +306,19 @@ export class PreExecGate {
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
       const command = typeof body.command === 'string' ? body.command : undefined;
       const filePath = typeof body.path === 'string' ? body.path : undefined;
+      const runId = typeof body.runId === 'string' ? body.runId : '';
       const reasons = inspectPreExec({ command, path: filePath });
       if (reasons.length === 0) {
         reply(200, { allow: true });
         return;
       }
+      if (command && this.isRecentlyApproved(runId, command)) {
+        reply(200, { allow: true });
+        return;
+      }
       const request: PreExecRequest = {
         id: crypto.randomBytes(8).toString('hex'),
-        runId: typeof body.runId === 'string' ? body.runId : '',
+        runId,
         tool: typeof body.tool === 'string' ? body.tool : 'command',
         subject: redactSecrets(command ?? filePath ?? '').slice(0, 1500),
         reasons: reasons.map((r) => redactSecrets(r).slice(0, 300)),
@@ -200,6 +328,10 @@ export class PreExecGate {
         const settle = (approved: boolean, by: string) => {
           if (!this.pending.delete(request.id)) return;
           clearTimeout(timer);
+          if (approved && runId && command) {
+            this.pruneRecentApprovals(Date.now());
+            this.recentApprovals.push({ runId, command, expiresAtMs: Date.now() + APPROVAL_SUPPRESS_TTL_MS });
+          }
           this.options.onSettled?.(request, approved, by);
           resolve({ approved, by });
         };

@@ -78,6 +78,23 @@ const FILE_DELETE_PATTERNS: readonly RegExp[] = [
 ];
 
 /**
+ * Patterns for script-based or utility-based file deletion.
+ * Evaluated ONLY inside inspectCommand() — never on prose summaries — to avoid false positives.
+ */
+const SCRIPT_DELETE_COMMAND_PATTERNS: readonly RegExp[] = [
+  /\b(?:os\.(?:remove|unlink|rmdir|removedirs)|shutil\.rmtree)\s*\(/i,
+  /\bPath\s*\([^)]*\)\.(?:unlink|rmdir)\s*\(/i,
+  /\b(?:fs|fsp|fsPromises|promises)\.(?:rm|rmSync|unlink|unlinkSync|rmdir|rmdirSync)\s*\(/i,
+  /\b(?:rmSync|unlinkSync|rmdirSync)\s*\(/i,
+  /\bperl\b[^;\n]*\bunlink\b/i,
+  /\b(?:File\.(?:delete|unlink)|FileUtils\.rm(?:_r|_rf)?)\b/i,
+  /\bfind\b[^\n]*\s-delete\b/i,
+  /\bshred\b/i,
+  /\btruncate\b[^\n]*(?:-s|--size)\s*=?\s*0\b/i,
+  /\bdd\b[^\n]*\bof=/i,
+];
+
+/**
  * Narrow allowlist: a single, unchained `rm -rf` on ONE literal directory under
  * /tmp/agy-<name>/... (the verify scratch area). Every path segment must start with
  * an alphanumeric/underscore, so `.`, `..`, globs, variables, quotes, spaces, and
@@ -272,6 +289,8 @@ export class PolicyGate {
     }
     if (matchesAny(trimmed, FILE_DELETE_PATTERNS) && !isSafeTmpScratchRemoval(trimmed)) {
       addRule('FILE_DELETION', `File deletion command: ${trimmed}`);
+    } else if (matchesAny(trimmed, SCRIPT_DELETE_COMMAND_PATTERNS)) {
+      addRule('FILE_DELETION', `Script/utility file deletion command: ${trimmed}`);
     }
     if (matchesAny(trimmed, SYSTEM_COMMAND_PATTERNS) && !isReadOnlyCommand(trimmed)) {
       addRule('SYSTEM_COMMAND', `System/privileged command: ${trimmed}`);

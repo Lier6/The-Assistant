@@ -39,8 +39,8 @@ export const HITL_CUSTOM_ID_PREFIX = 'hitl';
 export const PROPOSAL_CUSTOM_ID_PREFIX = 'proposal';
 export const TASK_STOP_CUSTOM_ID_PREFIX = 'task:stop:';
 export const PANEL_CUSTOM_ID_PREFIX = 'panel';
-export type PanelScope = 'model' | 'status' | 'project' | 'learn';
-const VALID_PANEL_SCOPES = new Set<PanelScope>(['model', 'status', 'project', 'learn']);
+export type PanelScope = 'model' | 'status' | 'project' | 'learn' | 'decompose';
+const VALID_PANEL_SCOPES = new Set<PanelScope>(['model', 'status', 'project', 'learn', 'decompose']);
 export const DISCORD_CUSTOM_ID_MAX_LEN = 100;
 export const DISCORD_EMBED_FOOTER_MAX_LEN = 2048;
 export const DISCORD_MESSAGE_CONTENT_MAX_LEN = 2000;
@@ -108,6 +108,7 @@ export interface HandoffCardInput {
   consecutiveErrors: number;
   verifyStatus: string;
   worktree?: WorktreeCardSummary;
+  mentionUserIds?: readonly string[];
 }
 
 export interface SkillProposalCardInput {
@@ -226,6 +227,11 @@ export interface DiscordSelectMenuComponent {
 export type DiscordMessageComponent = DiscordButtonComponent | DiscordSelectMenuComponent;
 
 export interface DiscordMessagePayload {
+  content?: string;
+  allowed_mentions?: {
+    parse?: string[];
+    users?: string[];
+  };
   embeds: Array<{
     title: string;
     description: string;
@@ -238,6 +244,21 @@ export interface DiscordMessagePayload {
     type: 1;
     components: DiscordMessageComponent[];
   }>;
+}
+
+const DISCORD_SNOWFLAKE_RE = /^\d{15,22}$/;
+
+export function buildMentionContent(
+  prefix: string,
+  userIds?: readonly string[],
+): { content?: string; allowed_mentions?: { users: string[] } } {
+  const unique = [...new Set((userIds ?? []).map((id) => id.trim()).filter((id) => DISCORD_SNOWFLAKE_RE.test(id)))]
+    .slice(0, 3);
+  if (unique.length === 0) return {};
+  return {
+    content: `${prefix} ${unique.map((id) => `<@${id}>`).join(' ')}`,
+    allowed_mentions: { users: unique },
+  };
 }
 
 const VALID_ACTIONS = new Set<HitlButtonAction>(['approve', 'reject', 'pause']);
@@ -528,14 +549,18 @@ export function buildPreExecCardPayload(input: {
   tool: string;
   subject: string;
   reasons: readonly string[];
+  mentionUserIds?: readonly string[];
 }): DiscordMessagePayload {
+  const mention = buildMentionContent('🔔 Agent đang chờ bạn duyệt lệnh', input.mentionUserIds);
   return {
+    ...mention,
     embeds: [{
       title: '⛔ Lệnh đang chờ duyệt trước khi chạy',
       description: `\`\`\`\n${input.subject.replace(/```/g, '` ` `').slice(0, 1500)}\n\`\`\``,
       color: 0xdc2626,
       fields: [{ name: input.tool, value: input.reasons.join('\n').slice(0, 900) || '-' }],
       footer: { text: `run ${input.runId || '-'} • tự từ chối nếu không trả lời` },
+      timestamp: new Date().toISOString(),
     }],
     components: [{
       type: 1,
@@ -544,6 +569,106 @@ export function buildPreExecCardPayload(input: {
         { type: 2, style: 4, label: 'Từ chối', custom_id: `preexec:deny:${input.requestId}` },
       ],
     }],
+  };
+}
+
+export function buildPreExecSettledUpdate(input: {
+  tool: string;
+  subject: string;
+  runId: string;
+  status: 'approved' | 'denied' | 'timeout' | 'cancelled';
+  by: string;
+}): DiscordMessagePayload {
+  const statusMap = {
+    approved: { title: '✅ Lệnh đã được cho chạy', color: COLOR_LOW },
+    denied: { title: '🚫 Lệnh đã bị từ chối', color: COLOR_REJECTED },
+    timeout: { title: '⏱️ Hết giờ — Lệnh tự động bị từ chối', color: COLOR_EXPIRED },
+    cancelled: { title: '🛑 Đã hủy yêu cầu duyệt lệnh', color: COLOR_EXPIRED },
+  } as const;
+  const meta = statusMap[input.status];
+  return {
+    embeds: [{
+      title: meta.title,
+      description: `\`\`\`\n${input.subject.replace(/```/g, '` ` `').slice(0, 1500)}\n\`\`\``,
+      color: meta.color,
+      fields: [{ name: input.tool, value: `Trạng thái: \`${input.status}\` (\`${truncate(input.by, 80)}\`)` }],
+      footer: { text: `run ${input.runId || '-'}` },
+      timestamp: new Date().toISOString(),
+    }],
+    components: [],
+  };
+}
+
+export function buildDecomposePlanCardPayload(input: {
+  planId: string;
+  goal: string;
+  subtasks: ReadonlyArray<{ title: string; tier: string; files?: readonly string[] }>;
+  mode: string;
+  status: 'pending' | 'running' | 'cancelled';
+  queuedTaskIds?: readonly string[];
+  decidedBy?: string;
+  mentionUserIds?: readonly string[];
+}): DiscordMessagePayload {
+  const lines = input.subtasks.map((st, idx) => {
+    const fileText = st.files && st.files.length > 0
+      ? ` — ${st.files.slice(0, 3).map((f) => `\`${f}\``).join(', ')}${st.files.length > 3 ? ` (+${st.files.length - 3})` : ''}`
+      : '';
+    return `${idx + 1}. **${truncate(st.title, 80)}** (\`${st.tier}\`)${fileText}`;
+  });
+  const fields: DiscordEmbedField[] = [
+    { name: `Subtasks (${input.subtasks.length})`, value: truncate(lines.join('\n') || '(trống)', 1000) },
+    { name: 'Chế độ chạy', value: `worktree riêng • \`${input.mode}\``, inline: true },
+    { name: 'Mã kế hoạch', value: `\`${input.planId}\``, inline: true },
+  ];
+  if (input.status === 'running' && input.queuedTaskIds && input.queuedTaskIds.length > 0) {
+    fields.push({
+      name: 'Đã xếp hàng',
+      value: truncate(input.queuedTaskIds.map((id) => `\`${id}\``).join(', '), 900),
+    });
+  }
+  const title = input.status === 'pending'
+    ? '🧩 Kế hoạch chia nhỏ task song song'
+    : input.status === 'running'
+      ? `🚀 Đã chạy song song ${input.subtasks.length} subtask`
+      : '✖ Đã hủy kế hoạch chia nhỏ';
+  const color = input.status === 'pending'
+    ? COLOR_RUNNING
+    : input.status === 'running'
+      ? COLOR_LOW
+      : COLOR_EXPIRED;
+  const footerActor = input.decidedBy ? ` • bởi ${input.decidedBy}` : '';
+  const mention = input.status === 'pending'
+    ? buildMentionContent('🔔 Agent đã chia nhỏ task, chờ bạn duyệt chạy', input.mentionUserIds)
+    : {};
+  return {
+    ...mention,
+    embeds: [{
+      title,
+      description: truncate(input.goal, 400),
+      color,
+      fields,
+      footer: { text: truncate(`Plan: ${input.planId}${footerActor}`, DISCORD_EMBED_FOOTER_MAX_LEN) },
+      timestamp: new Date().toISOString(),
+    }],
+    components: input.status === 'pending'
+      ? [{
+          type: 1,
+          components: [
+            {
+              type: 2,
+              style: 3,
+              label: `🚀 Chạy song song (${input.subtasks.length} worktree)`,
+              custom_id: buildPanelCustomId('decompose', 'run', input.planId),
+            },
+            {
+              type: 2,
+              style: 4,
+              label: '✖ Hủy',
+              custom_id: buildPanelCustomId('decompose', 'cancel', input.planId),
+            },
+          ],
+        }]
+      : [],
   };
 }
 
@@ -1747,7 +1872,9 @@ export function buildHandoffCardPayload(input: HandoffCardInput): DiscordMessage
   ];
   appendWorktreeEmbedFields(fields, input.worktree);
 
+  const mention = buildMentionContent('🔔 Agent đang chờ bạn duyệt HITL', input.mentionUserIds);
   return {
+    ...mention,
     embeds: [
       {
         title: truncate(

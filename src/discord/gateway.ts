@@ -500,7 +500,10 @@ export class DiscordGatewayClient implements HitlNotifier {
   ): Promise<{ channelId: string; messageId: string }> {
     const channelId = targetChannelId?.trim() || this.config.channelId;
     const url = `${this.config.apiBaseUrl}/channels/${channelId}/messages`;
-    const body = buildHandoffCardPayload(card);
+    const body = buildHandoffCardPayload({
+      ...card,
+      mentionUserIds: card.mentionUserIds ?? [...this.config.allowedUserIds],
+    });
     const res = await this.fetchImpl(url, {
       method: 'POST',
       headers: {

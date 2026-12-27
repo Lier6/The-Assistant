@@ -6,7 +6,7 @@ import type {
 } from '../store/sqlite-store.ts';
 import type { SlashCommandName } from '../discord/commands.ts';
 
-export type NaturalWorkflow = 'plan' | 'grill' | 'goal';
+export type NaturalWorkflow = 'plan' | 'grill' | 'goal' | 'decompose';
 
 export interface ParseNaturalIntentOptions {
   isInThread?: boolean;
@@ -494,6 +494,13 @@ function applyModifierToken(rawToken: string, state: {
     state.matchedCount += 1;
     return true;
   }
+  if (/^(?:decompose|chia\s+nho|chia\s+task|song\s+song)$/.test(token)) {
+    state.overrides.mode = 'plan';
+    state.overrides.workflow = 'decompose';
+    state.overrides.labels.push('decompose');
+    state.matchedCount += 1;
+    return true;
+  }
 
   // Check isolation
   if (/^(?:worktree|nhanh\s+rieng|git\s+worktree)$/.test(token)) {
@@ -557,7 +564,7 @@ function parseDirectiveSegment(segment: string): NaturalTaskOverrides | null {
     if (applyModifierToken(part, state)) continue;
     // Try peeling a trailing modifier like "claude bac cao" or "opus chi doc" or "claude worktree"
     const subMatch = part.match(
-      /^(.+?)\s+((?:bac|tier)\s+\S+(?:\s+\S+)?|chi\s+doc|plan(?:\s+thoi)?|read[\s-]?only|grill(?:\s+me)?|hoi\s+nguoc|goal|worktree|nhanh\s+rieng|phased|chia\s+2\s+pha|chia\s+pha|2\s+pha|single|1\s+luot)$/,
+      /^(.+?)\s+((?:bac|tier)\s+\S+(?:\s+\S+)?|chi\s+doc|plan(?:\s+thoi)?|read[\s-]?only|grill(?:\s+me)?|hoi\s+nguoc|goal|decompose|chia\s+nho|chia\s+task|song\s+song|worktree|nhanh\s+rieng|phased|chia\s+2\s+pha|chia\s+pha|2\s+pha|single|1\s+luot)$/,
     );
     if (subMatch) {
       // Apply explicit tier/modifier first or model first; tier flag ensures explicit tier wins.
@@ -566,7 +573,7 @@ function parseDirectiveSegment(segment: string): NaturalTaskOverrides | null {
       if (!headMatched) {
         // Handle 2 chained trailing modifiers, e.g. "claude worktree chi doc"
         const inner = subParts[0]!.match(
-          /^(.+?)\s+((?:bac|tier)\s+\S+|chi\s+doc|plan(?:\s+thoi)?|read[\s-]?only|grill(?:\s+me)?|hoi\s+nguoc|goal|worktree|nhanh\s+rieng|phased|chia\s+2\s+pha|chia\s+pha|2\s+pha|single|1\s+luot)$/,
+          /^(.+?)\s+((?:bac|tier)\s+\S+|chi\s+doc|plan(?:\s+thoi)?|read[\s-]?only|grill(?:\s+me)?|hoi\s+nguoc|goal|decompose|chia\s+nho|chia\s+task|song\s+song|worktree|nhanh\s+rieng|phased|chia\s+2\s+pha|chia\s+pha|2\s+pha|single|1\s+luot)$/,
         );
         if (inner) {
           headMatched = applyModifierToken(inner[1]!, state) && applyModifierToken(inner[2]!, state);

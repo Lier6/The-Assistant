@@ -2510,6 +2510,25 @@ export class AssistantStore {
     this.setDaemonState(key, JSON.stringify(bundle));
   }
 
+  saveDecomposePlan(plan: import('../orchestrator/decompose.ts').DecomposePlanRecord): void {
+    const key = `decompose_plan:${plan.id.trim()}`;
+    this.setDaemonState(key, JSON.stringify(plan));
+  }
+
+  getDecomposePlan(id: string): import('../orchestrator/decompose.ts').DecomposePlanRecord | null {
+    const raw = this.getDaemonState(`decompose_plan:${id.trim()}`);
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as import('../orchestrator/decompose.ts').DecomposePlanRecord;
+      if (!parsed || typeof parsed !== 'object' || typeof parsed.id !== 'string' || !Array.isArray(parsed.subtasks)) {
+        return null;
+      }
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
   getLearnBundle(id: string): LearnBundleRecord | null {
     const raw = this.getDaemonState(`learn_bundle:${id.trim()}`);
     if (!raw) return null;

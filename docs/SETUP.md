@@ -208,7 +208,7 @@ Preview first, then register from an **Administrator** PowerShell. `-RepoDir` is
 1. `/help` — quick command reference (ephemeral).
 2. `/project bind` — link a channel or forum to a project folder inside `THE_ASSISTANT_WORKDIR`.
 3. `/model` — interactive panel for **Auto**, pinning a model/CLI, **Flexible / Strict**, **Tier / Capability**, and 0-token preview via `/model test:<prompt>`.
-4. `/run` — queue a task in a dedicated thread (default mode is read-only `plan`; switch to `accept-edits` or `turbo` in `/project config` when ready). Newly bound projects also start in `plan`; already bound projects keep their mode. In `turbo`, git repositories are edited in a separate worktree and dangerous commands need approval before they run (`agy`/`codex` shims miss commands called by absolute path). See [parallel tasks and review](../README.md#parallel-tasks-pre-run-approval-and-diff-review).
+4. `/run` — queue a task in a dedicated thread (default mode is read-only `plan`; switch to `accept-edits` or `turbo` in `/project config` when ready). Newly bound projects also start in `plan`; already bound projects keep their mode. In `turbo`, git repositories are edited in a separate worktree and dangerous commands need approval before they run by default (`THE_ASSISTANT_PREEXEC_GATE=all`: `PreToolUse` hooks for `claude`/`agy`, plus `PATH`/`SHELL` and interpreter shims for `agy`/`codex`). Use `workflow:decompose` to split a large goal into parallel worktree subtasks. See [parallel tasks and review](../README.md#parallel-tasks-pre-run-approval-and-diff-review).
 5. `/status` & `/usage` — monitor queue state and remaining AI quota.
 
 ---

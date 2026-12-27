@@ -190,11 +190,14 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
         targets: features.preExecTargets,
         shimDir: path.join(path.dirname(path.resolve(options.dbPath)), 'preexec-shims'),
         onRequest: (request) => taskQueue.postPreExecCard(request),
-        onSettled: (request, approved, by) => emitLog(
-          approved ? 'info' : 'warn',
-          'preexec_decision',
-          `${approved ? 'Allowed' : 'Denied'} by ${by} (run ${request.runId}): ${request.subject.slice(0, 200)}`,
-        ),
+        onSettled: (request, approved, by) => {
+          emitLog(
+            approved ? 'info' : 'warn',
+            'preexec_decision',
+            `${approved ? 'Allowed' : 'Denied'} by ${by} (run ${request.runId}): ${request.subject.slice(0, 200)}`,
+          );
+          taskQueue.handlePreExecSettled(request, approved, by);
+        },
       })
     : undefined;
 
@@ -342,6 +345,7 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
     ...(options.radarOptions ? { radarOptions: options.radarOptions } : {}),
     ...(options.fleetOptions ? { fleetOptions: options.fleetOptions } : {}),
     defaultChannelId: options.discordConfig.channelId,
+    notifyUserIds: [...options.discordConfig.allowedUserIds],
     ...(options.discordConfig.guildId ? { guildId: options.discordConfig.guildId } : {}),
     onHitlApprovedLessons: (runId) => orchestrator.recordHitlApprovedLessons(runId),
     checkUsage: (opts) => usageInspectorAdapter.inspectUsage(opts),

@@ -27,7 +27,10 @@ export function buildTaskLock(input: {
       dir = path.resolve(input.workdir);
     }
   }
-  return { exclusive, threadId: input.threadId, dir };
+  const isParallelIsolated =
+    input.isolation === 'worktree'
+    && (input.source === 'discord:fanout' || input.source === 'discord:subtask');
+  return { exclusive, threadId: isParallelIsolated ? null : input.threadId, dir };
 }
 
 function overlaps(a: string, b: string): boolean {

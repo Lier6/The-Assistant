@@ -63,9 +63,10 @@ Token sai hoặc thiếu intent thì service dừng (mã `78`).
 | Dọn memory định kỳ | tắt | `THE_ASSISTANT_MEMORY_MAINTENANCE_HOURS` (cần triển khai core trước) |
 
 - Worktree mặc định đặt ở `<THE_ASSISTANT_WORKDIR>/.worktrees`. Nếu workdir nằm trong một repo git và chưa đặt `WORKTREE_ROOT`, hoặc repo chưa có commit, `turbo` chạy thẳng trong checkout chính. Hết quota worktree thì task báo lỗi; dọn bằng `/worktree cleanup`.
-- Cùng thread hoặc thư mục trùng/lồng nhau vẫn chạy tuần tự. Task không dùng worktree ở thư mục gốc workspace sẽ chặn task không dùng worktree ở các project con.
+- Cùng thread hoặc thư mục trùng/lồng nhau vẫn chạy tuần tự; riêng các tác vụ `harness:all` (`discord:fanout`) và subtask từ `workflow:decompose` (`discord:subtask`) dùng worktree riêng sẽ chạy song song thật sự tối đa `THE_ASSISTANT_MAX_CONCURRENT_TASKS`.
 - Merge/PR bị từ chối khi còn task dùng cùng thread hoặc repo (kể cả lúc auto-review chưa xong); thử lại sau.
-- Cổng duyệt với `agy`/`codex` dùng shim trên `PATH` nên **không chặn được lệnh gọi bằng đường dẫn tuyệt đối**. Không trả lời thẻ thì lệnh bị từ chối.
+- Cổng duyệt mặc định bật cho cả 3 CLI: `claude` dùng hook `PreToolUse`, `agy` dùng hook `PreToolUse` native (tự tạo/gỡ plugin tạm) kèm shim, `codex` dùng shim `PATH`/`SHELL` (`bash`/`sh`/`zsh`) + shim nhanh cho `node`/`python`/`python3`/`perl`/`ruby` để bắt cả lệnh đường dẫn tuyệt đối (`/bin/rm`, `/usr/bin/git push`) và xóa file bằng script (`os.remove`, `shutil.rmtree`, `fs.rmSync`, `find -delete`, `shred`). Gộp cảnh báo trùng trong 15s khi lệnh bọc đã được duyệt. Hết giờ hoặc hủy task sẽ tự đóng nút duyệt cũ.
+- Khi agent chờ bạn duyệt (HITL, duyệt lệnh trước khi chạy, kế hoạch `decompose`, hoặc câu hỏi `grill`), bot tự `@mention` đúng User ID được phép để điện thoại nhận thông báo đẩy.
 - Ai có link review đều xem và comment được. Webhook dùng chung cổng review: chỉ mở ra ngoài khi cần.
 - Tạo PR cần user chạy service đã có quyền `git push` và đăng nhập `gh`.
 
@@ -86,7 +87,7 @@ Token sai hoặc thiếu intent thì service dừng (mã `78`).
 | Lệnh | Tác dụng |
 | --- | --- |
 | `/help [topic]` | hướng dẫn nhanh toàn bộ lệnh (chỉ mình bạn thấy). |
-| `/run prompt [workflow:plan\|grill\|goal] [workdir] [isolation] [harness] [tier] [split]` | xếp hàng tác vụ mới (`plan` chỉ đọc an toàn, `grill` hỏi chốt yêu cầu trước, `goal` tự chủ triển khai). Tự tạo thread mới trong kênh đã gắn project (hoặc dùng lại thread hiện tại), gửi đầy đủ `reply` vào thread và gỡ nút `Stop` khi hoàn tất. |
+| `/run prompt [workflow:plan\|grill\|goal\|decompose] [workdir] [isolation] [harness] [tier] [split]` | xếp hàng tác vụ mới (`plan` chỉ đọc an toàn, `grill` hỏi chốt yêu cầu trước, `goal` tự chủ triển khai, `decompose` chia việc lớn thành 2–6 subtask độc lập kèm nút **Chạy song song**). Tự tạo thread mới trong kênh đã gắn project (hoặc dùng lại thread hiện tại), gửi đầy đủ `reply` vào thread và gỡ nút `Stop` khi hoàn tất. |
 | `/stop` | dừng ngay tác vụ đang chạy. |
 | `/compact [focus]` | tóm tắt thread dài thành bản ghi ngắn rồi mở phiên mới cho nhẹ quota. |
 | `/new` | xóa phiên hội thoại hiện tại để bắt đầu mới hoàn toàn. |

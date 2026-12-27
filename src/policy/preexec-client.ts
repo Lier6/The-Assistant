@@ -1,4 +1,4 @@
-/** Runs inside the worker: Claude Code `PreToolUse` hook (--hook) or PATH shim (--shim). Fail-closed. */
+/** Runs inside the worker: Claude Code `PreToolUse` hook (--hook), agy `PreToolUse` hook (--agy-hook), or PATH shim (--shim). */
 import http from 'node:http';
 
 function ask(payload: Record<string, unknown>): Promise<{ allow: boolean; reason?: string }> {
@@ -24,8 +24,22 @@ function ask(payload: Record<string, unknown>): Promise<{ allow: boolean; reason
   });
 }
 
-/** Commit/tag messages are prose, not commands: drop them so "remove rm calls" is not flagged. */
+function firstString(...values: unknown[]): string | undefined {
+  for (const value of values) {
+    if (typeof value === 'string') return value;
+  }
+  return undefined;
+}
+
+/** Commit/tag messages are prose, not commands; shell -c extracts the inner command cleanly. */
 function shimCommand(name: string, args: string[]): string {
+  if (name === 'bash' || name === 'sh' || name === 'zsh') {
+    for (let i = 0; i < args.length; i += 1) {
+      if (/^-[a-zA-Z]*c$/.test(args[i] ?? '') && i + 1 < args.length) {
+        return args[i + 1]!;
+      }
+    }
+  }
   const kept: string[] = [];
   for (let i = 0; i < args.length; i += 1) {
     if (name === 'git' && (args[i] === '-m' || args[i] === '--message')) {
@@ -38,8 +52,44 @@ function shimCommand(name: string, args: string[]): string {
   return [name, ...kept].join(' ');
 }
 
+async function runAgyHook(): Promise<number> {
+  // User/workspace hooks in agy fail OPEN on non-zero exit: ALWAYS exit 0 with valid JSON on stdout.
+  if (!process.env.THE_ASSISTANT_GATE_URL) {
+    process.stdout.write(`${JSON.stringify({ decision: 'allow' })}\n`);
+    return 0;
+  }
+  try {
+    let raw = '';
+    for await (const chunk of process.stdin) raw += chunk;
+    const event = JSON.parse(raw) as { toolCall?: { name?: unknown; args?: Record<string, unknown> } };
+    const tool = typeof event.toolCall?.name === 'string' ? event.toolCall.name : 'tool';
+    const args = event.toolCall?.args && typeof event.toolCall.args === 'object' ? event.toolCall.args : {};
+    const command = firstString(args.CommandLine, args.command, args.cmd);
+    const filePath = firstString(args.Path, args.TargetFile, args.AbsolutePath, args.file_path, args.path);
+    const payload: Record<string, unknown> = {
+      tool,
+      ...(command !== undefined ? { command } : {}),
+      ...(filePath !== undefined ? { path: filePath } : {}),
+    };
+    const verdict = await ask(payload);
+    if (verdict.allow === true) {
+      process.stdout.write(`${JSON.stringify({ decision: 'allow' })}\n`);
+    } else {
+      const reason = `Blocked by the-assistant approval gate: ${verdict.reason ?? 'denied'}`;
+      process.stdout.write(`${JSON.stringify({ decision: 'deny', reason })}\n`);
+    }
+  } catch (err) {
+    const reason = `Approval gate error: ${err instanceof Error ? err.message : String(err)}`;
+    process.stdout.write(`${JSON.stringify({ decision: 'deny', reason })}\n`);
+  }
+  return 0;
+}
+
 async function main(): Promise<number> {
   const [mode, name, ...args] = process.argv.slice(2);
+  if (mode === '--agy-hook') {
+    return runAgyHook();
+  }
   let payload: Record<string, unknown>;
   if (mode === '--shim') {
     payload = { tool: name, command: shimCommand(name, args) };

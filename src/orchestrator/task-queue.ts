@@ -19,6 +19,7 @@ import {
   type OutboundDiscordAttachment,
 } from '../discord/attachments.ts';
 import {
+  buildDecomposePlanCardPayload,
   buildHelpEmbed,
   buildHotRepoFollowupCardPayload,
   buildHotRepoPlanReadyCardPayload,
@@ -29,6 +30,7 @@ import {
   buildLearnReviewCardPayload,
   buildModelSetupPanelPayload,
   buildPreExecCardPayload,
+  buildPreExecSettledUpdate,
   buildProjectConfigPanelPayload,
   buildProposalResolvedCardUpdate,
   buildRoutingSettingsEmbed,
@@ -132,14 +134,24 @@ import {
   type NaturalWorkflow,
 } from './nl-intent.ts';
 import { buildTaskLock, locksConflict, type TaskLock } from './task-locks.ts';
+import {
+  GRILL_PROMPT_PREFIX,
+  buildDecomposePrompt,
+  extractDecomposeGoal,
+  parseDecomposeSubtasks,
+  type DecomposePlanRecord,
+} from './decompose.ts';
 
 function applyWorkflowPrompt(rawPrompt: string, workflow?: NaturalWorkflow): string {
   if (!rawPrompt.trim()) return '';
   if (workflow === 'grill') {
-    return `[WORKFLOW: GRILL-ME]\nHãy phỏng vấn từng câu ngắn gọn (kèm phương án gợi ý) để làm rõ yêu cầu, trường hợp biên và trade-off trước khi code. KHÔNG sửa file.\n\nYêu cầu:\n${rawPrompt}`;
+    return `${GRILL_PROMPT_PREFIX}\nHãy phỏng vấn từng câu ngắn gọn (kèm phương án gợi ý) để làm rõ yêu cầu, trường hợp biên và trade-off trước khi code. KHÔNG sửa file.\n\nYêu cầu:\n${rawPrompt}`;
   }
   if (workflow === 'goal') {
     return `[WORKFLOW: GOAL]\nTự chủ lập kế hoạch, thực hiện và chạy kiểm chứng cho tới khi đạt mục tiêu (luôn tuân thủ Policy Gate & HITL).\n\nMục tiêu:\n${rawPrompt}`;
+  }
+  if (workflow === 'decompose') {
+    return buildDecomposePrompt(rawPrompt);
   }
   return rawPrompt;
 }
@@ -238,6 +250,8 @@ export interface SingleFlightTaskQueueOptions {
     runId: string;
     workerName: string;
   }) => Promise<void>;
+  /** Discord user IDs to mention when waiting for approvals or input. */
+  notifyUserIds?: readonly string[];
   onLog?: (level: 'info' | 'warn' | 'error', eventType: string, message: string) => void;
 }
 
@@ -250,6 +264,7 @@ interface ActiveTaskState {
   taskId: string;
   threadId: string | null;
   channelId: string | null;
+  requestedBy?: string;
   title: string;
   runId: string | null;
   progressMessageId: string | null;
@@ -312,6 +327,8 @@ export class SingleFlightTaskQueue {
   private readonly maxConcurrentTasks: number;
   private readonly turboRequiresWorktree: boolean | 'auto';
   private readonly onWorktreeResult?: SingleFlightTaskQueueOptions['onWorktreeResult'];
+  private readonly notifyUserIds: readonly string[];
+  private readonly preExecMessages = new Map<string, { channelId: string; messageId: string }>();
   private wakeDispatcher: (() => void) | null = null;
   private preferredNextTaskId: string | null = null;
   private readonly abortReasons = new Map<string, string>();
@@ -339,6 +356,7 @@ export class SingleFlightTaskQueue {
     this.radarSandboxManager = options.radarSandboxManager;
     this.fleetOptions = options.fleetOptions;
     this.defaultChannelId = options.defaultChannelId;
+    this.notifyUserIds = [...(options.notifyUserIds ?? [])];
     this.guildId = options.guildId;
     this.onHitlApprovedLessons = options.onHitlApprovedLessons;
     this.checkUsage = options.checkUsage;
@@ -575,6 +593,13 @@ export class SingleFlightTaskQueue {
     }
   }
 
+  private resolveNotifyUsers(requestedBy?: string): string[] {
+    if (requestedBy && /^\d{15,22}$/.test(requestedBy.trim())) {
+      return [requestedBy.trim()];
+    }
+    return this.notifyUserIds.slice(0, 3);
+  }
+
   /** Ask for approval in the channel of the task that owns this run. Throws so the gate denies. */
   async postPreExecCard(request: {
     id: string;
@@ -588,10 +613,38 @@ export class SingleFlightTaskQueue {
     if (!channelId || !this.notifier?.sendMessageToChannel) {
       throw new Error('No channel for approval card.');
     }
-    await this.notifier.sendMessageToChannel(
+    const mentionUserIds = this.resolveNotifyUsers(owner?.requestedBy);
+    const sent = await this.notifier.sendMessageToChannel(
       channelId,
-      buildPreExecCardPayload({ ...request, requestId: request.id }),
+      buildPreExecCardPayload({ ...request, requestId: request.id, mentionUserIds }),
     );
+    if (sent?.messageId) {
+      this.preExecMessages.set(request.id, { channelId: sent.channelId || channelId, messageId: sent.messageId });
+    }
+  }
+
+  handlePreExecSettled(
+    request: { id: string; runId: string; tool: string; subject: string },
+    approved: boolean,
+    by: string,
+  ): void {
+    const msg = this.preExecMessages.get(request.id);
+    this.preExecMessages.delete(request.id);
+    if (!msg || !this.notifier?.editChannelMessage) return;
+    if (by !== 'timeout' && by !== 'worker-gone' && by !== 'daemon-stop') return;
+    const status: 'timeout' | 'cancelled' = by === 'timeout' ? 'timeout' : 'cancelled';
+    void this.notifier.editChannelMessage(
+      msg.channelId,
+      msg.messageId,
+      buildPreExecSettledUpdate({
+        tool: request.tool,
+        subject: request.subject,
+        runId: request.runId,
+        status,
+        by,
+      }),
+    ).catch(() => {});
+    void approved;
   }
 
   reportTaskProgress(taskId: string, detail: string): void {
@@ -1450,13 +1503,13 @@ export class SingleFlightTaskQueue {
         task = this.store.enqueueTask({
           prompt: finalPrompt,
           workdir: safeWorkdir,
-          mode: overrideFields.mode ?? boundProject.defaultMode,
+          mode: overrides?.workflow === 'decompose' ? 'plan' : (overrideFields.mode ?? boundProject.defaultMode),
           ...(overrideFields.isolationMode ? { isolationMode: overrideFields.isolationMode } : {}),
           ...(overrideFields.harness ? { harness: overrideFields.harness } : {}),
           ...(overrideFields.requestedTier ? { requestedTier: overrideFields.requestedTier } : {}),
           ...(overrideFields.preferredModel !== undefined ? { preferredModel: overrideFields.preferredModel } : {}),
           ...(overrideFields.splitStrategy ? { splitStrategy: overrideFields.splitStrategy } : {}),
-          source: 'discord:thread',
+          source: overrides?.workflow === 'decompose' ? 'discord:decompose' : 'discord:thread',
           requestedBy: event.authorId,
           threadId: created.threadId,
           channelId: boundProject.discordChannelId,
@@ -1635,13 +1688,13 @@ export class SingleFlightTaskQueue {
       task = this.store.enqueueTask({
         prompt: taskPrompt,
         workdir: safeWorkdir,
-        mode: overrideFields.mode ?? project.defaultMode,
+        mode: overrides?.workflow === 'decompose' ? 'plan' : (overrideFields.mode ?? project.defaultMode),
         ...(overrideFields.isolationMode ? { isolationMode: overrideFields.isolationMode } : {}),
         ...(overrideFields.harness ? { harness: overrideFields.harness } : {}),
         ...(overrideFields.requestedTier ? { requestedTier: overrideFields.requestedTier } : {}),
         ...(overrideFields.preferredModel !== undefined ? { preferredModel: overrideFields.preferredModel } : {}),
         ...(overrideFields.splitStrategy ? { splitStrategy: overrideFields.splitStrategy } : {}),
-        source: 'discord:thread',
+        source: overrides?.workflow === 'decompose' ? 'discord:decompose' : 'discord:thread',
         requestedBy: event.authorId,
         threadId: thread.threadId,
         channelId: project.discordChannelId,
@@ -4302,8 +4355,8 @@ export class SingleFlightTaskQueue {
       const rawTier = (event.options.tier ?? '').trim().toLowerCase();
       const rawSplit = (event.options.split ?? '').trim().toLowerCase();
       try {
-        if (rawWorkflow !== 'plan' && rawWorkflow !== 'grill' && rawWorkflow !== 'goal') {
-          throw new Error(`Invalid workflow "${rawWorkflow}". Allowed values: plan, grill, goal.`);
+        if (rawWorkflow !== 'plan' && rawWorkflow !== 'grill' && rawWorkflow !== 'goal' && rawWorkflow !== 'decompose') {
+          throw new Error(`Invalid workflow "${rawWorkflow}". Allowed values: plan, grill, goal, decompose.`);
         }
         if (rawTier && rawTier !== 'auto' && rawTier !== 'fast' && rawTier !== 'low' && rawTier !== 'medium' && rawTier !== 'high') {
           throw new Error(`Invalid tier "${rawTier}". Allowed values: auto, fast, low, medium, high.`);
@@ -4411,7 +4464,7 @@ export class SingleFlightTaskQueue {
           ...(harness ? { harness } : {}),
           ...(requestedTier ? { requestedTier } : {}),
           ...(splitStrategy ? { splitStrategy } : {}),
-          source: 'discord',
+          source: rawWorkflow === 'decompose' ? 'discord:decompose' : 'discord',
           requestedBy: event.userId,
           channelId: taskChannelId,
           threadId: targetThreadId,
@@ -4567,7 +4620,8 @@ export class SingleFlightTaskQueue {
             ? 'codex-cli'
             : 'agy';
       const isMetaTask = task.source === 'discord:compact' || task.source === 'discord:learn';
-      const effectiveConversationId = isMetaTask
+      const isParallelIsolated = task.source === 'discord:fanout' || task.source === 'discord:subtask';
+      const effectiveConversationId = isMetaTask || isParallelIsolated
         ? undefined
         : task.source === 'hot_repo_chat'
           ? (radarChatConvId ?? undefined)
@@ -4578,7 +4632,12 @@ export class SingleFlightTaskQueue {
         this.store.updateTaskMetadata(task.id, { conversationId: effectiveConversationId });
       }
       const isThreadChat = task.source === 'discord:thread' || task.source === 'hot_repo_chat';
-      const shouldPostReply = isThreadChat || task.source === 'discord' || task.source === 'discord:fanout';
+      const shouldPostReply =
+        isThreadChat
+        || task.source === 'discord'
+        || task.source === 'discord:fanout'
+        || task.source === 'discord:subtask'
+        || task.source === 'discord:decompose';
       this.store.updateKanbanTaskStatusByQueueId(task.id, 'in_progress');
 
       const taskTitle = deriveTaskTitle(task.prompt);
@@ -4589,6 +4648,7 @@ export class SingleFlightTaskQueue {
         taskId: task.id,
         threadId: task.threadId,
         channelId: task.channelId,
+        requestedBy: task.requestedBy,
         title: taskTitle,
         runId: task.runId,
         progressMessageId: task.progressMessageId,
@@ -5011,6 +5071,7 @@ export class SingleFlightTaskQueue {
 
         if (
           !isMetaTask
+          && !isParallelIsolated
           && (outcome.outcome === 'auto_approved' || outcome.outcome === 'hitl_required')
           && outcome.conversationId
         ) {
@@ -5260,6 +5321,50 @@ export class SingleFlightTaskQueue {
               : (outcome.reply ?? '').trim();
             if (replyText) {
               await this.sendMarkdownToChannel(targetChannelId, replyText, task.workdir);
+            }
+            if (
+              task.prompt.startsWith(GRILL_PROMPT_PREFIX)
+              && this.notifier?.sendMessageToChannel
+              && /^\d{15,22}$/.test(task.requestedBy.trim())
+            ) {
+              const uid = task.requestedBy.trim();
+              await this.notifier.sendMessageToChannel(targetChannelId, {
+                content: `🔔 <@${uid}> — Trả lời trực tiếp trong thread này để tiếp tục.`,
+                allowed_mentions: { users: [uid] },
+              }).catch(() => {});
+            }
+          }
+          if (task.source === 'discord:decompose' && targetChannelId && this.notifier?.sendMessageToChannel) {
+            const subtasks = parseDecomposeSubtasks((outcome.reply ?? outcome.summary ?? '').trim());
+            if (subtasks.length >= 2) {
+              const planId = `dec_${crypto.randomBytes(6).toString('hex')}`;
+              const tsIso = new Date(this.nowFn()).toISOString();
+              const plan: DecomposePlanRecord = {
+                id: planId,
+                goal: extractDecomposeGoal(task.prompt),
+                workdir: task.workdir,
+                mode: projectRecord?.defaultMode === 'turbo' ? 'turbo' : 'accept-edits',
+                projectId: projectRecord?.id ?? null,
+                threadId: task.threadId ?? null,
+                channelId: targetChannelId,
+                requestedBy: task.requestedBy,
+                status: 'pending',
+                subtasks,
+                createdAt: tsIso,
+                updatedAt: tsIso,
+              };
+              this.store.saveDecomposePlan(plan);
+              await this.notifier.sendMessageToChannel(
+                targetChannelId,
+                buildDecomposePlanCardPayload({
+                  planId: plan.id,
+                  goal: plan.goal,
+                  subtasks: plan.subtasks,
+                  mode: plan.mode,
+                  status: 'pending',
+                  mentionUserIds: this.resolveNotifyUsers(task.requestedBy),
+                }),
+              ).catch(() => {});
             }
           }
           if (task.source === 'hot-repo-radar' && targetChannelId) {
@@ -5835,6 +5940,92 @@ export class SingleFlightTaskQueue {
         ...(feedbackNote ? { feedbackNote } : {}),
       });
       return { accepted: true, updatedCard };
+    }
+
+    if (event.scope === 'decompose') {
+      const planId = event.target?.trim() ?? '';
+      if (!planId) {
+        return { accepted: false, message: 'Thiếu mã kế hoạch chia nhỏ.' };
+      }
+      const plan = this.store.getDecomposePlan(planId);
+      if (!plan || plan.status !== 'pending') {
+        return { accepted: false, message: 'Kế hoạch chia nhỏ này đã được xử lý hoặc không còn tồn tại.' };
+      }
+      if (event.action === 'cancel') {
+        const updated: DecomposePlanRecord = {
+          ...plan,
+          status: 'cancelled',
+          updatedAt: new Date(this.nowFn()).toISOString(),
+        };
+        this.store.saveDecomposePlan(updated);
+        return {
+          accepted: true,
+          updatedCard: buildDecomposePlanCardPayload({
+            planId: updated.id,
+            goal: updated.goal,
+            subtasks: updated.subtasks,
+            mode: updated.mode,
+            status: 'cancelled',
+            decidedBy: event.userId,
+          }),
+        };
+      }
+      if (event.action !== 'run') {
+        return { accepted: false, message: `Hành động decompose không hợp lệ: ${event.action}` };
+      }
+      try {
+        this.assertWorktreeIsolationReady('worktree');
+      } catch (err) {
+        return {
+          accepted: false,
+          message: `Chưa chạy song song được: ${redactSecrets(err instanceof Error ? err.message : String(err))}`,
+        };
+      }
+      const queuedTaskIds: string[] = [];
+      for (let idx = 0; idx < plan.subtasks.length; idx += 1) {
+        const st = plan.subtasks[idx]!;
+        const task = this.enqueueFromCommand({
+          prompt: `[Subtask ${idx + 1}/${plan.subtasks.length}: ${st.title}]\n${st.prompt}`,
+          workdir: plan.workdir,
+          mode: plan.mode,
+          isolation: 'worktree',
+          perHarnessWorktree: true,
+          requestedTier: st.tier,
+          source: 'discord:subtask',
+          requestedBy: event.userId,
+          channelId: plan.channelId,
+          threadId: plan.threadId,
+        });
+        if (plan.projectId && plan.threadId) {
+          this.store.createKanbanTask({
+            projectId: plan.projectId,
+            threadId: plan.threadId,
+            taskQueueId: task.id,
+            title: deriveTaskTitle(st.title || task.id),
+            columnStatus: 'todo',
+          });
+        }
+        queuedTaskIds.push(task.id);
+      }
+      const updated: DecomposePlanRecord = {
+        ...plan,
+        status: 'running',
+        queuedTaskIds,
+        updatedAt: new Date(this.nowFn()).toISOString(),
+      };
+      this.store.saveDecomposePlan(updated);
+      return {
+        accepted: true,
+        updatedCard: buildDecomposePlanCardPayload({
+          planId: updated.id,
+          goal: updated.goal,
+          subtasks: updated.subtasks,
+          mode: updated.mode,
+          status: 'running',
+          queuedTaskIds,
+          decidedBy: event.userId,
+        }),
+      };
     }
 
     if (event.scope === 'learn') {

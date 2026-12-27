@@ -178,6 +178,11 @@ const WORKFLOW_CHOICES: readonly DiscordSlashCommandOptionChoice[] = [
     name_localizations: { vi: 'goal — Tự chủ triển khai tới khi verify xong' },
     value: 'goal',
   },
+  {
+    name: 'decompose — Split big task into parallel worktree subtasks',
+    name_localizations: { vi: 'decompose — Chia việc lớn thành subtask chạy song song (worktree riêng)' },
+    value: 'decompose',
+  },
 ];
 
 /**
