@@ -8,7 +8,7 @@ import {
   type FleetConfig,
 } from '../fleet/index.ts';
 import { resolveRelevantUsageBuckets, type AgyUsageEvaluation } from '../adapters/quota-classifier.ts';
-import type { CoreCliAdapter, CoreRadarItem } from '../adapters/core-cli-adapter.ts';
+import type { CoreCliAdapter, CoreMemorySearchHit, CoreRadarItem } from '../adapters/core-cli-adapter.ts';
 import {
   cleanupAttachmentDir,
   collectOutboundDiscordImages,
@@ -53,13 +53,16 @@ import type {
 import {
   MAX_PERSONAL_MEMORY_CHARS,
   MAX_USER_PROFILE_CHARS,
+  PersonalMemoryError,
   addPersonalMemoryEntry,
   addUserProfileEntry,
   assessStaticSkillImpact,
   buildProjectMergePlanPrompt,
   buildSkillImpactReviewPrompt,
+  compactPersonalMemory,
   discoverDynamicSkills,
   formatAssistantContextBlock,
+  inspectPersonalMemoryHealth,
   installApprovedSkill,
   loadPersonalMemory,
   loadSoulDocument,
@@ -184,8 +187,8 @@ export interface SingleFlightTaskQueueOptions {
   guildId?: string;
   onHitlApprovedLessons?: (runId: string) => Promise<SessionLearningResult | null>;
   checkUsage?: (opts?: { signal?: AbortSignal }) => Promise<AgyUsageEvaluation>;
-  /** Claude subscription limits, shown only by `/usage scope:limit`. */
-  checkClaudeLimits?: () => Promise<ClaudePlanLimitBucket[]>;
+  /** Claude subscription limits, shown by `/usage scope:limit` and cached on `/usage scope:project`. */
+  checkClaudeLimits?: (opts?: { forceRefresh?: boolean }) => Promise<ClaudePlanLimitBucket[]>;
   attachmentsDir?: string;
   fetchImpl?: FetchLike;
   progressEditThrottleMs?: number;
@@ -248,7 +251,7 @@ export class SingleFlightTaskQueue {
   private readonly guildId?: string;
   private readonly onHitlApprovedLessons?: SingleFlightTaskQueueOptions['onHitlApprovedLessons'];
   private readonly checkUsage?: () => Promise<AgyUsageEvaluation>;
-  private readonly checkClaudeLimits?: () => Promise<ClaudePlanLimitBucket[]>;
+  private readonly checkClaudeLimits?: (opts?: { forceRefresh?: boolean }) => Promise<ClaudePlanLimitBucket[]>;
   private readonly attachmentsDir: string;
   private readonly fetchImpl?: FetchLike;
   private readonly progressEditThrottleMs: number;
@@ -1939,7 +1942,7 @@ export class SingleFlightTaskQueue {
                   },
                   {
                     name: 'Điểm & Độ tin cậy',
-                    value: `Score: **${preview.autoScore ?? '—'}**\nConfidence: **${preview.autoConfidence ?? '—'}**`,
+                    value: `Score: **${preview.autoScore ?? '—'}**\nConfidence: **${preview.autoConfidence ?? '—'}**${preview.autoAmbiguous ? '\nAmbiguous: ⚠️ Có (mơ hồ)' : ''}`,
                     inline: true,
                   },
                   {
@@ -1955,10 +1958,24 @@ export class SingleFlightTaskQueue {
                     name: 'Quy trình Chia Bậc Tải (Architect → Worker)',
                     value: truncate(splitText, 900),
                   },
-                  ...(preview.autoReason
-                    ? [{ name: 'Chi tiết tín hiệu', value: truncate(`\`${preview.autoReason}\``, 400) }]
+                  ...(preview.autoReason || preview.tierAdjustmentReason
+                    ? [
+                        {
+                          name: 'Chi tiết tín hiệu',
+                          value: truncate(
+                            [
+                              ...(preview.autoReason ? [`\`${preview.autoReason}\``] : []),
+                              ...(preview.tierAdjustmentReason ? [`Assistant điều chỉnh: \`${preview.tierAdjustmentReason}\``] : []),
+                            ].join('\n'),
+                            400,
+                          ),
+                        },
+                      ]
                     : []),
                 ],
+                ...(preview.autoAmbiguous
+                  ? { footer: { text: 'Prompt hơi mơ hồ — dùng /tier hoặc /run tier:... nếu cần ép bậc tải chính xác' } }
+                  : {}),
                 timestamp: new Date().toISOString(),
               },
             ],
@@ -2071,7 +2088,7 @@ export class SingleFlightTaskQueue {
         }
         const [agy, claude] = await Promise.allSettled([
           this.checkUsage?.(),
-          this.checkClaudeLimits?.(),
+          this.checkClaudeLimits?.({ forceRefresh: true }),
         ]);
         const buckets = [
           ...(agy.status === 'fulfilled' ? (agy.value?.buckets ?? []) : []),
@@ -2090,12 +2107,17 @@ export class SingleFlightTaskQueue {
             ephemeral: true,
           };
         }
+        const claudeRecentDigest = this.store.getClaudeUsageSummary({
+          period: '24h',
+          nowMs: this.nowFn(),
+        });
         return {
           content: errors.length > 0 ? `⚠️ Không lấy được một phần hạn mức — ${errors.join(' | ')}` : '',
           embeds: [
             buildUsageQuotaEmbed({
               title: 'Account Quota Limits',
               buckets,
+              ...(claudeRecentDigest.length > 0 ? { claudeRecentDigest } : {}),
             }),
           ],
           ephemeral: true,
@@ -2139,6 +2161,10 @@ export class SingleFlightTaskQueue {
               };
             }
             const liveReport = this.checkUsage ? await this.checkUsage().catch(() => null) : null;
+            const claudePlanBuckets =
+              threadClaude.length > 0 && this.checkClaudeLimits
+                ? await this.checkClaudeLimits().catch(() => [])
+                : [];
             const periodSuffix = rawPeriod === '24h' ? ' • 24h' : rawPeriod === '7d' ? ' • 7d' : '';
             const threadLabel = radarProp?.title || threadRecord?.title || 'Current Thread';
             return {
@@ -2148,6 +2174,7 @@ export class SingleFlightTaskQueue {
                   title: `Thread Usage (${threadLabel}${periodSuffix})`,
                   threadAnalytics,
                   claudeUsage: threadClaude,
+                  ...(claudePlanBuckets.length > 0 ? { claudePlanBuckets } : {}),
                   ...(liveReport?.buckets?.length ? { liveBuckets: liveReport.buckets } : {}),
                 }),
               ],
@@ -2175,6 +2202,17 @@ export class SingleFlightTaskQueue {
           };
         }
         const liveReport = this.checkUsage ? await this.checkUsage().catch(() => null) : null;
+        const claudePlanBuckets =
+          claudeUsage.length > 0 && this.checkClaudeLimits
+            ? await this.checkClaudeLimits().catch(() => [])
+            : [];
+        const claudeProjects =
+          !channelProj && claudeUsage.length > 0
+            ? this.store.getClaudeProjectUsageBreakdown({
+                period: rawPeriod as ProjectUsagePeriod,
+                nowMs: this.nowFn(),
+              })
+            : [];
         const periodSuffix = rawPeriod === '24h' ? ' • 24h' : rawPeriod === '7d' ? ' • 7d' : '';
         const title = channelProj
           ? `Project Usage (${channelProj.name}${periodSuffix})`
@@ -2186,6 +2224,8 @@ export class SingleFlightTaskQueue {
               title,
               projectAnalytics: analytics,
               claudeUsage,
+              ...(claudeProjects.length > 0 ? { claudeProjects } : {}),
+              ...(claudePlanBuckets.length > 0 ? { claudePlanBuckets } : {}),
               ...(liveReport?.buckets?.length ? { liveBuckets: liveReport.buckets } : {}),
             }),
           ],
@@ -3060,10 +3100,14 @@ export class SingleFlightTaskQueue {
               ephemeral: true,
             };
           }
+          const health = inspectPersonalMemoryHealth(memoryPath);
           const body = snapshot.entries.map((e) => `- ${e}`).join('\n');
+          const warnLine = health.nearCap
+            ? `\n⚠️ Sắp đầy trần (${health.usedPercent}%). Nên chạy \`/memory action:compact\` hoặc \`/memory action:audit\` để dọn.`
+            : '';
           return {
             content: redactSecrets(
-              `**Personal MEMORY.md** (${snapshot.charCount}/${snapshot.maxChars} chars)\n${body}`,
+              `**Personal MEMORY.md** (${snapshot.charCount}/${snapshot.maxChars} chars • ${health.usedPercent}%)\n${body}${warnLine}`,
             ),
             ephemeral: true,
           };
@@ -3080,8 +3124,12 @@ export class SingleFlightTaskQueue {
             };
           }
           this.onLog('info', 'personal_memory_added', `Added MEMORY.md entry (${added.charCount}/${added.maxChars}) by ${event.userId}.`);
+          const pct = Math.round((added.charCount / added.maxChars) * 1000) / 10;
+          const capWarn = added.nearCap
+            ? `\n⚠️ MEMORY.md đã dùng ${pct}% — cân nhắc \`/memory action:compact\` hoặc \`/memory action:audit\`.`
+            : '';
           return {
-            content: redactSecrets(`Saved to personal MEMORY.md (${added.charCount}/${added.maxChars} chars): \`${added.entry}\``),
+            content: redactSecrets(`Saved to personal MEMORY.md (${added.charCount}/${added.maxChars} chars): \`${added.entry}\`${capWarn}`),
           };
         }
         if (action === 'patch') {
@@ -3104,8 +3152,212 @@ export class SingleFlightTaskQueue {
             content: redactSecrets(`Removed from MEMORY.md (${removed.charCount}/${removed.maxChars} chars): \`${removed.removedEntry}\``),
           };
         }
+        if (action === 'compact') {
+          const compacted = compactPersonalMemory(memoryPath);
+          const health = inspectPersonalMemoryHealth(memoryPath);
+          this.onLog(
+            'info',
+            'personal_memory_compacted',
+            `Compacted MEMORY.md (${compacted.beforeChars}->${compacted.afterChars}, removed=${compacted.removedCount}) by ${event.userId}.`,
+          );
+          const lines: string[] = [];
+          if (!compacted.changed) {
+            lines.push(
+              `**MEMORY.md** đã gọn (${compacted.afterChars}/${compacted.maxChars} chars • ${health.usedPercent}%, ${compacted.remainingCount} mục) — không có mục trùng/dư để gộp.`,
+            );
+          } else {
+            lines.push(
+              `✅ Đã nén **MEMORY.md**: ${compacted.beforeChars} → **${compacted.afterChars}/${compacted.maxChars}** chars (tiết kiệm **${compacted.savedChars}** chars, gỡ **${compacted.removedCount}** mục trùng/dư, còn ${compacted.remainingCount} mục).`,
+            );
+          }
+          if (health.nearCap && health.longestEntries.length > 0) {
+            lines.push('⚠️ Vẫn gần đầy trần — 3 mục dài nhất để cân nhắc rút gọn bằng `/memory action:patch` hoặc `remove`:');
+            for (const item of health.longestEntries.slice(0, 3)) {
+              lines.push(`• #${item.index} (${item.chars} chars): ${item.preview}`);
+            }
+          }
+          return {
+            content: truncate(redactSecrets(lines.join('\n')), 1900),
+            ephemeral: true,
+          };
+        }
+        if (action === 'audit') {
+          const health = inspectPersonalMemoryHealth(memoryPath);
+          const lines: string[] = [
+            `**🧹 Memory Curation Audit**`,
+            `**Personal MEMORY.md:** ${health.charCount}/${health.maxChars} chars (**${health.usedPercent}%**) • ${health.entryCount} mục • ${health.duplicatePairs.length} cặp trùng/dư`,
+          ];
+          if (health.duplicatePairs.length > 0) {
+            lines.push('↳ Có thể gộp ngay bằng `/memory action:compact`.');
+          }
+          if (health.nearCap && health.longestEntries.length > 0) {
+            lines.push('• Mục dài nhất:');
+            for (const item of health.longestEntries.slice(0, 3)) {
+              lines.push(`  - #${item.index} (${item.chars} chars): ${item.preview}`);
+            }
+          }
+
+          if (!this.coreAdapter) {
+            lines.push('', '_Chưa cấu hình Core adapter nên bỏ qua phần kiểm tra bài học `the-core`._');
+          } else {
+            const [syncRes, searchRes] = await Promise.allSettled([
+              this.coreAdapter.syncLearning({ checkOnly: true }),
+              this.coreAdapter.searchMemory('', { limit: 50 }),
+            ]);
+            lines.push('');
+            if (syncRes.status === 'fulfilled') {
+              const s = syncRes.value;
+              const inSync = s.inSync !== false;
+              lines.push(
+                `**Core Lessons:** active=${s.activeCount ?? '?'} • archived=${s.archivedCount ?? 0} • superseded=${s.supersededCount ?? 0} • promoted=${s.promotedCount ?? 0} • verified=${s.verifiedCount ?? '?'}/unverified=${s.unverifiedCount ?? 0} • index=${inSync ? '✅ đồng bộ' : '⚠️ lệch (drift)'}`,
+              );
+              if (!inSync) {
+                lines.push('↳ Chạy `/memory action:sync` để dựng lại chỉ mục FTS5.');
+              }
+            } else {
+              const msg = redactSecrets(syncRes.reason instanceof Error ? syncRes.reason.message : String(syncRes.reason));
+              lines.push(`**Core Sync Check:** ⚠️ lỗi (${msg})`);
+            }
+
+            if (searchRes.status === 'fulfilled') {
+              const hits: CoreMemorySearchHit[] = searchRes.value.hits ?? [];
+              const nowMs = this.nowFn();
+              const fortyFiveDaysMs = 45 * 24 * 60 * 60_000;
+              const activeHits = hits.filter((h) => (h.entry.status ?? 'active') === 'active');
+
+              const archiveCandidates = activeHits.filter((h) => {
+                if (h.entry.locked) return false;
+                if (h.entry.verified === false) return true;
+                const ts = Date.parse(h.entry.updatedAt || h.entry.createdAt || '');
+                const old = Number.isFinite(ts) && nowMs - ts > fortyFiveDaysMs;
+                const lowScore = typeof h.effectiveScore === 'number' && h.effectiveScore < 0.75;
+                return old && (h.entry.reinforceCount ?? 0) === 0 && lowScore;
+              });
+              if (archiveCandidates.length > 0) {
+                lines.push('• Gợi ý `archive` (cũ/chưa verify):');
+                for (const h of archiveCandidates.slice(0, 3)) {
+                  lines.push(`  - \`${h.entry.id}\` — ${h.entry.title.slice(0, 60)} (\`/memory action:archive match:${h.entry.id}\`)`);
+                }
+              }
+
+              const normTitle = (t: string): string =>
+                t.normalize('NFC').toLowerCase().replace(/[^a-z0-9\p{L}]+/gu, ' ').trim();
+              const titleTokens = (t: string): Set<string> =>
+                new Set(normTitle(t).split(/\s+/).filter((tok) => tok.length >= 2));
+              const supersedePairs: Array<{ older: CoreMemorySearchHit; newer: CoreMemorySearchHit }> = [];
+              for (let i = 0; i < activeHits.length; i += 1) {
+                for (let j = i + 1; j < activeHits.length; j += 1) {
+                  const a = activeHits[i]!;
+                  const b = activeHits[j]!;
+                  const exactTitle = normTitle(a.entry.title) !== '' && normTitle(a.entry.title) === normTitle(b.entry.title);
+                  const tagsA = new Set((a.entry.tags ?? []).map((t) => t.toLowerCase()));
+                  const sharedTags = (b.entry.tags ?? []).filter((t) => tagsA.has(t.toLowerCase())).length;
+                  const tokA = titleTokens(a.entry.title);
+                  const tokB = titleTokens(b.entry.title);
+                  let intersect = 0;
+                  for (const tok of tokA) if (tokB.has(tok)) intersect += 1;
+                  const union = tokA.size + tokB.size - intersect;
+                  const jaccard = union > 0 ? intersect / union : 0;
+                  if (exactTitle || (sharedTags >= 2 && jaccard >= 0.5)) {
+                    const tsA = Date.parse(a.entry.updatedAt || a.entry.createdAt || '') || 0;
+                    const tsB = Date.parse(b.entry.updatedAt || b.entry.createdAt || '') || 0;
+                    supersedePairs.push(tsA >= tsB ? { newer: a, older: b } : { newer: b, older: a });
+                  }
+                }
+              }
+              if (supersedePairs.length > 0) {
+                lines.push('• Gợi ý `supersede` (khả năng trùng nội dung):');
+                for (const pair of supersedePairs.slice(0, 3)) {
+                  lines.push(`  - \`${pair.older.entry.id}\` → \`${pair.newer.entry.id}\` (\`/memory action:supersede match:${pair.older.entry.id} text:${pair.newer.entry.id}\`)`);
+                }
+              }
+
+              const tagCounts = new Map<string, number>();
+              for (const h of activeHits) {
+                if (!h.entry.verified) continue;
+                for (const tag of h.entry.tags ?? []) {
+                  const key = tag.trim().toLowerCase();
+                  if (key) tagCounts.set(key, (tagCounts.get(key) ?? 0) + 1);
+                }
+              }
+              const promoTags = [...tagCounts.entries()]
+                .filter(([, count]) => count >= 2)
+                .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+                .slice(0, 3);
+              if (promoTags.length > 0) {
+                lines.push('• Gợi ý `promote` / tạo skill (tag có ≥2 bài học đã verify):');
+                for (const [tag, count] of promoTags) {
+                  lines.push(`  - \`${tag}\` (${count} bài) → \`/skills action:propose target:${tag}\` hoặc \`/memory action:promote\``);
+                }
+              }
+
+              if (archiveCandidates.length === 0 && supersedePairs.length === 0 && promoTags.length === 0) {
+                lines.push('• Không phát hiện bài học cũ, trùng hoặc cần gom skill.');
+              }
+            }
+          }
+
+          return {
+            content: truncate(redactSecrets(lines.join('\n')), 1900),
+            ephemeral: true,
+          };
+        }
+        if (action === 'archive') {
+          if (!match) {
+            return { content: 'Usage: `/memory action:archive match:<core-lesson-id>`', ephemeral: true };
+          }
+          if (!this.coreAdapter) {
+            return { content: 'Core adapter is not configured on this runner.', ephemeral: true };
+          }
+          const res = await this.coreAdapter.archiveLearning(match);
+          this.onLog('info', 'core_learning_archived', `Archived Core lesson ${res.id} by ${event.userId}.`);
+          return {
+            content: redactSecrets(`🗄️ Archived Core lesson \`${res.id}\` (${res.previousStatus ?? 'active'} → \`${res.status}\`).`),
+          };
+        }
+        if (action === 'supersede') {
+          if (!match) {
+            return { content: 'Usage: `/memory action:supersede match:<old-lesson-id> [text:<new-lesson-id>]`', ephemeral: true };
+          }
+          if (!this.coreAdapter) {
+            return { content: 'Core adapter is not configured on this runner.', ephemeral: true };
+          }
+          const res = await this.coreAdapter.supersedeLearning(match, {
+            ...(text.trim() ? { supersededBy: text.trim() } : {}),
+          });
+          this.onLog('info', 'core_learning_superseded', `Superseded Core lesson ${res.id} by ${event.userId}.`);
+          const byNote = res.supersededBy ? ` → replaced by \`${res.supersededBy}\`` : '';
+          return {
+            content: redactSecrets(`🔁 Superseded Core lesson \`${res.id}\` (${res.previousStatus ?? 'active'} → \`${res.status}\`${byNote}).`),
+          };
+        }
+        if (action === 'promote') {
+          if (!match || !text.trim()) {
+            return { content: 'Usage: `/memory action:promote match:<core-lesson-id> text:<skill-slug>`', ephemeral: true };
+          }
+          if (!this.coreAdapter) {
+            return { content: 'Core adapter is not configured on this runner.', ephemeral: true };
+          }
+          const res = await this.coreAdapter.promoteLearning(match, text.trim());
+          this.onLog('info', 'core_learning_promoted', `Promoted Core lesson ${res.id} to skill ${res.promotedSkill ?? text.trim()} by ${event.userId}.`);
+          return {
+            content: redactSecrets(`⬆️ Promoted Core lesson \`${res.id}\` to skill \`${res.promotedSkill ?? text.trim()}\` (\`${res.status}\`).`),
+          };
+        }
+        if (action === 'sync') {
+          if (!this.coreAdapter) {
+            return { content: 'Core adapter is not configured on this runner.', ephemeral: true };
+          }
+          const res = await this.coreAdapter.syncLearning({ checkOnly: false });
+          this.onLog('info', 'core_learning_synced', `Synced Core learning index (rebuilt=${Boolean(res.rebuilt)}) by ${event.userId}.`);
+          return {
+            content: res.alreadyInSync
+              ? `✅ Core FTS5 index already in sync (\`${res.indexedCount ?? res.indexCount ?? 0}\` lessons).`
+              : `✅ Rebuilt Core FTS5 index (\`${res.indexedCount ?? 0}\` indexed, \`${res.skippedFiles?.length ?? 0}\` skipped).`,
+          };
+        }
         return {
-          content: `Invalid /memory action "${action}". Allowed: view, add, patch, remove.`,
+          content: `Invalid /memory action "${action}". Allowed: view, add, patch, remove, compact, audit, archive, supersede, promote, sync.`,
           ephemeral: true,
         };
       } catch (err) {
@@ -4096,8 +4348,9 @@ export class SingleFlightTaskQueue {
               );
             } else {
               for (const candidate of outcome.memoryProposals) {
+                const memPath = this.contextOptions?.personalMemoryPath;
                 try {
-                  const added = addPersonalMemoryEntry(candidate, this.contextOptions?.personalMemoryPath);
+                  const added = addPersonalMemoryEntry(candidate, memPath);
                   if (added.added) {
                     this.onLog(
                       'info',
@@ -4106,6 +4359,42 @@ export class SingleFlightTaskQueue {
                     );
                   }
                 } catch (err) {
+                  if (err instanceof PersonalMemoryError && err.code === 'MEMORY_FULL') {
+                    const compacted = compactPersonalMemory(memPath);
+                    if (compacted.changed) {
+                      this.onLog(
+                        'info',
+                        'personal_memory_auto_compacted',
+                        `Auto-compacted MEMORY.md (${compacted.beforeChars}->${compacted.afterChars}, removed=${compacted.removedCount}) before retrying proposal from ${task.id}.`,
+                      );
+                      try {
+                        const retried = addPersonalMemoryEntry(candidate, memPath);
+                        if (retried.added) {
+                          this.onLog(
+                            'info',
+                            'personal_memory_recorded',
+                            `Recorded personal MEMORY.md entry (${retried.charCount}/${retried.maxChars}) after auto-compact from task ${task.id}.`,
+                          );
+                        }
+                        continue;
+                      } catch (retryErr) {
+                        const retryMsg = redactSecrets(retryErr instanceof Error ? retryErr.message : String(retryErr));
+                        this.onLog(
+                          'warn',
+                          'personal_memory_rejected',
+                          `MEMORY.md still full after auto-compact for task ${task.id}: ${retryMsg} — run /memory action:compact or /memory action:audit.`,
+                        );
+                        continue;
+                      }
+                    }
+                    const fullMsg = redactSecrets(err.message);
+                    this.onLog(
+                      'warn',
+                      'personal_memory_rejected',
+                      `MEMORY.md full for task ${task.id}: ${fullMsg} — run /memory action:compact or /memory action:audit.`,
+                    );
+                    continue;
+                  }
                   const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
                   this.onLog(
                     'warn',

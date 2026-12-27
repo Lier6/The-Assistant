@@ -43,9 +43,9 @@ Thay vì chỉ là công cụ chạy lệnh không trạng thái, bộ đôi **t
 - **Tự cài Node 24 & các CLI đại lý:** Cần Node.js `>=24`, CLI (`agy`, tùy chọn `claude`/`codex`) và tài khoản/API key riêng; khi CLI upstream đổi flag cần chạy smoke check định kỳ.
 - **Tốn công thiết lập ban đầu cho chế độ từ xa:** Cần tạo bot/guild Discord, cấu hình allowlist user ID, harden systemd + file env (và cài thêm agent/token trên từng máy nếu bật Fleet).
 - **Tối ưu cho 1 người / nhóm nhỏ tự vận hành:** Dựa trên SQLite cục bộ và hàng đợi single-flight theo dự án (hỗ trợ giám sát cụm máy cá nhân chỉ-đọc qua `/fleet`) — không hướng tới SaaS đa người thuê hay workflow no-code kéo thả.
-- **Bộ nhớ vẫn cần kỷ luật bảo trì:** Dù `scope` theo project, Dual-Memory và temporal decay đã giảm đáng kể nhiễu xuyên dự án, vẫn cần định kỳ `archive`/`supersede`/`promote` bài học và giữ `MEMORY.md` gọn trong trần 2200 ký tự.
-- **Usage Claude được ghi riêng:** token và chi phí ước tính lấy theo số Claude CLI báo về, không tính vào % quota `agy`.
-- **Chọn bậc tải tự động là heuristic:** **the Core** phân loại bằng regex EN/VI (đã xử lý tiếng Việt dạng NFD và các yêu cầu gỡ lỗi ngắn), nên cách diễn đạt lạ vẫn có thể bị chọn sai; khi quan trọng hãy ép bằng `/tier` hoặc tùy chọn `tier` của `/run`. Cần bản **the Core** có các cải tiến này.
+- **Bộ nhớ vẫn cần kỷ luật bảo trì:** Dù `scope` theo project, Dual-Memory và temporal decay đã giảm đáng kể nhiễu xuyên dự án, vẫn nên định kỳ rà soát — nay có sẵn `/memory action:audit`, `compact` (tự nén khi chạm trần 2200 ký tự), `archive`, `supersede`, `promote` và `sync`.
+- **Usage Claude được ghi riêng:** token, cache hit % và chi phí ước tính lấy theo số Claude CLI báo về, không tính vào % quota `agy`. `/usage` bổ sung tổng hợp 24h ở `scope:limit`, tỷ trọng theo project ở `target:all`, đếm ngược reset (`<t:unix:R>`) và cache TTL 60s.
+- **Chọn bậc tải tự động là heuristic:** **the Core** phân loại bằng regex EN/VI (đã xử lý tiếng Việt dạng NFD và các yêu cầu gỡ lỗi ngắn), còn **the Assistant** bổ sung chuẩn hóa NFC, lớp bảo vệ cấu trúc (stack trace, nhiều file, prompt mơ hồ, lượt sau khi lỗi) và cảnh báo mơ hồ ở `/model action:test`; cách diễn đạt lạ vẫn có thể chọn sai, nên khi quan trọng hãy ép bằng `/tier` hoặc tùy chọn `tier` của `/run`.
 
 ## Kiến trúc 3 lớp
 
@@ -106,7 +106,7 @@ node bin/the-assistant.ts smoke-hitl --timeout 60
 - `/busy <queue|steer>` — chọn cách xử lý tin nhắn mới khi thread đang bận.
 - `/skills [action] [target]` — quản lý Dynamic Skills (`list`, `propose`, `candidates`, `preview`, `approve`, `reject`) qua hàng đợi non-blocking.
 - `/kanban` — xem bảng kanban Embed 5 cột của project hiện tại (ephemeral).
-- `/memory <view|add|patch|remove> [text] [match]` — quản lý ghi chú cá nhân `MEMORY.md` (trần 2200 ký tự, tách riêng với bài học code của **the Core**).
+- `/memory <view|add|patch|remove|compact|audit|archive|supersede|promote|sync> [text] [match]` — quản lý ghi chú cá nhân `MEMORY.md` (trần 2200 ký tự, cảnh báo từ 80%, tự nén khi đầy) và bảo trì bài học code của **the Core** (`audit`, `archive`, `supersede`, `promote`, `sync`).
 - `/recall query [scope] [limit]` — tìm lại hội thoại và tóm tắt task cũ qua SQLite FTS5 cục bộ (ephemeral).
 - `/fleet [action]` — kiểm tra sức khỏe cụm node Tailscale chỉ-đọc (ephemeral).
 - `/new` — reset phiên hội thoại trong thread hiện tại.

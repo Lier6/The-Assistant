@@ -43,9 +43,9 @@ Rather than acting as a stateless command runner, **the Assistant + the Core** f
 - **Bring-your-own Node 24 & CLIs:** Requires Node.js `>=24` plus installed agent CLIs (`agy`, optional `claude`/`codex`) and user subscriptions/API keys; upstream CLI flag changes need periodic smoke checks.
 - **Initial remote setup overhead:** Full remote operation requires creating a Discord bot/guild, setting allowlisted user IDs, hardening a systemd service + env file (and deploying node agents/tokens if enabling Fleet).
 - **Single-operator / small-team focus:** Built around local SQLite and a single-flight queue per project (with read-only `/fleet` health monitoring for personal nodes) — not multi-tenant SaaS or visual no-code workflows.
-- **Memory still benefits from periodic curation:** While `project:<slug>` scoping, Dual-Memory separation, and temporal decay curb cross-project noise, keeping recall sharp still relies on periodic `archive` / `supersede` / `promote` maintenance and keeping personal `MEMORY.md` concise within its 2200-char cap.
-- **Claude usage is reported separately:** tokens and estimated cost come from what the Claude CLI reports and are not part of the `agy` quota percentage.
-- **Automatic tier selection is heuristic:** **the Core** classifies with EN/VI regexes (decomposed NFD Vietnamese and short debugging requests are handled), so unusual phrasing can still pick the wrong tier; force it with `/tier` or the `tier` option of `/run` when it matters. Requires a **the Core** version that includes these improvements.
+- **Memory still benefits from periodic curation:** While `project:<slug>` scoping, Dual-Memory separation, and temporal decay curb cross-project noise, keeping recall sharp still relies on periodic maintenance — now assisted by `/memory action:audit`, `compact` (with auto-compact retry at the 2200-char cap), `archive`, `supersede`, `promote`, and `sync`.
+- **Claude usage is reported separately:** tokens, cache hit %, and estimated cost come from what the Claude CLI reports and are not part of the `agy` quota percentage. `/usage` adds a 24h digest on `scope:limit`, per-project share on `target:all`, live plan reset countdowns (`<t:unix:R>`), and a 60s cache TTL.
+- **Automatic tier selection is heuristic:** **the Core** classifies with EN/VI regexes (decomposed NFD Vietnamese and short debugging requests are handled), and **the Assistant** adds NFC normalization, structural guardrails (stack traces, multi-file refs, ambiguous turns, post-failure bumps), and ambiguity hints in `/model action:test`; unusual phrasing can still pick the wrong tier, so force it with `/tier` or the `tier` option of `/run` when it matters.
 
 ## 3-Layer Architecture
 
@@ -106,7 +106,7 @@ node bin/the-assistant.ts smoke-hitl --timeout 60
 - `/busy <queue|steer>` — choose how new messages behave while a thread is busy.
 - `/skills [action] [target]` — manage Dynamic Skills (`list`, `propose`, `candidates`, `preview`, `approve`, `reject`) via the non-blocking proposal queue.
 - `/kanban` — view the current project's 5-column kanban Embed (ephemeral).
-- `/memory <view|add|patch|remove> [text] [match]` — manage personal `MEMORY.md` notes (max 2200 chars, separate from **the Core** code lessons).
+- `/memory <view|add|patch|remove|compact|audit|archive|supersede|promote|sync> [text] [match]` — manage personal `MEMORY.md` notes (max 2200 chars, 80% warning, auto-compact on cap) and curate **the Core** lessons (`audit`, `archive`, `supersede`, `promote`, `sync`).
 - `/recall query [scope] [limit]` — search past conversations and completed task summaries via local SQLite FTS5 (ephemeral).
 - `/fleet [action]` — inspect read-only Tailscale fleet node health (ephemeral).
 - `/new` — reset conversation sessions in the current thread.

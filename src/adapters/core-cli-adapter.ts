@@ -31,11 +31,81 @@ export interface CoreRouteOptions {
   capabilities?: readonly string[];
   preferredCapabilities?: readonly string[];
   capabilityMode?: 'tier_first' | 'capability_first';
+  minTier?: 'fast' | 'low' | 'medium' | 'high';
+  escalateAmbiguous?: 'fast' | 'low' | 'medium' | 'high';
   dryRun?: boolean;
   provider?: string;
   preferredModel?: string;
   profile?: string;
   nowMs?: number;
+}
+
+export interface CoreMemorySearchEntry {
+  id: string;
+  title: string;
+  tags: string[];
+  importance?: number;
+  verified?: boolean;
+  locked?: boolean;
+  status?: string;
+  scope?: string;
+  reinforceCount?: number;
+  supersededBy?: string;
+  promotedSkill?: string;
+  source?: string;
+  createdAt?: string;
+  updatedAt?: string;
+  content: string;
+}
+
+export interface CoreMemorySearchHit {
+  entry: CoreMemorySearchEntry;
+  score?: number;
+  effectiveScore?: number;
+  filePath?: string;
+}
+
+export interface CoreMemorySearchResponse {
+  ok: true;
+  query: string;
+  strategy: string;
+  hits: CoreMemorySearchHit[];
+}
+
+export interface CoreLearningMutationResponse {
+  id: string;
+  status: string;
+  previousStatus?: string;
+  supersededBy?: string;
+  promotedSkill?: string;
+  filePath?: string;
+  [key: string]: unknown;
+}
+
+export interface CoreLearningSyncResponse {
+  ok: boolean;
+  mode: 'check' | 'sync';
+  inSync?: boolean;
+  alreadyInSync?: boolean;
+  rebuilt?: boolean;
+  markdownCount?: number;
+  activeCount?: number;
+  archivedCount?: number;
+  supersededCount?: number;
+  promotedCount?: number;
+  lockedCount?: number;
+  indexCount?: number;
+  ftsCount?: number;
+  verifiedCount?: number;
+  unverifiedCount?: number;
+  indexedCount?: number;
+  skippedFiles?: string[];
+  missingInIndex?: string[];
+  orphanedInIndex?: string[];
+  staleInIndex?: string[];
+  latestUpdatedAt?: string | null;
+  topTags?: Array<{ tag: string; count: number }>;
+  [key: string]: unknown;
 }
 
 export interface CoreLearningRecordInput {
@@ -333,38 +403,61 @@ export class CoreCliAdapter implements WorkerAdapter {
       typeof configOrOptions === 'string'
         ? { configPath: configOrOptions }
         : (configOrOptions ?? {});
-    const args = [this.coreEntryPath, 'route', 'auto', '--stdin'];
-    if (opts.configPath) args.push('--config', opts.configPath);
-    if (opts.breakerDbPath) args.push('--breaker-db', opts.breakerDbPath);
-    if (opts.provider?.trim()) args.push('--provider', opts.provider.trim());
-    if (opts.preferredModel?.trim()) args.push('--model', opts.preferredModel.trim());
-    if (opts.profile?.trim()) args.push('--profile', opts.profile.trim());
+    const baseArgs = [this.coreEntryPath, 'route', 'auto', '--stdin'];
+    if (opts.configPath) baseArgs.push('--config', opts.configPath);
+    if (opts.breakerDbPath) baseArgs.push('--breaker-db', opts.breakerDbPath);
+    if (opts.provider?.trim()) baseArgs.push('--provider', opts.provider.trim());
+    if (opts.preferredModel?.trim()) baseArgs.push('--model', opts.preferredModel.trim());
+    if (opts.profile?.trim()) baseArgs.push('--profile', opts.profile.trim());
 
     const excluded = this.collectExcludedGroups(opts);
     if (excluded.length > 0) {
-      args.push('--exclude-groups', excluded.join(','));
+      baseArgs.push('--exclude-groups', excluded.join(','));
     }
     const excludedModels = (opts.excludeModels ?? []).map((m) => m.trim()).filter(Boolean);
     if (excludedModels.length > 0) {
-      args.push('--exclude-models', excludedModels.join(','));
+      baseArgs.push('--exclude-models', excludedModels.join(','));
     }
     const capabilities = (opts.capabilities ?? []).map((c) => c.trim()).filter(Boolean);
     if (capabilities.length > 0) {
-      args.push('--capabilities', capabilities.join(','));
+      baseArgs.push('--capabilities', capabilities.join(','));
     }
     const preferredCapabilities = (opts.preferredCapabilities ?? []).map((c) => c.trim()).filter(Boolean);
     if (preferredCapabilities.length > 0) {
-      args.push('--preferred-capabilities', preferredCapabilities.join(','));
+      baseArgs.push('--preferred-capabilities', preferredCapabilities.join(','));
     }
     if (opts.capabilityMode) {
-      args.push('--capability-mode', opts.capabilityMode);
+      baseArgs.push('--capability-mode', opts.capabilityMode);
     }
     if (opts.dryRun === true) {
-      args.push('--dry-run');
+      baseArgs.push('--dry-run');
     }
 
+    const args = [...baseArgs];
+    const hasNewFloorFlags = Boolean(opts.minTier || opts.escalateAmbiguous);
+    if (opts.minTier) {
+      args.push('--min-tier', opts.minTier);
+    }
+    if (opts.escalateAmbiguous) {
+      args.push('--escalate-ambiguous', opts.escalateAmbiguous);
+    }
     args.push('--json');
-    return this.runJsonObject(args, prompt);
+
+    // Normalize decomposed NFD Vietnamese before invoking Core so even older Core binaries classify cleanly.
+    const normalizedPrompt = prompt.normalize('NFC');
+    try {
+      return await this.runJsonObject(args, normalizedPrompt);
+    } catch (err) {
+      if (
+        hasNewFloorFlags &&
+        err instanceof AdapterError &&
+        err.code === 'CLI_FAILED' &&
+        /usage:|unknown|invalid|unrecognized|flag|option/i.test(err.message)
+      ) {
+        return this.runJsonObject([...baseArgs, '--json'], normalizedPrompt);
+      }
+      throw err;
+    }
   }
 
   async routeDecompose(prompt: string): Promise<Record<string, unknown>> {
@@ -416,6 +509,144 @@ export class CoreCliAdapter implements WorkerAdapter {
     if (rootDir) args.push('--root', rootDir);
     args.push('--json');
     return (await this.runJsonObject(args)) as CoreLearningRecordResponse;
+  }
+
+  async searchMemory(
+    query: string,
+    opts: {
+      rootDir?: string;
+      scope?: string;
+      limit?: number;
+      includeArchived?: boolean;
+      includeHistory?: boolean;
+      compact?: boolean;
+      maxChars?: number;
+    } = {},
+  ): Promise<CoreMemorySearchResponse> {
+    const args = [this.coreEntryPath, 'memory', 'search', query];
+    const rootDir = opts.rootDir ?? this.coreRootDir;
+    if (rootDir) args.push('--root', rootDir);
+    if (opts.scope?.trim()) args.push('--scope', opts.scope.trim());
+    if (opts.limit !== undefined) args.push('--limit', String(opts.limit));
+    if (opts.includeArchived) args.push('--include-archived');
+    if (opts.includeHistory) args.push('--include-history');
+    if (opts.compact) args.push('--compact');
+    if (opts.maxChars !== undefined) args.push('--max-chars', String(opts.maxChars));
+    args.push('--json');
+    const payload = await this.runJsonObject(args);
+    if (payload.ok !== true || !Array.isArray(payload.hits)) {
+      throw new AdapterError('INVALID_JSON', 'the-core memory search returned invalid response.');
+    }
+    return payload as unknown as CoreMemorySearchResponse;
+  }
+
+  async archiveLearning(
+    id: string,
+    opts: { rootDir?: string } = {},
+  ): Promise<CoreLearningMutationResponse> {
+    const cleanId = id.trim();
+    if (!cleanId) {
+      throw new AdapterError('INVALID_INPUT', 'CoreCliAdapter.archiveLearning requires lesson id.');
+    }
+    const args = [this.coreEntryPath, 'learning', 'archive'];
+    args.push(cleanId.startsWith('--') ? `--id=${cleanId}` : cleanId);
+    const rootDir = opts.rootDir ?? this.coreRootDir;
+    if (rootDir) args.push('--root', rootDir);
+    args.push('--json');
+    return (await this.runJsonObject(args)) as CoreLearningMutationResponse;
+  }
+
+  async supersedeLearning(
+    id: string,
+    opts: { supersededBy?: string; rootDir?: string } = {},
+  ): Promise<CoreLearningMutationResponse> {
+    const cleanId = id.trim();
+    if (!cleanId) {
+      throw new AdapterError('INVALID_INPUT', 'CoreCliAdapter.supersedeLearning requires lesson id.');
+    }
+    const args = [this.coreEntryPath, 'learning', 'supersede'];
+    args.push(cleanId.startsWith('--') ? `--id=${cleanId}` : cleanId);
+    const replacement = opts.supersededBy?.trim();
+    if (replacement) {
+      args.push(replacement.startsWith('--') ? `--by=${replacement}` : '--by', ...(replacement.startsWith('--') ? [] : [replacement]));
+    }
+    const rootDir = opts.rootDir ?? this.coreRootDir;
+    if (rootDir) args.push('--root', rootDir);
+    args.push('--json');
+    return (await this.runJsonObject(args)) as CoreLearningMutationResponse;
+  }
+
+  async promoteLearning(
+    id: string,
+    skillSlug: string,
+    opts: { rootDir?: string } = {},
+  ): Promise<CoreLearningMutationResponse> {
+    const cleanId = id.trim();
+    const cleanSlug = skillSlug.trim();
+    if (!cleanId || !cleanSlug) {
+      throw new AdapterError('INVALID_INPUT', 'CoreCliAdapter.promoteLearning requires lesson id and skill slug.');
+    }
+    const args = [this.coreEntryPath, 'learning', 'promote'];
+    args.push(cleanId.startsWith('--') ? `--id=${cleanId}` : cleanId);
+    args.push(cleanSlug.startsWith('--') ? `--skill=${cleanSlug}` : '--skill', ...(cleanSlug.startsWith('--') ? [] : [cleanSlug]));
+    const rootDir = opts.rootDir ?? this.coreRootDir;
+    if (rootDir) args.push('--root', rootDir);
+    args.push('--json');
+    return (await this.runJsonObject(args)) as CoreLearningMutationResponse;
+  }
+
+  async syncLearning(
+    opts: { checkOnly?: boolean; rootDir?: string } = {},
+  ): Promise<CoreLearningSyncResponse> {
+    const args = [this.coreEntryPath, 'learning', 'sync'];
+    if (opts.checkOnly) args.push('--check');
+    const rootDir = opts.rootDir ?? this.coreRootDir;
+    if (rootDir) args.push('--root', rootDir);
+    args.push('--json');
+
+    const result = await this.runner.run(this.bin, args, {
+      timeoutMs: this.timeoutMs,
+      cwd: this.coreRootDir,
+      env: buildSanitizedSubprocessEnv(process.env, ['THE_CORE_SKILL_ALLOWED_DIRS', 'GITHUB_TOKEN']),
+    });
+
+    // `learning sync --check --json` exits with code 1 when inSync === false while emitting valid JSON.
+    const allowDriftExit = opts.checkOnly === true && result.exitCode === 1;
+    if (result.exitCode !== 0 && !allowDriftExit) {
+      const detail = redactSecrets((result.stderr || result.stdout || '').trim().slice(0, 400));
+      throw new AdapterError(
+        'CLI_FAILED',
+        `the-core exited with code ${result.exitCode}${detail ? `: ${detail}` : ''}`,
+        result.exitCode,
+      );
+    }
+
+    const raw = result.stdout.trim();
+    if (!raw) {
+      throw new AdapterError('INVALID_JSON', 'the-core learning sync returned empty stdout.');
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      const detail = redactSecrets((result.stderr || raw).slice(0, 400));
+      if (allowDriftExit) {
+        throw new AdapterError('CLI_FAILED', `the-core learning sync --check failed: ${detail}`, result.exitCode);
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new AdapterError('INVALID_JSON', `Failed to parse the-core JSON output: ${msg}`);
+    }
+
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new AdapterError('INVALID_JSON', 'the-core learning sync output must be an object.');
+    }
+    const obj = parsed as Record<string, unknown>;
+    if (allowDriftExit && typeof obj.inSync !== 'boolean') {
+      const detail = redactSecrets((result.stderr || raw).slice(0, 400));
+      throw new AdapterError('CLI_FAILED', `the-core learning sync --check exited 1 without inSync boolean: ${detail}`, result.exitCode);
+    }
+    return obj as CoreLearningSyncResponse;
   }
 
   async proposeSkillCandidates(

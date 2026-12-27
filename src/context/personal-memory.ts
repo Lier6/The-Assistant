@@ -5,6 +5,7 @@ import path from 'node:path';
 import { containsSecretMaterial, redactSecrets } from '../policy/redact.ts';
 
 export const MAX_PERSONAL_MEMORY_CHARS = 2200;
+export const MEMORY_NEAR_CAP_RATIO = 0.8;
 
 const PERSONAL_MEMORY_HEADER = '# MEMORY';
 const SENSITIVE_NAME_RE =
@@ -80,6 +81,41 @@ export interface AddPersonalMemoryEntryResult {
   path: string;
   charCount: number;
   maxChars: number;
+  nearCap: boolean;
+}
+
+export interface PersonalMemoryHealthEntry {
+  index: number;
+  chars: number;
+  preview: string;
+}
+
+export interface PersonalMemoryDuplicatePair {
+  kept: string;
+  redundant: string;
+}
+
+export interface PersonalMemoryHealth {
+  path: string;
+  charCount: number;
+  maxChars: number;
+  usedPercent: number;
+  nearCap: boolean;
+  entryCount: number;
+  longestEntries: PersonalMemoryHealthEntry[];
+  duplicatePairs: PersonalMemoryDuplicatePair[];
+}
+
+export interface CompactPersonalMemoryResult {
+  changed: boolean;
+  path: string;
+  beforeChars: number;
+  afterChars: number;
+  savedChars: number;
+  removedCount: number;
+  removedEntries: string[];
+  remainingCount: number;
+  maxChars: number;
 }
 
 export interface MutatePersonalMemoryEntryResult {
@@ -99,6 +135,26 @@ function expandHome(raw: string, homeDir: string): string {
     return path.join(homeDir, trimmed.slice(2));
   }
   return trimmed;
+}
+
+function normalizeForSimilarity(entry: string): string {
+  return entry
+    .normalize('NFC')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/[\s.,;:!?]+$/g, '');
+}
+
+function isRedundantPair(longerNorm: string, shorterNorm: string): boolean {
+  if (!longerNorm || !shorterNorm) return false;
+  if (longerNorm === shorterNorm) return true;
+  return shorterNorm.length >= 20 && longerNorm.includes(shorterNorm);
+}
+
+function clipPreview(text: string, max = 90): string {
+  const clean = text.trim();
+  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
 }
 
 function formatMemoryDocument(entries: readonly string[]): string {
@@ -205,6 +261,132 @@ export function loadPersonalMemory(
   }
 }
 
+export function inspectPersonalMemoryHealth(
+  memoryPath?: string,
+  opts: PersonalMemoryPathOptions = {},
+): PersonalMemoryHealth {
+  const resolved = resolvePersonalMemoryPath(memoryPath, opts);
+  const exists = fs.existsSync(resolved);
+  const raw = exists ? fs.readFileSync(resolved, 'utf8') : '';
+  const entries = exists ? parseMemoryEntries(raw) : [];
+  const content = raw.trim();
+  const charCount = content.length;
+  const usedPercent = Math.round((charCount / MAX_PERSONAL_MEMORY_CHARS) * 1000) / 10;
+  const nearCap = charCount / MAX_PERSONAL_MEMORY_CHARS >= MEMORY_NEAR_CAP_RATIO;
+
+  const longestEntries = entries
+    .map((entry, idx) => ({ index: idx + 1, chars: entry.length, preview: clipPreview(entry, 90) }))
+    .sort((a, b) => b.chars - a.chars || a.index - b.index)
+    .slice(0, 5);
+
+  const duplicatePairs: PersonalMemoryDuplicatePair[] = [];
+  const normalized = entries.map((e) => normalizeForSimilarity(e));
+  for (let i = 0; i < entries.length; i += 1) {
+    for (let j = i + 1; j < entries.length; j += 1) {
+      const a = normalized[i]!;
+      const b = normalized[j]!;
+      if (a === b) {
+        duplicatePairs.push({ kept: entries[i]!, redundant: entries[j]! });
+      } else if (a.length >= b.length && isRedundantPair(a, b)) {
+        duplicatePairs.push({ kept: entries[i]!, redundant: entries[j]! });
+      } else if (b.length > a.length && isRedundantPair(b, a)) {
+        duplicatePairs.push({ kept: entries[j]!, redundant: entries[i]! });
+      }
+    }
+  }
+
+  return {
+    path: resolved,
+    charCount,
+    maxChars: MAX_PERSONAL_MEMORY_CHARS,
+    usedPercent,
+    nearCap,
+    entryCount: entries.length,
+    longestEntries,
+    duplicatePairs,
+  };
+}
+
+export function compactPersonalMemory(
+  memoryPath?: string,
+  opts: PersonalMemoryPathOptions = {},
+): CompactPersonalMemoryResult {
+  const resolved = resolvePersonalMemoryPath(memoryPath, opts);
+  if (!fs.existsSync(resolved)) {
+    return {
+      changed: false,
+      path: resolved,
+      beforeChars: 0,
+      afterChars: 0,
+      savedChars: 0,
+      removedCount: 0,
+      removedEntries: [],
+      remainingCount: 0,
+      maxChars: MAX_PERSONAL_MEMORY_CHARS,
+    };
+  }
+  const raw = fs.readFileSync(resolved, 'utf8');
+  const beforeChars = raw.trim().length;
+  const rawEntries = parseMemoryEntries(raw);
+  if (rawEntries.length === 0) {
+    return {
+      changed: false,
+      path: resolved,
+      beforeChars,
+      afterChars: beforeChars,
+      savedChars: 0,
+      removedCount: 0,
+      removedEntries: [],
+      remainingCount: 0,
+      maxChars: MAX_PERSONAL_MEMORY_CHARS,
+    };
+  }
+
+  const cleanedEntries = rawEntries.map((entry) => entry.replace(/\s+/g, ' ').trim());
+  const norms = cleanedEntries.map((entry) => normalizeForSimilarity(entry));
+  const dropIndices = new Set<number>();
+  const removedEntries: string[] = [];
+
+  for (let i = 0; i < cleanedEntries.length; i += 1) {
+    if (dropIndices.has(i)) continue;
+    for (let j = i + 1; j < cleanedEntries.length; j += 1) {
+      if (dropIndices.has(j)) continue;
+      const a = norms[i]!;
+      const b = norms[j]!;
+      if (a === b) {
+        dropIndices.add(j);
+        removedEntries.push(cleanedEntries[j]!);
+      } else if (a.length > b.length && isRedundantPair(a, b)) {
+        dropIndices.add(j);
+        removedEntries.push(cleanedEntries[j]!);
+      } else if (b.length > a.length && isRedundantPair(b, a)) {
+        dropIndices.add(i);
+        removedEntries.push(cleanedEntries[i]!);
+        break;
+      }
+    }
+  }
+
+  const keptEntries = cleanedEntries.filter((_, idx) => !dropIndices.has(idx));
+  const nextDoc = formatMemoryDocument(keptEntries);
+  const afterChars = nextDoc.trim().length;
+  const changed = nextDoc !== raw && (removedEntries.length > 0 || nextDoc.trim() !== raw.trim());
+  if (changed) {
+    writeFileAtomic(resolved, nextDoc);
+  }
+  return {
+    changed,
+    path: resolved,
+    beforeChars,
+    afterChars,
+    savedChars: Math.max(0, beforeChars - afterChars),
+    removedCount: removedEntries.length,
+    removedEntries,
+    remainingCount: keptEntries.length,
+    maxChars: MAX_PERSONAL_MEMORY_CHARS,
+  };
+}
+
 export function addPersonalMemoryEntry(
   rawText: string,
   memoryPath?: string,
@@ -216,7 +398,8 @@ export function addPersonalMemoryEntry(
     ? parseMemoryEntries(fs.readFileSync(resolved, 'utf8'))
     : [];
   const existingDoc = formatMemoryDocument(existingEntries).trim();
-  const duplicate = existingEntries.some((item) => item.toLowerCase() === entry.toLowerCase());
+  const entryNorm = normalizeForSimilarity(entry);
+  const duplicate = existingEntries.some((item) => normalizeForSimilarity(item) === entryNorm);
   if (duplicate) {
     return {
       added: false,
@@ -225,6 +408,7 @@ export function addPersonalMemoryEntry(
       path: resolved,
       charCount: existingDoc.length,
       maxChars: MAX_PERSONAL_MEMORY_CHARS,
+      nearCap: existingDoc.length / MAX_PERSONAL_MEMORY_CHARS >= MEMORY_NEAR_CAP_RATIO,
     };
   }
   const nextEntries = [...existingEntries, entry];
@@ -233,7 +417,7 @@ export function addPersonalMemoryEntry(
   if (nextCharCount > MAX_PERSONAL_MEMORY_CHARS) {
     throw new PersonalMemoryError(
       'MEMORY_FULL',
-      `MEMORY.md is full (${existingDoc.length}/${MAX_PERSONAL_MEMORY_CHARS} chars; adding this entry would reach ${nextCharCount}). Use /memory action:remove or /memory action:patch to make room.`,
+      `MEMORY.md is full (${existingDoc.length}/${MAX_PERSONAL_MEMORY_CHARS} chars; adding this entry would reach ${nextCharCount}). Use /memory action:compact, /memory action:remove, or /memory action:patch to make room.`,
       {
         currentChars: existingDoc.length,
         attemptedChars: nextCharCount,
@@ -249,6 +433,7 @@ export function addPersonalMemoryEntry(
     path: resolved,
     charCount: nextCharCount,
     maxChars: MAX_PERSONAL_MEMORY_CHARS,
+    nearCap: nextCharCount / MAX_PERSONAL_MEMORY_CHARS >= MEMORY_NEAR_CAP_RATIO,
   };
 }
 

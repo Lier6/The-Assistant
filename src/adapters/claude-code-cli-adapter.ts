@@ -173,8 +173,159 @@ export interface ClaudePlanLimitBucket {
   resetAtMs: number | null;
 }
 
+const CLAUDE_PLAN_LIMIT_CACHE_TTL_MS = 60_000;
+
+const MONTH_INDEX_MAP: Readonly<Record<string, number>> = {
+  jan: 1,
+  feb: 2,
+  mar: 3,
+  apr: 4,
+  may: 5,
+  jun: 6,
+  jul: 7,
+  aug: 8,
+  sep: 9,
+  oct: 10,
+  nov: 11,
+  dec: 12,
+};
+
+function getTimeZoneParts(epochMs: number, timeZone: string): {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+} | null {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year: 'numeric',
+      month: 'numeric',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: 'numeric',
+      second: 'numeric',
+      hourCycle: 'h23',
+    }).formatToParts(new Date(epochMs));
+    const num = (type: string): number => Number(parts.find((p) => p.type === type)?.value ?? NaN);
+    const year = num('year');
+    const month = num('month');
+    const day = num('day');
+    const hour = num('hour');
+    const minute = num('minute');
+    const second = num('second');
+    if ([year, month, day, hour, minute, second].some((v) => !Number.isFinite(v))) {
+      return null;
+    }
+    return { year, month, day, hour, minute, second };
+  } catch {
+    return null;
+  }
+}
+
+function zonedWallTimeToUtcMs(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  timeZone: string,
+): number | null {
+  const guessUtc = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+  if (!Number.isFinite(guessUtc)) return null;
+  const local = getTimeZoneParts(guessUtc, timeZone);
+  if (!local) return null;
+  const localAsUtc = Date.UTC(local.year, local.month - 1, local.day, local.hour, local.minute, local.second, 0);
+  const offsetMs = localAsUtc - guessUtc;
+  let adjusted = guessUtc - offsetMs;
+  const verify = getTimeZoneParts(adjusted, timeZone);
+  if (verify) {
+    const verifyAsUtc = Date.UTC(verify.year, verify.month - 1, verify.day, verify.hour, verify.minute, verify.second, 0);
+    const verifyOffsetMs = verifyAsUtc - adjusted;
+    if (verifyOffsetMs !== offsetMs) {
+      adjusted = guessUtc - verifyOffsetMs;
+    }
+  }
+  return Number.isFinite(adjusted) ? adjusted : null;
+}
+
+function to24Hour(hourRaw: number, meridiem?: string): number | null {
+  if (!Number.isInteger(hourRaw)) return null;
+  if (!meridiem) return hourRaw >= 0 && hourRaw <= 23 ? hourRaw : null;
+  if (hourRaw < 1 || hourRaw > 12) return null;
+  const m = meridiem.toLowerCase();
+  if (m === 'am') return hourRaw === 12 ? 0 : hourRaw;
+  if (m === 'pm') return hourRaw === 12 ? 12 : hourRaw + 12;
+  return null;
+}
+
+/**
+ * Parses Claude CLI `/usage` reset hints (relative like "in 3h 42m" or absolute like
+ * "Dec 27, 3:40am (Asia/Ho_Chi_Minh)" / "Dec 30, 8pm (Asia/Ho_Chi_Minh)" / "3:40am (UTC)")
+ * into an epoch millisecond timestamp. Returns null on unrecognized input or invalid timezone.
+ */
+export function parseClaudeResetHintToMs(hint: string | null, nowMs = Date.now()): number | null {
+  if (!hint) return null;
+  const trimmed = hint.trim();
+  if (!trimmed) return null;
+
+  // Relative format: "in 3h 42m", "in 45m", "in 2d 1h"
+  const relMatch = /^in\s+(?:(\d+)\s*d)?\s*(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?$/i.exec(trimmed);
+  if (relMatch && (relMatch[1] || relMatch[2] || relMatch[3])) {
+    const days = Number(relMatch[1] ?? 0);
+    const hours = Number(relMatch[2] ?? 0);
+    const minutes = Number(relMatch[3] ?? 0);
+    const totalMs = (((days * 24) + hours) * 60 + minutes) * 60_000;
+    return totalMs > 0 ? nowMs + totalMs : null;
+  }
+
+  // Absolute date + time: "Dec 27, 3:40am (Asia/Ho_Chi_Minh)" or "Dec 30, 8pm (UTC)"
+  const absMatch = /^([A-Za-z]{3})[a-z]*\s+(\d{1,2}),?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*(?:\(([^)]+)\))?$/i.exec(trimmed);
+  if (absMatch) {
+    const month = MONTH_INDEX_MAP[absMatch[1]!.toLowerCase()];
+    const day = Number(absMatch[2]);
+    const hour = to24Hour(Number(absMatch[3]), absMatch[5]);
+    const minute = absMatch[4] ? Number(absMatch[4]) : 0;
+    const tz = absMatch[6]?.trim() || 'UTC';
+    if (!month || day < 1 || day > 31 || hour === null || minute < 0 || minute > 59) return null;
+    const nowParts = getTimeZoneParts(nowMs, tz);
+    if (!nowParts) return null;
+    let ts = zonedWallTimeToUtcMs(nowParts.year, month, day, hour, minute, tz);
+    if (ts === null) return null;
+    const halfYearMs = 180 * 24 * 60 * 60_000;
+    if (ts < nowMs - halfYearMs) {
+      ts = zonedWallTimeToUtcMs(nowParts.year + 1, month, day, hour, minute, tz);
+    }
+    return ts;
+  }
+
+  // Time-only format: "3:40am (Asia/Ho_Chi_Minh)" or "20:00 (UTC)"
+  const timeMatch = /^(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*(?:\(([^)]+)\))?$/i.exec(trimmed);
+  if (timeMatch && (timeMatch[2] !== undefined || timeMatch[3] !== undefined)) {
+    const hour = to24Hour(Number(timeMatch[1]), timeMatch[3]);
+    const minute = timeMatch[2] ? Number(timeMatch[2]) : 0;
+    const tz = timeMatch[4]?.trim() || 'UTC';
+    if (hour === null || minute < 0 || minute > 59) return null;
+    const nowParts = getTimeZoneParts(nowMs, tz);
+    if (!nowParts) return null;
+    let ts = zonedWallTimeToUtcMs(nowParts.year, nowParts.month, nowParts.day, hour, minute, tz);
+    if (ts === null) return null;
+    if (ts < nowMs - 60_000) {
+      const nextDayParts = getTimeZoneParts(nowMs + 24 * 60 * 60_000, tz);
+      if (nextDayParts) {
+        ts = zonedWallTimeToUtcMs(nextDayParts.year, nextDayParts.month, nextDayParts.day, hour, minute, tz);
+      }
+    }
+    return ts;
+  }
+
+  return null;
+}
+
 /** Parses the "Current session/week: N% used · resets ..." lines of `claude -p /usage`. */
-export function parseClaudePlanLimits(text: string): ClaudePlanLimitBucket[] {
+export function parseClaudePlanLimits(text: string, nowMs = Date.now()): ClaudePlanLimitBucket[] {
   const buckets: ClaudePlanLimitBucket[] = [];
   for (const line of text.split(/\r?\n/)) {
     const match = /^\s*Current (session|week)(?: \(([^)]+)\))?:\s*(\d+(?:\.\d+)?)% used(.*)$/i.exec(line);
@@ -182,12 +333,13 @@ export function parseClaudePlanLimits(text: string): ClaudePlanLimitBucket[] {
     const [, kind, scope, percent, rest] = match;
     const usedPercent = Math.min(100, Number(percent));
     const window = kind!.toLowerCase() === 'session' ? '5h' : 'tuần';
+    const resetHint = /\bresets\s+(.+)$/i.exec(rest!)?.[1]?.trim() ?? null;
     buckets.push({
       bucket: `Claude ${window}${scope ? ` (${scope})` : ''}`,
       remainingPercent: 100 - usedPercent,
       usedPercent,
-      resetHint: /\bresets\s+(.+)$/i.exec(rest!)?.[1]?.trim() ?? null,
-      resetAtMs: null,
+      resetHint,
+      resetAtMs: parseClaudeResetHintToMs(resetHint, nowMs),
     });
   }
   return buckets;
@@ -270,6 +422,7 @@ export class ClaudeCodeCliAdapter implements WorkerAdapter {
   private readonly runner: CommandRunner;
   private readonly timeoutMs: number;
   private readonly env?: NodeJS.ProcessEnv;
+  private planLimitsCache: { buckets: ClaudePlanLimitBucket[]; cachedAtMs: number } | null = null;
 
   constructor(options: ClaudeCodeCliAdapterOptions = {}) {
     this.enabled = options.enabled === true;
@@ -287,8 +440,18 @@ export class ClaudeCodeCliAdapter implements WorkerAdapter {
    * Read-only subscription limit check. `/usage` is a local CLI command (no model turn, no tokens).
    * Deliberately not named `inspectUsage`: the engine treats that as agy-style quota tracking.
    */
-  async inspectPlanLimits(): Promise<ClaudePlanLimitBucket[]> {
+  async inspectPlanLimits(opts: { forceRefresh?: boolean; cacheTtlMs?: number } = {}): Promise<ClaudePlanLimitBucket[]> {
     if (!this.enabled) return [];
+    const nowMs = this.nowFn();
+    const ttlMs = opts.cacheTtlMs ?? CLAUDE_PLAN_LIMIT_CACHE_TTL_MS;
+    if (
+      opts.forceRefresh !== true &&
+      this.planLimitsCache &&
+      ttlMs > 0 &&
+      nowMs - this.planLimitsCache.cachedAtMs < ttlMs
+    ) {
+      return this.planLimitsCache.buckets.map((b) => ({ ...b }));
+    }
     const res = await this.runner.run(
       this.bin,
       ['-p', '/usage', '--output-format', 'json', '--no-session-persistence'],
@@ -305,7 +468,7 @@ export class ClaudeCodeCliAdapter implements WorkerAdapter {
     } catch {
       // handled below: no parsable limit lines
     }
-    const buckets = res.exitCode === 0 ? parseClaudePlanLimits(text) : [];
+    const buckets = res.exitCode === 0 ? parseClaudePlanLimits(text, this.nowFn()) : [];
     if (buckets.length === 0) {
       const detail = (res.stderr.trim() || text.trim() || res.stdout.trim()).slice(0, 200);
       throw new AdapterError(
@@ -314,7 +477,8 @@ export class ClaudeCodeCliAdapter implements WorkerAdapter {
         res.exitCode,
       );
     }
-    return buckets;
+    this.planLimitsCache = { buckets, cachedAtMs: this.nowFn() };
+    return buckets.map((b) => ({ ...b }));
   }
 
   async execute(task: WorkerTaskInput): Promise<WorkerExecutionResult> {

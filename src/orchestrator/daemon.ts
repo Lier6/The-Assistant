@@ -280,7 +280,7 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
     ...(options.discordConfig.guildId ? { guildId: options.discordConfig.guildId } : {}),
     onHitlApprovedLessons: (runId) => orchestrator.recordHitlApprovedLessons(runId),
     checkUsage: (opts) => usageInspectorAdapter.inspectUsage(opts),
-    ...(claudeLimitAdapter ? { checkClaudeLimits: () => claudeLimitAdapter.inspectPlanLimits() } : {}),
+    ...(claudeLimitAdapter ? { checkClaudeLimits: (opts?: { forceRefresh?: boolean }) => claudeLimitAdapter.inspectPlanLimits(opts) } : {}),
     attachmentsDir: path.join(path.dirname(path.resolve(options.dbPath)), 'attachments'),
     ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
     progressEditThrottleMs: options.progressEditThrottleMs,

@@ -107,6 +107,18 @@ export interface ClaudeUsageSummaryRow {
   costUsd: number | null;
 }
 
+export interface ClaudeProjectUsageRow {
+  projectId: string;
+  projectName: string;
+  calls: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  costUsd: number | null;
+  sharePercent: number;
+}
+
 export interface ProjectUsageAnalytics {
   period: ProjectUsagePeriod;
   focusedProjectId: string | null;
@@ -3593,6 +3605,51 @@ export class AssistantStore {
       )
       .all(...params) as unknown as ClaudeUsageSummaryRow[];
     return rows.map((row) => ({ ...row }));
+  }
+
+  /** Claude usage aggregated by project (including unbound rows so nothing is hidden). */
+  getClaudeProjectUsageBreakdown(options: {
+    period?: ProjectUsagePeriod;
+    nowMs?: number;
+  } = {}): ClaudeProjectUsageRow[] {
+    const where: string[] = [];
+    const params: string[] = [];
+    if (options.period === '24h' || options.period === '7d') {
+      const spanMs = (options.period === '24h' ? 24 : 7 * 24) * 60 * 60_000;
+      where.push('e.recorded_at >= ?');
+      params.push(new Date((options.nowMs ?? Date.now()) - spanMs).toISOString());
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT e.project_id AS projectId,
+                COALESCE(p.name, CASE WHEN e.project_id = '' THEN '(unbound)' ELSE e.project_id END) AS projectName,
+                COUNT(*) AS calls,
+                SUM(e.input_tokens) AS inputTokens,
+                SUM(e.output_tokens) AS outputTokens,
+                SUM(e.cache_read_tokens) AS cacheReadTokens,
+                SUM(e.cache_creation_tokens) AS cacheCreationTokens,
+                SUM(e.cost_usd) AS costUsd
+           FROM claude_usage_events e
+           LEFT JOIN projects p ON p.id = e.project_id
+          ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''}
+          GROUP BY e.project_id
+          ORDER BY COALESCE(SUM(e.cost_usd), 0) DESC, SUM(e.output_tokens) DESC, projectName ASC`,
+      )
+      .all(...params) as unknown as Array<Omit<ClaudeProjectUsageRow, 'sharePercent'>>;
+
+    const totalCost = rows.reduce((sum, r) => sum + (typeof r.costUsd === 'number' && Number.isFinite(r.costUsd) ? r.costUsd : 0), 0);
+    const totalTokens = rows.reduce((sum, r) => sum + (r.inputTokens || 0) + (r.outputTokens || 0), 0);
+    return rows.map((row) => {
+      const share = totalCost > 0
+        ? ((row.costUsd ?? 0) / totalCost) * 100
+        : totalTokens > 0
+          ? (((row.inputTokens || 0) + (row.outputTokens || 0)) / totalTokens) * 100
+          : 0;
+      return {
+        ...row,
+        sharePercent: Math.round(share * 10) / 10,
+      };
+    });
   }
 
   recordRunUsageEvent(

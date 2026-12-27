@@ -6,6 +6,7 @@ export {
   VALID_ROUTING_CAPABILITY_MODES,
   type AssistantStoreOptions,
   type BusyInputMode,
+  type ClaudeProjectUsageRow,
   type CooldownReason,
   type CreateKanbanTaskInput,
   type CreateProposalInput,

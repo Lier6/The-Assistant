@@ -1,5 +1,5 @@
 import { redactSecrets } from '../policy/redact.ts';
-import type { ClaudeUsageSummaryRow, ProjectUsageAnalytics, ThreadUsageAnalytics } from '../store/sqlite-store.ts';
+import type { ClaudeProjectUsageRow, ClaudeUsageSummaryRow, ProjectUsageAnalytics, ThreadUsageAnalytics } from '../store/sqlite-store.ts';
 import {
   SKILL_RECOMMENDATION_BUTTON_LABELS_VI,
   type AiSkillImpactReview,
@@ -1501,6 +1501,17 @@ function appendWorktreeEmbedFields(
   );
 }
 
+function formatClaudeCacheHitRate(u: {
+  inputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+}): string {
+  const denom = u.inputTokens + u.cacheReadTokens + u.cacheCreationTokens;
+  if (u.cacheReadTokens <= 0 || denom <= 0) return '';
+  const pct = Math.round((u.cacheReadTokens / denom) * 100);
+  return ` • cache hit ${pct}%`;
+}
+
 function formatClaudeTokens(u: {
   inputTokens: number;
   outputTokens: number;
@@ -1510,7 +1521,43 @@ function formatClaudeTokens(u: {
 }): string {
   const k = (n: number): string => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
   const cost = u.costUsd === null ? '' : ` • ~$${u.costUsd.toFixed(4)}`;
-  return `in ${k(u.inputTokens)} / out ${k(u.outputTokens)} • cache đọc ${k(u.cacheReadTokens)} / ghi ${k(u.cacheCreationTokens)}${cost}`;
+  return `in ${k(u.inputTokens)} / out ${k(u.outputTokens)} • cache đọc ${k(u.cacheReadTokens)} / ghi ${k(u.cacheCreationTokens)}${formatClaudeCacheHitRate(u)}${cost}`;
+}
+
+function summarizeClaudeRows(rows: readonly ClaudeUsageSummaryRow[]): {
+  calls: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  costUsd: number | null;
+} {
+  let calls = 0;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cacheReadTokens = 0;
+  let cacheCreationTokens = 0;
+  let costSum = 0;
+  let hasCost = false;
+  for (const row of rows) {
+    calls += row.calls;
+    inputTokens += row.inputTokens;
+    outputTokens += row.outputTokens;
+    cacheReadTokens += row.cacheReadTokens;
+    cacheCreationTokens += row.cacheCreationTokens;
+    if (typeof row.costUsd === 'number' && Number.isFinite(row.costUsd)) {
+      costSum += row.costUsd;
+      hasCost = true;
+    }
+  }
+  return {
+    calls,
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheCreationTokens,
+    costUsd: hasCost ? costSum : null,
+  };
 }
 
 function appendRunUsageField(
@@ -1905,7 +1952,7 @@ export function buildHelpEmbed(topic?: string, brandLabel = 'the Assistant'): Re
           name: 'Hồ sơ & Ghi chú cá nhân (Cục bộ)',
           value: [
             '• `/remember note:...` & `/user` (mặc định `view`) — Hồ sơ `USER.md`; xem chờ duyệt bằng `/user action:proposals`.',
-            '• `/memory` (mặc định `view`, hỗ trợ `add|patch|remove`) — Sổ tay `MEMORY.md` cá nhân.',
+            '• `/memory` (mặc định `view`, hỗ trợ `add|patch|remove|compact|audit|archive|supersede|promote|sync`) — Sổ tay `MEMORY.md` cá nhân & bảo trì bài học Core.',
             '• `/recall query:... [scope]` — Tìm kiếm toàn văn FTS5 lịch sử phiên & kết quả cũ.',
           ].join('\n'),
         },
@@ -2003,6 +2050,15 @@ export function buildUsageQuotaEmbed(input: {
   projectAnalytics?: ProjectUsageAnalytics;
   threadAnalytics?: ThreadUsageAnalytics;
   claudeUsage?: readonly ClaudeUsageSummaryRow[];
+  claudeProjects?: readonly ClaudeProjectUsageRow[];
+  claudePlanBuckets?: ReadonlyArray<{
+    bucket: string;
+    remainingPercent: number;
+    usedPercent: number;
+    resetHint: string | null;
+    resetAtMs: number | null;
+  }>;
+  claudeRecentDigest?: readonly ClaudeUsageSummaryRow[];
 }): Record<string, unknown> {
   const fields: DiscordEmbedField[] = [];
   let minRemaining = 100;
@@ -2218,20 +2274,62 @@ export function buildUsageQuotaEmbed(input: {
     });
   }
 
-  if (input.claudeUsage && input.claudeUsage.length > 0) {
-    // Keep the Claude field even when the agy fields already fill the embed.
+  if (input.claudeRecentDigest && input.claudeRecentDigest.length > 0 && input.buckets && input.buckets.length > 0) {
+    const digest = summarizeClaudeRows(input.claudeRecentDigest);
     fields.splice(24);
     fields.push({
-      name: '🟣 Claude CLI (token / chi phí, không tính vào % limit agy)',
+      name: '🟣 Claude CLI (24h — token & chi phí ước tính)',
       value: truncate(
         redactSecrets(
-          input.claudeUsage
-            .slice(0, 8)
-            .map((row) => `• \`${row.model}\` — **${row.calls}** lượt gọi • ${formatClaudeTokens(row)}`)
-            .join('\n'),
+          `**${digest.calls}** lượt gọi • ${formatClaudeTokens(digest)}\n_Ước tính từ số Claude CLI báo về, tách riêng khỏi % hạn mức gói._`,
         ),
         1000,
       ),
+      inline: false,
+    });
+  }
+
+  if (input.claudeProjects && input.claudeProjects.length > 0) {
+    fields.splice(23);
+    const projectLines = input.claudeProjects.slice(0, 8).map(
+      (row) =>
+        `• **${row.projectName}** — \`${renderQuotaBar(row.sharePercent, 8)}\` **${row.sharePercent.toFixed(1)}%** (${row.calls} lượt • ${formatClaudeTokens(row)})`,
+    );
+    if (input.claudeProjects.length > 8) {
+      projectLines.push(`_... +${input.claudeProjects.length - 8} project khác_`);
+    }
+    fields.push({
+      name: '🏆 Claude CLI theo Project',
+      value: truncate(redactSecrets(projectLines.join('\n')), 1000),
+      inline: false,
+    });
+  }
+
+  if (input.claudeUsage && input.claudeUsage.length > 0) {
+    // Keep the Claude field even when the agy fields already fill the embed.
+    fields.splice(24);
+    const lines: string[] = [];
+    if (input.claudeUsage.length >= 2) {
+      const total = summarizeClaudeRows(input.claudeUsage);
+      lines.push(`**Tổng:** **${total.calls}** lượt gọi • ${formatClaudeTokens(total)}`);
+    }
+    for (const row of input.claudeUsage.slice(0, 8)) {
+      lines.push(`• \`${row.model}\` — **${row.calls}** lượt gọi • ${formatClaudeTokens(row)}`);
+    }
+    if (input.claudePlanBuckets && input.claudePlanBuckets.length > 0) {
+      const planParts = input.claudePlanBuckets.slice(0, 4).map((b) => {
+        const resetPart = b.resetAtMs
+          ? ` (reset <t:${Math.floor(b.resetAtMs / 1000)}:R>)`
+          : b.resetHint
+            ? ` (reset ${redactSecrets(b.resetHint)})`
+            : '';
+        return `${redactSecrets(b.bucket)}: còn **${b.remainingPercent.toFixed(1)}%**${resetPart}`;
+      });
+      lines.push(`Hạn mức gói hiện tại: ${planParts.join(' • ')}`);
+    }
+    fields.push({
+      name: '🟣 Claude CLI (token / chi phí, không tính vào % limit agy)',
+      value: truncate(redactSecrets(lines.join('\n')), 1000),
     });
   }
 

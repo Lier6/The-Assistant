@@ -24,16 +24,23 @@ export {
 } from './user-profile.ts';
 export {
   MAX_PERSONAL_MEMORY_CHARS,
+  MEMORY_NEAR_CAP_RATIO,
   PersonalMemoryError,
   addPersonalMemoryEntry,
+  compactPersonalMemory,
+  inspectPersonalMemoryHealth,
   loadPersonalMemory,
   patchPersonalMemoryEntry,
   removePersonalMemoryEntry,
   resolvePersonalMemoryPath,
   validatePersonalMemoryText,
   type AddPersonalMemoryEntryResult,
+  type CompactPersonalMemoryResult,
   type MutatePersonalMemoryEntryResult,
+  type PersonalMemoryDuplicatePair,
   type PersonalMemoryErrorCode,
+  type PersonalMemoryHealth,
+  type PersonalMemoryHealthEntry,
   type PersonalMemoryPathOptions,
   type PersonalMemorySnapshot,
 } from './personal-memory.ts';

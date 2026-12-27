@@ -24,8 +24,10 @@ export {
 } from './prompt-envelope.ts';
 export {
   TaskExecutionEngine,
+  analyzePromptStructuralSignals,
   type ExecuteTaskInput,
   type ExecuteTaskResult,
+  type PromptStructuralSignals,
   type RouteDecisionSummary,
   type TaskExecutionEngineOptions,
   type TaskTier,

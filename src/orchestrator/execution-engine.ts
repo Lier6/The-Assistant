@@ -73,7 +73,9 @@ export interface RouteDecisionSummary {
   preferredCapabilities?: string[];
   autoScore?: number;
   autoConfidence?: number;
+  autoAmbiguous?: boolean;
   autoReason?: string;
+  tierAdjustmentReason?: string;
   excludedGroups?: string[];
   excludedModels?: string[];
   fallbackCandidates?: RouteFallbackCandidateSummary[];
@@ -209,10 +211,74 @@ export interface EffectiveRoutingSettings {
   capabilityModeSource: 'runtime' | 'env' | 'default';
 }
 
+export interface PromptStructuralSignals {
+  hasCodeBlock: boolean;
+  hasStackTraceOrError: boolean;
+  multiFileRefCount: number;
+  stepBulletCount: number;
+  isLongMultiPart: boolean;
+  reasons: string[];
+  suggestsMedium: boolean;
+}
+
+const STACK_TRACE_OR_ERROR_RE =
+  /(?:\b(?:TypeError|ReferenceError|SyntaxError|RangeError|Error|Exception|ENOENT|EACCES|ECONNREFUSED|SIGSYS|SIGKILL|Traceback|AssertionError)\b[:\s]|exit code [1-9]\d*|\bat\s+\S+\([^)]*:\d+:\d+\)|\bline\s+\d+\b.*\berror\b)/i;
+const MULTI_FILE_REF_RE = /(?:^|[\s`'"(])((?:[a-zA-Z0-9_.-]+\/)+[a-zA-Z0-9_.-]+\.[a-zA-Z0-9]{1,8})\b/g;
+const STEP_BULLET_RE = /^\s*(?:[-*•]|\d+[.)])\s+\S/gm;
+
+const TIER_RANK: Readonly<Record<string, number>> = {
+  fast: 0,
+  low: 1,
+  medium: 2,
+  high: 3,
+};
+
+/**
+ * Assistant-side structural complexity detector complementing Core's regex heuristic classifier.
+ * Normalizes decomposed NFD Vietnamese before analysis so accents never obscure patterns.
+ */
+export function analyzePromptStructuralSignals(prompt: string): PromptStructuralSignals {
+  const nfc = (prompt ?? '').normalize('NFC');
+  const trimmed = nfc.trim();
+  const lines = trimmed ? trimmed.split(/\r?\n/) : [];
+  const hasCodeBlock = /```/.test(nfc);
+  const hasStackTraceOrError = STACK_TRACE_OR_ERROR_RE.test(nfc);
+
+  const uniqueFiles = new Set<string>();
+  let match: RegExpExecArray | null;
+  MULTI_FILE_REF_RE.lastIndex = 0;
+  while ((match = MULTI_FILE_REF_RE.exec(nfc)) !== null) {
+    if (match[1]) uniqueFiles.add(match[1].toLowerCase());
+  }
+  const multiFileRefCount = uniqueFiles.size;
+
+  const stepMatches = nfc.match(STEP_BULLET_RE);
+  const stepBulletCount = stepMatches ? stepMatches.length : 0;
+  const isLongMultiPart = trimmed.length >= 600 && lines.length >= 4;
+
+  const reasons: string[] = [];
+  if (hasStackTraceOrError) reasons.push('stack_trace');
+  if (multiFileRefCount >= 2) reasons.push(`multi_file(${multiFileRefCount})`);
+  if (hasCodeBlock && stepBulletCount >= 3) reasons.push('code_block+steps');
+  if (isLongMultiPart) reasons.push('long_multipart');
+
+  return {
+    hasCodeBlock,
+    hasStackTraceOrError,
+    multiFileRefCount,
+    stepBulletCount,
+    isLongMultiPart,
+    reasons,
+    suggestsMedium: reasons.length > 0,
+  };
+}
+
 export interface ResolveRouteOptions {
   allowEdits?: boolean;
   hasAttachments?: boolean;
   hasThreadHistory?: boolean;
+  recentThreadFailure?: boolean;
+  minTierFloor?: ConcreteTaskTier;
   excludeModels?: readonly string[];
   preferredModel?: string;
   preferredProvider?: string;
@@ -627,6 +693,7 @@ export class TaskExecutionEngine {
       nowMs,
       capabilityMode: effectiveCapabilityMode,
       ...(routeOpts?.dryRun === true ? { dryRun: true } : {}),
+      ...(targetTier === 'auto' && routeOpts?.minTierFloor ? { minTier: routeOpts.minTierFloor } : {}),
       ...(routeOpts?.excludeModels && routeOpts.excludeModels.length > 0
         ? { excludeModels: routeOpts.excludeModels }
         : {}),
@@ -775,6 +842,9 @@ export class TaskExecutionEngine {
       typeof classification?.confidence === 'number' && Number.isFinite(classification.confidence)
         ? classification.confidence
         : undefined;
+    const autoAmbiguous =
+      classification?.ambiguous === true ||
+      (autoConfidence !== undefined && autoConfidence < 0.6);
     const autoReason = asNonEmptyString(classification?.reason);
     const autoSignals = asStringArray(classification?.signals) ?? [];
     const autoTaskKind = asNonEmptyString(classification?.taskKind);
@@ -793,25 +863,48 @@ export class TaskExecutionEngine {
     let resolvedEffectiveTier = effectiveTier;
     let resolvedExcludedGroups = excludedGroups;
     let resolvedFallbackCandidates = fallbackCandidates;
+    let tierAdjustmentReason: string | undefined;
 
     if (tier === 'auto') {
       this.onLog(
         'info',
         'COMPLEXITY_DETECTED',
-        `auto-route tier=${effectiveTier} group=${groupId}${autoScore !== undefined ? ` score=${autoScore}` : ''}${autoConfidence !== undefined ? ` confidence=${autoConfidence}` : ''}${autoSignals.length > 0 ? ` signals=${autoSignals.join(',')}` : ''}`,
+        `auto-route tier=${effectiveTier} group=${groupId}${autoScore !== undefined ? ` score=${autoScore}` : ''}${autoConfidence !== undefined ? ` confidence=${autoConfidence}` : ''}${autoAmbiguous ? ' ambiguous=true' : ''}${autoSignals.length > 0 ? ` signals=${autoSignals.join(',')}` : ''}`,
       );
 
-      let floorTarget: 'medium' | 'low' | null = null;
+      const structural = analyzePromptStructuralSignals(prompt ?? '');
+      let floorTarget: ConcreteTaskTier | null = null;
       let floorReason = '';
       if (effectiveTier === 'fast' && opts?.allowEdits === true && autoTaskKind && autoTaskKind !== 'simple_qa') {
         floorTarget = 'medium';
         floorReason = `taskKind=${autoTaskKind}`;
+      } else if (opts?.recentThreadFailure === true && (effectiveTier === 'fast' || effectiveTier === 'low')) {
+        floorTarget = 'medium';
+        floorReason = 'reason=recent_thread_failure';
+      } else if (effectiveTier === 'fast' && opts?.allowEdits === true && autoAmbiguous) {
+        floorTarget = 'medium';
+        floorReason = 'reason=ambiguous_auto_route';
+      } else if (
+        (effectiveTier === 'fast' || (effectiveTier === 'low' && autoAmbiguous)) &&
+        structural.suggestsMedium
+      ) {
+        floorTarget = 'medium';
+        floorReason = `reason=structural:${structural.reasons.join('+')}`;
       } else if (effectiveTier === 'fast' && opts?.hasAttachments === true) {
         floorTarget = 'low';
         floorReason = 'reason=has_attachments';
       } else if (effectiveTier === 'fast' && opts?.hasThreadHistory === true) {
         floorTarget = 'low';
         floorReason = 'reason=thread_history';
+      }
+
+      if (opts?.minTierFloor) {
+        const currentRank = TIER_RANK[floorTarget ?? effectiveTier] ?? 0;
+        const minRank = TIER_RANK[opts.minTierFloor] ?? 0;
+        if (minRank > currentRank) {
+          floorTarget = opts.minTierFloor;
+          floorReason = floorReason ? `${floorReason}+min_tier_floor` : 'reason=min_tier_floor';
+        }
       }
 
       if (floorTarget) {
@@ -840,10 +933,11 @@ export class TaskExecutionEngine {
             parseFallbackCandidates(
               effectiveNestedDecision?.fallbackCandidates ?? effectiveRouteRes.fallbackCandidates,
             ) ?? resolvedFallbackCandidates;
+          tierAdjustmentReason = `${effectiveTier}->${floorTarget} (${floorReason})`;
           this.onLog(
             'info',
             'COMPLEXITY_FLOOR_BUMP',
-            `auto-route floor bump fast->${floorTarget} group=${resolvedGroupId} ${floorReason}`,
+            `auto-route floor bump ${effectiveTier}->${floorTarget} group=${resolvedGroupId} ${floorReason}`,
           );
         } catch (err) {
           if (!this.isRouterExhaustedError(err)) {
@@ -852,7 +946,7 @@ export class TaskExecutionEngine {
           this.onLog(
             'warn',
             'complexity_floor_bump_skipped',
-            `Floor bump fast->${floorTarget} unavailable (${floorReason}); keeping group=${resolvedGroupId}.`,
+            `Floor bump ${effectiveTier}->${floorTarget} unavailable (${floorReason}); keeping group=${resolvedGroupId}.`,
           );
         }
       }
@@ -883,7 +977,9 @@ export class TaskExecutionEngine {
           : {}),
       ...(autoScore !== undefined ? { autoScore } : {}),
       ...(autoConfidence !== undefined ? { autoConfidence } : {}),
+      ...(autoAmbiguous ? { autoAmbiguous: true } : {}),
       ...(autoReason ? { autoReason } : {}),
+      ...(tierAdjustmentReason ? { tierAdjustmentReason } : {}),
       ...(resolvedExcludedGroups.length > 0 ? { excludedGroups: resolvedExcludedGroups } : {}),
       ...(excludedModels && excludedModels.length > 0 ? { excludedModels } : {}),
       ...(resolvedFallbackCandidates ? { fallbackCandidates: resolvedFallbackCandidates } : {}),
@@ -1065,14 +1161,21 @@ export class TaskExecutionEngine {
     );
     const preferredProvider = this.providerForHarness(input.harness);
 
+    const recentTurns = input.threadId
+      ? this.store.listThreadTurns(input.threadId, input.taskId ?? undefined, 2)
+      : [];
+    const hasThreadHistory = Boolean(
+      input.threadId && buildThreadHistory(this.store, input.threadId, input.taskId ?? undefined, undefined),
+    );
+    const recentThreadFailure = recentTurns[0]?.status === 'failed';
+
     let baseRoute: RouteDecisionSummary;
     try {
       baseRoute = await this.resolveRoute(tier, undefined, prompt, {
         allowEdits,
         hasAttachments,
-        hasThreadHistory: Boolean(
-          input.threadId && buildThreadHistory(this.store, input.threadId, input.taskId ?? undefined, undefined),
-        ),
+        hasThreadHistory,
+        recentThreadFailure,
         ...(preferredProvider ? { preferredProvider } : {}),
         ...(input.model?.trim() ? { preferredModel: input.model.trim() } : {}),
       });
