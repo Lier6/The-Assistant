@@ -7,23 +7,22 @@
 - CLI entrypoint: `bin/the-assistant.ts` (package: `the-assistant`)
 - Companion knowledge & routing core: **the Core** (`bin/the-core.ts`, package: `the-core`)
 
-## Quick Setup & `/setting` (Routing Policies)
+## Quick Setup & Routing Policies
 
-Both routing policies can be chosen **at install time in `.env`** or **changed live in Discord via `/setting`** (no restart required, persisted in SQLite `daemon_state`):
+Both routing policies can be chosen **at install time in `.env`** or **changed live in Discord from the `/model` panel** (no restart required, persisted in SQLite `daemon_state`):
 
-| Setting | `.env` Install Default | Discord `/setting` Command | Behavior |
+| Setting | `.env` Install Default | Discord `/model` panel | Behavior |
 | --- | --- | --- | --- |
-| **Pinned Model Policy** | `THE_ASSISTANT_PINNED_MODEL_POLICY=flexible` | `/setting pinned_policy:flexible\|strict` | `flexible` *(default)*: still allows failover, tier escalation & 2-phase split to bypass the pinned model when needed.<br>`strict`: locks the pinned model (disables phased split, failover & escalation while pinned). |
-| **Capability Routing Mode** | `THE_ASSISTANT_CAPABILITY_MODE=tier_first` | `/setting capability_mode:tier_first\|capability_first` | `tier_first` *(default)*: keeps tier order (`tIdx`) ahead of capabilities; applies capability filtering only when `--capabilities` is explicit.<br>`capability_first`: prioritizes capability-matching groups ahead of tier order and auto-infers `reasoning`/`code` in `route auto`. |
-| **Reset to `.env`** | — | `/setting reset:defaults` | Clears runtime overrides and falls back to `.env` install defaults. |
+| **Pinned Model Policy** | `THE_ASSISTANT_PINNED_MODEL_POLICY=flexible` | Pin button (flexible ↔ strict) | `flexible` *(default)*: still allows failover, tier escalation & 2-phase split to bypass the pinned model when needed.<br>`strict`: locks the pinned model (disables phased split, failover & escalation while pinned). |
+| **Capability Routing Mode** | `THE_ASSISTANT_CAPABILITY_MODE=tier_first` | Priority button (tier ↔ capability) | `tier_first` *(default)*: keeps tier order (`tIdx`) ahead of capabilities; applies capability filtering only when `--capabilities` is explicit.<br>`capability_first`: prioritizes capability-matching groups ahead of tier order and auto-infers `reasoning`/`code` in `route auto`. |
 
-> Run `/setting` (with no arguments) to inspect active values and their source (`runtime /setting`, `.env`, or `default`). Also see `/help` and `/help topic:routing`.
+> Run `/model` to see the active values. Also see `/help` and `/help topic:model`.
 
 ## Self-Learning & Continuous Improvement
 
 Rather than acting as a stateless command runner, **the Assistant + the Core** forms a closed, human-reviewed learning loop that compounds over time:
 
-- **Dual-Memory Separation:** **the Assistant** keeps personal preferences (`USER.md`), operational/personal notes (`MEMORY.md`, max 2200 chars), and past conversation search (`session_recall_fts`, `/recall`) strictly local inside `~/.the-assistant/` and SQLite. **the Core** keeps only verified technical/code lessons with `project:<slug>` scoping, temporal decay, and reinforcement scoring. `/memory` provides full curation (`audit`, `compact` with auto-compact retry at the 2200-char cap, `archive`, `supersede`, `promote`, and `sync`).
+- **Dual-Memory Separation:** **the Assistant** keeps personal preferences (`USER.md`), operational/personal notes (`MEMORY.md`, `/memory`, max 2200 chars), and past conversation search (`session_recall_fts`, `/memory find`) strictly local inside `~/.the-assistant/` and SQLite. **the Core** keeps only verified technical/code lessons with `project:<slug>` scoping, temporal decay, and reinforcement scoring. `/memory maintain` covers lesson curation.
 - **Dynamic Skills Hub:** Recurring verified lessons can be proposed as draft skills (`/skills propose`), previewed inside a dedicated Discord Forum channel, and manually approved or rejected before installing reusable `SKILL.md` guides.
 - **Dual-Sandbox Hot-Repo Radar:** Opt-in weekly scanning surfaces relevant open-source repositories, inspects them inside an isolated read-only clone first, and only evaluates approved ideas in a separate git worktree.
 - **Multi-CLI Worktree Execution:** Runs `agy` by default and supports opt-in `claude` and `codex` CLI adapters using your own subscriptions or API keys. Each CLI maintains isolated session IDs in `threads.conversations_json` and can run in shared or per-CLI git worktrees (`/run harness:all isolation:worktree`).
@@ -33,19 +32,19 @@ Rather than acting as a stateless command runner, **the Assistant + the Core** f
 
 ### Strengths (Pros)
 - **Zero npm dependencies on Node.js >=24:** Native `node:sqlite`, native TypeScript strip-types, and native `WebSocket` keep memory usage low and make security auditing straightforward on low-spec homelabs or VPS nodes.
-- **Compounding self-learning loop & Dual-Memory:** Project-scoped Markdown lessons with temporal decay/reinforcement, FTS5 retrieval (strictly separated from personal `MEMORY.md` and `/recall`), human-gated dynamic skills, and dual-sandbox hot-repo radar turn solved problems into reusable project guidance.
+- **Compounding self-learning loop & Dual-Memory:** Project-scoped Markdown lessons with temporal decay/reinforcement, FTS5 retrieval (strictly separated from personal `MEMORY.md` and `/memory find`), human-gated dynamic skills, and dual-sandbox hot-repo radar turn solved problems into reusable project guidance.
 - **Outbound-only Discord control plane + fail-closed HITL:** Connects outbound to Discord Gateway with zero public inbound ports (opt-in Fleet telemetry binds a token-protected HTTP ingest endpoint to `127.0.0.1:8787` or a private network by default) and pauses automatically for explicit approval before touching secrets, git history, deletions, or system commands.
 - **Multi-CLI flexibility, load splitting & quota protection:** Orchestrates `agy` plus opt-in `claude` and `codex` CLIs in isolated git worktrees backed by **the Core**'s 16-dimension load routing (`tier_first`/`capability_first`), 2-phase `Architect -> Worker` splitting, live `/setting` overrides, per-project `/usage` analytics, and 3-state `429`/quota circuit breaker.
 - **Clean 2-repo MIT boundary:** **the Core** contains zero daemon, bot, or network code and can be adopted standalone; **the Assistant** invokes it only via `--json` CLI calls.
 
 ### Trade-offs (Cons)
-- **No desktop visual diff GUI:** Even with rich Discord Embeds for `/help`, `/model`, `/usage`, `/kanban`, and live progress, code diff review still happens through Discord threads, `/worktree action:inspect`, or your local terminal rather than an embedded desktop editor.
+- **No desktop visual diff GUI:** Even with rich Discord Embeds for `/help`, `/model`, `/usage`, `/project kanban`, and live progress, code diff review still happens through Discord threads, `/worktree inspect`, or your local terminal rather than an embedded desktop editor.
 - **Bring-your-own Node 24 & CLIs:** Requires Node.js `>=24` plus installed agent CLIs (`agy`, optional `claude`/`codex`) and user subscriptions/API keys; upstream CLI flag changes need periodic smoke checks.
 - **Initial remote setup overhead:** Full remote operation requires creating a Discord bot/guild, setting allowlisted user IDs, hardening a systemd service + env file (and deploying node agents/tokens if enabling Fleet).
 - **Single-operator / small-team focus:** Built around local SQLite and a single-flight queue per project (with read-only `/fleet` health monitoring for personal nodes) — not multi-tenant SaaS or visual no-code workflows.
 - **Memory still benefits from periodic curation:** Despite `project:<slug>` scoping, Dual-Memory separation, and temporal decay, keeping recall sharp still relies on periodic `/memory` curation and keeping `MEMORY.md` under 2200 chars.
 - **Claude usage is reported separately:** Tokens and estimated cost come from Claude CLI reports and are not counted in the `agy` quota percentage.
-- **Automatic tier selection is heuristic:** Routing uses EN/VI heuristics (Unicode NFC normalized in both **the Core** and **the Assistant**, backed by structural guardrails); unusual phrasing can still pick the wrong tier, so force it with `/tier` or the `tier` option of `/run` when it matters.
+- **Automatic tier selection is heuristic:** Routing uses EN/VI heuristics (Unicode NFC normalized in both **the Core** and **the Assistant**, backed by structural guardrails); unusual phrasing can still pick the wrong tier, so force it with `/model` or the `tier` option of `/run` when it matters.
 
 ## 3-Layer Architecture
 
@@ -72,7 +71,7 @@ flowchart LR
   - `CoreCliAdapter`: invokes **the Core** solely through CLI `--json`.
   - `AgyCliAdapter`: headless `agy` CLI wrapper (`stream-json` NDJSON or `acp` JSON-RPC).
   - Opt-in `ClaudeCodeCliAdapter` (`claude -p --output-format stream-json --verbose`) and `CodexCliAdapter` (`codex exec --json ... -`) supporting BYO subscriptions/API keys; fail-closed (`NOT_IMPLEMENTED`) until `CLAUDE_CLI_ENABLED=true` / `CODEX_CLI_ENABLED=true`.
-- **`src/discord/`** — Outbound-only Discord Gateway WebSocket (`WebSocket` native, no open inbound ports), bilingual EN/VI slash command localizations, ephemeral ACKs for read-only views, rich Embed cards (`/help`, `/model`, `/usage`, `/kanban`, live task progress with `Load Tier`, `Model / CLI`, and `Load Split Phases`), HITL cards (`Approve` / `Reject` / `Pause`), and strict `DISCORD_ALLOWED_USER_IDS` allowlist enforcement.
+- **`src/discord/`** — Outbound-only Discord Gateway WebSocket (`WebSocket` native, no open inbound ports), bilingual EN/VI slash command localizations, ephemeral ACKs for read-only views, rich Embed cards (`/help`, `/model`, `/usage`, `/project kanban`, live task progress with `Load Tier`, `Model / CLI`, and `Load Split Phases`), HITL cards (`Approve` / `Reject` / `Pause`), and strict `DISCORD_ALLOWED_USER_IDS` allowlist enforcement.
 - **`src/orchestrator/`** — Single-flight task queue, 3-stage load routing + quota-family failover + 2-phase `Architect -> Worker` load splitter, worktree manager (shared thread handoff or per-CLI parallel worktrees), non-blocking skill proposal pipeline, hot-repo radar coordinator, and `Worker -> Reviewer -> Policy Gate -> HITL / Auto-Approve` loop.
 
 ## Claude CLI & Thread History
@@ -94,26 +93,21 @@ node bin/the-assistant.ts register-commands --dry-run --json
 node bin/the-assistant.ts smoke-hitl --timeout 60
 ```
 
-- `/help [topic]` — interactive categorized Embed guide (`quickstart`, `routing`, `projects`, `skills`, `ops`), delivered ephemerally.
-- `/setting [pinned_policy] [capability_mode] [reset]` — inspect or live-toggle pinned-model policy (`flexible|strict`) and capability routing mode (`tier_first|capability_first`); use `reset:defaults` to restore `.env`.
-- `/model [action] [model] [prompt]` — inspect active routing/overrides (`status`), list detected CLI models (`catalog`), run a 0-token load/model/split simulation (`test`), pin a model (`set`), or return to dynamic routing (`clear`).
-- `/tier [tier] [split]` — inspect or update the routing load tier (`auto|fast|low|medium|high`) and load-splitting strategy (`auto|single|phased`).
-- `/run prompt [workdir] [isolation] [harness] [tier] [split]` — queue a plan task on the single-flight SQLite queue (supports `harness:all` with `isolation:worktree` plus per-run tier/split overrides).
-- `/status` — inspect daemon state (`RUNNING`/`PAUSED`), active task, queue depth, open HITL cards, cooldowns, and project mode/tier/model (ephemeral).
-- `/usage [scope:limit|project] [period:all|7d|24h] [target:current|all]` — inspect live quota bars with `<t:unix:R>` reset countdowns, or detailed per-project `%` share, bucket, tier, model, and phased-split breakdowns across 24h/7d/all-time windows (ephemeral). Inside a thread it also shows that thread's own usage; `scope:limit` includes Claude plan limits when the Claude CLI is enabled.
-- `/pause` / `/resume` — pause or resume pulling new tasks from the queue.
-- `/bind name workdir [busy_mode] [mode] [harness] [tier]` — bind a Discord channel to a workspace (`default_mode=turbo`, Policy Gate + HITL remain active).
-- `/mode <turbo|accept-edits|plan> [isolation] [harness] [split]` — change execution mode, isolation default, preferred CLI, or load-splitting strategy for the current channel/thread.
-- `/busy <queue|steer>` — choose how new messages behave while a thread is busy.
-- `/skills [action] [target]` — manage Dynamic Skills (`list`, `propose`, `candidates`, `preview`, `approve`, `reject`) via the non-blocking proposal queue.
-- `/kanban` — view the current project's 5-column kanban Embed (ephemeral).
-- `/memory <view|add|patch|remove|compact|audit|archive|supersede|promote|sync> [text] [match]` — manage personal `MEMORY.md` notes (max 2200 chars, 80% warning, auto-compact on cap) and curate **the Core** lessons (`audit`, `archive`, `supersede`, `promote`, `sync`).
-- `/recall query [scope] [limit]` — search past conversations and completed task summaries via local SQLite FTS5 (ephemeral).
-- `/fleet [action]` — inspect read-only Tailscale fleet node health (ephemeral).
-- `/new` — reset conversation sessions in the current thread.
+- `/help [topic]` — quick guide to the 15 slash commands (`overview`, `model`, `tasks`, `project`, `memory`, `radar`), ephemeral.
+- `/model [test]` — interactive panel with dropdowns for model, CLI, load tier and phase split, plus buttons for reset-to-auto, pin policy, capability priority and the routing matrix. `/model test:<prompt>` is a 0-token dry run.
+- `/run prompt [workflow:plan|grill|goal] [workdir] [isolation] [harness] [tier] [split]` — queue a task on the single-flight SQLite queue (default `plan`; `grill` asks clarifying questions first; `goal` implements autonomously in the project's mode).
+- `/compact [focus]` — summarize the thread into a short checkpoint and start a fresh CLI session.
+- `/learn [focus]` — extract `MEMORY.md` notes, `USER.md` habits and **the Core** lessons from the thread into a button-approved review card.
+- `/status` — daemon state, active task, queue, HITL cards, cooldowns and project settings, with Pause/Resume buttons (ephemeral).
 - `/stop` — stop the currently running task.
-
-On daemon startup (`start`), guild slash commands are re-synced to the Discord API (best-effort).
+- `/new` — reset the thread's conversation session and `/compact` checkpoint.
+- `/project <config|bind|forum|kanban>` — edit `mode`/`isolation`/`busy` (`config`), bind a channel (`bind`), create a forum (`forum`) or view the Kanban (`kanban`).
+- `/worktree <list|inspect|cleanup|remove|prune>` — manage isolated git worktree branches.
+- `/memory <view|add|edit|find|profile|maintain>` — manage `MEMORY.md`, search past conversations (`find`), the `USER.md` profile (`profile`) and lesson maintenance (`maintain`).
+- `/skills <list|candidates|propose|review|preview|decide>` — Dynamic Skills Hub through the non-blocking `proposals` queue.
+- `/radar <status|scan|list|reset|cleanup>` — Hot-Repo Radar (dual sandbox).
+- `/usage [scope:limit|project] [period:all|7d|24h] [target:current|all]` — inspect live quota bars with `<t:unix:R>` reset countdowns, or detailed per-project `%` share, bucket, tier, model, and phased-split breakdowns across 24h/7d/all-time windows (ephemeral). Inside a thread it also shows that thread's own usage; `scope:limit` includes Claude plan limits when the Claude CLI is enabled.
+- `/fleet [node]` — inspect read-only Tailscale fleet node health (ephemeral).
 
 ## Environment Configuration
 

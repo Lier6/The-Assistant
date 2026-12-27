@@ -47,7 +47,7 @@ function handoffJson(summary: string) {
 
 test('All Discord slash commands satisfy API v10 length limits, VI localizations, and required-first ordering', () => {
   assert.ok(SLASH_COMMAND_NAMES.includes('help'));
-  assert.ok(SLASH_COMMAND_NAMES.includes('setting'));
+  assert.ok(SLASH_COMMAND_NAMES.includes('project'));
   assert.ok(SLASH_COMMAND_NAMES.includes('model'));
   assert.equal(SLASH_COMMAND_DEFINITIONS.length, SLASH_COMMAND_NAMES.length);
 
@@ -500,14 +500,14 @@ test('Regression: pinned model policy (flexible vs strict), Phase 1 cooldown fal
       applicationId: 'app1',
     };
 
-    // 1. /help overview puts /setting first at the top
+    // 1. /help overview puts the daily-use group first at the top
     const helpOverview = await queue.handleSlashCommand({
       ...baseEvent,
       commandName: 'help',
       options: {},
     });
     const overviewFields = (helpOverview.embeds![0] as { fields: Array<{ name: string }> }).fields;
-    assert.match(overviewFields[0]?.name ?? '', /\/setting/);
+    assert.match(overviewFields[0]?.name ?? '', /Làm việc hằng ngày/);
 
     // 2. /bind re-bind preserves preferredModel and splitStrategy
     await queue.handleSlashCommand({
@@ -783,8 +783,8 @@ test('Regression: word-boundary truncation, Discord file:/// sanitization, 2D ro
   assert.equal(truncateAtWordBoundary('alpha beta gamma delta', 15), 'alpha beta…');
 
   const mdInput = [
-    'Xem [task-queue.ts](file:///mnt/data/workspaces/app/src/orchestrator/task-queue.ts#L1895) và [cards.ts](file:///mnt/data/workspaces/app/src/discord/cards.ts#L1612-L1688).',
-    'Hoặc <file:///mnt/data/workspaces/app/src/adapters/types.ts#L524> và `[raw](file:///keep/in/inline)`.',
+    'Xem [task-queue.ts](file:///workspace/app/src/orchestrator/task-queue.ts#L1895) và [cards.ts](file:///workspace/app/src/discord/cards.ts#L1612-L1688).',
+    'Hoặc <file:///workspace/app/src/adapters/types.ts#L524> và `[raw](file:///keep/in/inline)`.',
     'Web link [docs](https://example.com/docs).',
     '```md',
     '[keep](file:///inside/fence.ts#L1)',
@@ -904,7 +904,7 @@ test('Regression: word-boundary truncation, Discord file:/// sanitization, 2D ro
       store,
       engine,
       defaultWorkdir: tmpDir,
-      hermesOptions: { personalMemoryPath: memPath },
+      contextOptions: { personalMemoryPath: memPath },
     });
 
     const testResp = await queue.handleSlashCommand({

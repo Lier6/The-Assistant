@@ -266,11 +266,37 @@ export interface UpdateWorktreeInput {
   cleanedAt?: string | null;
 }
 
+export interface LearnBundleLessonItem {
+  title: string;
+  content: string;
+  tags: string[];
+  verified: boolean;
+}
+
+export interface LearnBundleRecord {
+  id: string;
+  projectId: string | null;
+  threadId: string | null;
+  channelId: string;
+  status: 'pending' | 'applied' | 'rejected';
+  memoryItems: string[];
+  userItems: string[];
+  lessonItems: LearnBundleLessonItem[];
+  sourceTaskId: string | null;
+  decidedBy?: string | null;
+  decidedAt?: string | null;
+  summaryNote?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface ThreadRecord {
   threadId: string;
   projectId: string;
   conversationId: string | null;
   conversationsJson?: string | null;
+  compactSummary?: string | null;
+  compactedAt?: string | null;
   title: string | null;
   status: ThreadStatus;
   createdAt: string;
@@ -620,6 +646,8 @@ interface ThreadRow {
   project_id: string;
   conversation_id: string | null;
   conversations_json?: string | null;
+  compact_summary?: string | null;
+  compacted_at?: string | null;
   title: string | null;
   status: ThreadStatus;
   created_at: string;
@@ -831,6 +859,8 @@ function mapThread(row: ThreadRow): ThreadRecord {
     projectId: row.project_id,
     conversationId: row.conversation_id ?? null,
     conversationsJson: row.conversations_json ?? null,
+    compactSummary: row.compact_summary ?? null,
+    compactedAt: row.compacted_at ?? null,
     title: row.title ?? null,
     status: row.status,
     createdAt: row.created_at,
@@ -1047,6 +1077,12 @@ export class AssistantStore {
     const existing = new Set(columns.map((col) => col.name));
     if (!existing.has('conversations_json')) {
       this.db.exec('ALTER TABLE threads ADD COLUMN conversations_json TEXT;');
+    }
+    if (!existing.has('compact_summary')) {
+      this.db.exec('ALTER TABLE threads ADD COLUMN compact_summary TEXT;');
+    }
+    if (!existing.has('compacted_at')) {
+      this.db.exec('ALTER TABLE threads ADD COLUMN compacted_at TEXT;');
     }
   }
 
@@ -1597,16 +1633,33 @@ export class AssistantStore {
   }
 
   /** Finished turns of a thread, newest first, with the reply from each run's last handoff. */
-  listThreadTurns(threadId: string, excludeTaskId?: string, limit = 8): ThreadTurnRecord[] {
+  listThreadTurns(
+    threadId: string,
+    excludeTaskId?: string,
+    limit = 8,
+    sinceIso?: string,
+  ): ThreadTurnRecord[] {
+    const clauses = [
+      't.thread_id = ?',
+      't.id != ?',
+      "t.status IN ('completed', 'waiting_hitl', 'failed')",
+      "t.source NOT IN ('discord:compact', 'discord:learn')",
+    ];
+    const params: Array<string | number> = [threadId, excludeTaskId ?? ''];
+    if (sinceIso?.trim()) {
+      clauses.push('t.created_at > ?');
+      params.push(sinceIso.trim());
+    }
+    params.push(limit);
     const rows = this.db
       .prepare(
         `SELECT t.prompt, t.status, t.conversation_id, t.last_error,
            (SELECT h.payload_json FROM handoffs h WHERE h.run_id = t.run_id ORDER BY h.step_index DESC LIMIT 1) AS payload_json
          FROM task_queue t
-         WHERE t.thread_id = ? AND t.id != ? AND t.status IN ('completed', 'waiting_hitl', 'failed')
+         WHERE ${clauses.join(' AND ')}
          ORDER BY t.created_at DESC, t.rowid DESC LIMIT ?`,
       )
-      .all(threadId, excludeTaskId ?? '', limit) as unknown as Array<{
+      .all(...params) as unknown as Array<{
         prompt: string;
         status: string;
         conversation_id: string | null;
@@ -2413,8 +2466,68 @@ export class AssistantStore {
     return this.getThread(threadId);
   }
 
-  resetThreadConversation(threadId: string): ThreadRecord | null {
-    return this.updateThreadConversationId(threadId, null);
+  setThreadCompactSummary(
+    threadId: string,
+    summary: string | null,
+    compactedAt?: string | null,
+  ): ThreadRecord | null {
+    const ts = nowIso();
+    const safeSummary = summary === null ? null : redactSecrets(summary.trim()).slice(0, 3500) || null;
+    const safeAt = safeSummary === null ? null : (compactedAt?.trim() || ts);
+    const res = this.db
+      .prepare('UPDATE threads SET compact_summary = ?, compacted_at = ?, updated_at = ? WHERE thread_id = ?')
+      .run(safeSummary, safeAt, ts, threadId);
+    if (Number(res.changes) === 0) return null;
+    return this.getThread(threadId);
+  }
+
+  resetThreadConversation(
+    threadId: string,
+    opts?: { clearCompactSummary?: boolean },
+  ): ThreadRecord | null {
+    const updated = this.updateThreadConversationId(threadId, null);
+    if (!updated) return null;
+    if (opts?.clearCompactSummary) {
+      return this.setThreadCompactSummary(threadId, null, null);
+    }
+    return updated;
+  }
+
+  saveLearnBundle(bundle: LearnBundleRecord): void {
+    const key = `learn_bundle:${bundle.id.trim()}`;
+    this.setDaemonState(key, JSON.stringify(bundle));
+  }
+
+  getLearnBundle(id: string): LearnBundleRecord | null {
+    const raw = this.getDaemonState(`learn_bundle:${id.trim()}`);
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as LearnBundleRecord;
+      if (!parsed || typeof parsed !== 'object' || typeof parsed.id !== 'string') return null;
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  updateLearnBundleStatus(
+    id: string,
+    status: 'applied' | 'rejected',
+    meta?: { decidedBy?: string; summaryNote?: string },
+  ): LearnBundleRecord | null {
+    const existing = this.getLearnBundle(id);
+    if (!existing || existing.status !== 'pending') return null;
+    const ts = nowIso();
+    const updated: LearnBundleRecord = {
+      ...existing,
+      status,
+      decidedBy: meta?.decidedBy ?? existing.decidedBy ?? null,
+      decidedAt: ts,
+      summaryNote: meta?.summaryNote ?? existing.summaryNote ?? null,
+      updatedAt: ts,
+    };
+    this.saveLearnBundle(updated);
+    return updated;
   }
 
   updateThread(

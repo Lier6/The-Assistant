@@ -395,11 +395,14 @@ test('Stage 1: non-blocking proposals queue, protected-file staging, session sna
     });
     assert.equal(runtime.store.listPendingHitl().length, 0);
 
-    // 2. Verify slash commands include remember, user, and tier=auto.
-    assert.ok(SLASH_COMMAND_NAMES.includes('remember'));
-    assert.ok(SLASH_COMMAND_NAMES.includes('user'));
-    const tierDef = SLASH_COMMAND_DEFINITIONS.find((c) => c.name === 'tier');
-    const tierChoices = tierDef?.options?.[0]?.choices?.map((c) => c.value) ?? [];
+    // 2. Verify slash commands include /memory profile, /learn, /compact, and tier=auto on /run.
+    assert.ok(SLASH_COMMAND_NAMES.includes('memory'));
+    assert.ok(SLASH_COMMAND_NAMES.includes('learn'));
+    assert.ok(SLASH_COMMAND_NAMES.includes('compact'));
+    const memoryDef = SLASH_COMMAND_DEFINITIONS.find((c) => c.name === 'memory');
+    assert.ok(memoryDef?.options?.some((o) => o.name === 'profile' && o.type === 1));
+    const runDef = SLASH_COMMAND_DEFINITIONS.find((c) => c.name === 'run');
+    const tierChoices = runDef?.options?.find((o) => o.name === 'tier')?.choices?.map((c) => c.value) ?? [];
     assert.ok(tierChoices.includes('auto'));
 
     // 3. Bind project and switch to /tier auto.

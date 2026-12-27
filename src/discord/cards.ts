@@ -38,6 +38,9 @@ export type ProposalResolvedDecision =
 export const HITL_CUSTOM_ID_PREFIX = 'hitl';
 export const PROPOSAL_CUSTOM_ID_PREFIX = 'proposal';
 export const TASK_STOP_CUSTOM_ID_PREFIX = 'task:stop:';
+export const PANEL_CUSTOM_ID_PREFIX = 'panel';
+export type PanelScope = 'model' | 'status' | 'project' | 'learn';
+const VALID_PANEL_SCOPES = new Set<PanelScope>(['model', 'status', 'project', 'learn']);
 export const DISCORD_CUSTOM_ID_MAX_LEN = 100;
 export const DISCORD_EMBED_FOOTER_MAX_LEN = 2048;
 export const DISCORD_MESSAGE_CONTENT_MAX_LEN = 2000;
@@ -543,6 +546,46 @@ export function parseTaskStopCustomId(customId: string): { taskId: string } | nu
     return null;
   }
   return { taskId };
+}
+
+export function buildPanelCustomId(scope: PanelScope, action: string, target?: string): string {
+  const cleanAction = action.trim();
+  if (!VALID_PANEL_SCOPES.has(scope) || !cleanAction || cleanAction.includes(':')) {
+    throw new Error(`Invalid panel custom_id: scope=${String(scope)}, action=${String(action)}`);
+  }
+  const cleanTarget = target?.trim();
+  if (cleanTarget && cleanTarget.includes(':')) {
+    throw new Error(`Invalid panel custom_id target: ${cleanTarget}`);
+  }
+  const id = cleanTarget
+    ? `${PANEL_CUSTOM_ID_PREFIX}:${scope}:${cleanAction}:${cleanTarget}`
+    : `${PANEL_CUSTOM_ID_PREFIX}:${scope}:${cleanAction}`;
+  if (id.length > DISCORD_CUSTOM_ID_MAX_LEN) {
+    throw new Error(`Panel custom_id exceeds Discord max length (${DISCORD_CUSTOM_ID_MAX_LEN}).`);
+  }
+  return id;
+}
+
+export function parsePanelCustomId(
+  customId: string,
+): { scope: PanelScope; action: string; target?: string } | null {
+  if (typeof customId !== 'string' || customId.length > DISCORD_CUSTOM_ID_MAX_LEN) {
+    return null;
+  }
+  const parts = customId.split(':');
+  if ((parts.length !== 3 && parts.length !== 4) || parts[0] !== PANEL_CUSTOM_ID_PREFIX) {
+    return null;
+  }
+  const scope = parts[1] as PanelScope;
+  const action = parts[2]?.trim() ?? '';
+  const target = parts.length === 4 ? (parts[3]?.trim() ?? '') : undefined;
+  if (!VALID_PANEL_SCOPES.has(scope) || !action) {
+    return null;
+  }
+  if (parts.length === 4 && !target) {
+    return null;
+  }
+  return target ? { scope, action, target } : { scope, action };
 }
 
 export function buildProposalCustomId(action: ProposalButtonAction, proposalId: string): string {
@@ -1831,138 +1874,142 @@ export function renderQuotaBar(remainingPercent: number, slots = 10): string {
 }
 
 export function buildHelpEmbed(topic?: string, brandLabel = 'the Assistant'): Record<string, unknown> {
-  const norm = (topic ?? 'overview').trim().toLowerCase() || 'overview';
+  const rawNorm = (topic ?? 'overview').trim().toLowerCase() || 'overview';
+  const norm =
+    rawNorm === 'routing'
+      ? 'model'
+      : rawNorm === 'worktree'
+        ? 'project'
+        : rawNorm;
 
-  if (norm === 'routing') {
+  if (norm === 'model') {
     return {
-      title: `🧠 Phân vai trò • Bậc tải • Chia tải (${brandLabel})`,
+      title: `🎛️ Bảng /model Tương tác & Định tuyến Tải (${brandLabel})`,
       description:
-        'Pipeline 2 chiều (**Vai trò tác vụ × Bậc tải**) tối ưu quota, tốc độ & đúng chuyên môn từng model:',
+        'Chỉ cần gõ **`/model`** (không cần tham số) để mở bảng cấu hình bằng **Dropdown & Nút bấm** ngay trên Discord:',
       color: COLOR_RUNNING,
       fields: [
         {
-          name: '1️⃣ Phân bậc tải (16 chiều EN + VI có/không dấu)',
+          name: '1️⃣ Chọn trực quan trong `/model`',
           value: [
-            '• `fast` (**NHE**): Hỏi đáp ngắn, status, ping, tra cứu nhanh.',
-            '• `low` (**NHE**): Sửa gọn 1 file, `ops_diagnostic` (health-check hệ thống), config.',
-            '• `medium` (**VUA**): Tính năng nhiều file, UI/UX, Slash command, viết test.',
-            '• `high` (**NANG**): Kiến trúc, audit sâu, bảo mật, điều phối liên-repo.',
+            '• **Model:** Tự động theo bậc tải (khuyên dùng) hoặc ghim model live từ `agy models`, **Claude Opus/Sonnet**, **Codex** (không đưa Haiku vào chat trực tiếp).',
+            '• **CLI:** `auto` / `agy` / `claude` / `codex`.',
+            '• **Bậc tải:** `auto` / `fast` / `low` / `medium` / `high`.',
+            '• **Chia pha:** `auto` / `single` (1 lượt) / `phased` (Plan → Code).',
           ].join('\n'),
         },
         {
-          name: '2️⃣ Chuyên môn hóa theo Vai trò (Coding Frontier > System Flagship)',
+          name: '2️⃣ Các nút điều khiển nhanh',
           value: [
-            '• `agentic_coding` (`medium`): Ưu tiên **Native Orchestrator** (planner + executor trong 1 phiên).',
-            '• `deep_architect` (`high` trong 1 repo): Ưu tiên model coding frontier (tối ưu chi phí token).',
-            '• `deep_audit` (`high` audit bảo mật/review sâu): Ưu tiên **Claude Opus/Sonnet** khi bật, dự phòng model flagship.',
-            '• `system_architect` (`high` đa project / toàn hệ thống): Model flagship / Orchestrator flagship.',
-            '• `ops_diagnostic` / `targeted_edit`: Model nhẹ & ổn định.',
-            '• Failover chống trùng `(provider, modelId)` trước khi hạ bậc tải.',
+            '• **🤖 Về Tự động** — Xóa ghim model, đưa CLI/bậc tải/chia pha về `auto`.',
+            '• **🔓 Linh hoạt ↔ 🔒 Khóa cứng** — Cho phép failover/chia pha khi ghim (`flexible`) hoặc ép cứng model (`strict`).',
+            '• **🎯 Ưu tiên Bậc tải ↔ Năng lực** — Đổi giữa `tier_first` và `capability_first`.',
+            '• **📊 Xem ma trận** — Mở rộng bảng ánh xạ bậc tải → model hiện hành & cooldown.',
           ].join('\n'),
         },
         {
-          name: '3️⃣ Chia bậc tải & Native Orchestrator',
-          value: [
-            '• Khi chọn **Native Orchestrator**: tự điều phối Planner → Executor trong 1 phiên CLI (tự bỏ tách 2 tiến trình thừa).',
-            '• Với model đơn / đa provider (`split:auto` hoặc `split:phased` trên tác vụ `NANG` có sửa code):',
-            '  **Phase 1 (`high` • `plan`):** Đọc biên & xuất đặc tả phẫu thuật.',
-            '  **Phase 2 (`low`/`medium` • `agentic_coding`):** Viết code & chạy test (tự nâng bậc nếu lỗi).',
-            '• Dùng `/model action:test prompt:...` để xem thử kết quả phân vai & chia tải (0 tốn token)!',
-          ].join('\n'),
-        },
-        {
-          name: '4️⃣ Cài đặt nhanh (/setting & .env)',
-          value: [
-            '• `pinned_policy`: `flexible` *(mặc định: vẫn cho failover/leo thang/chia pha khi ghim model)* hoặc `strict` *(khóa cứng model ghim, tắt chia pha)*.',
-            '• `capability_mode`: `tier_first` *(mặc định: ưu tiên bậc tải trước, xếp hạng vai trò cùng bậc)* hoặc `capability_first` *(ưu tiên capability trước bậc tải)*.',
-          ].join('\n'),
+          name: '3️⃣ Thử phân bậc 0-token',
+          value: 'Dùng `/model test:<câu lệnh mẫu>` để xem trước vai trò, bậc tải, model được chọn và kế hoạch chia pha mà **không tốn quota**.',
         },
       ],
-      footer: { text: 'Gợi ý: /setting • /tier tier:auto split:auto • /model action:status • /model action:test' },
+      footer: { text: 'Gợi ý: /model • /model test:thiết kế schema • /help topic:tasks' },
       timestamp: new Date().toISOString(),
     };
   }
 
   if (norm === 'tasks') {
     return {
-      title: `⚡ Điều khiển Task, Thread & HITL (${brandLabel})`,
-      description: 'Luồng giao việc tự nhiên qua kênh/forum đã gắn project hoặc chạy lệnh lẻ:',
+      title: `⚡ Điều khiển Task, /compact & HITL (${brandLabel})`,
+      description: 'Luồng giao việc qua kênh/forum đã gắn project hoặc chạy nhanh bằng `/run`:',
       color: COLOR_LOW,
       fields: [
         {
-          name: 'Chat trực tiếp theo Thread / Forum',
-          value:
-            'Nhắn tin thẳng vào kênh đã `/bind` hoặc tạo bài trong `/forum` → bot tự mở thread riêng, giữ `conversationId` riêng cho từng CLI và cập nhật thẻ tiến độ trực tiếp.',
+          name: 'Quy trình `/run` mới',
+          value: [
+            '• `/run prompt:...` (mặc định `workflow:plan`) — Chỉ đọc, phân tích & lập kế hoạch.',
+            '• `/run prompt:... workflow:grill` — Hỏi ngược từng câu (kèm gợi ý) để chốt yêu cầu.',
+            '• `/run prompt:... workflow:goal` — Tự chủ thực hiện & kiểm chứng đến khi xong (theo mode của project).',
+            '• Tùy chọn phụ: `tier`, `split`, `harness` (`all` = song song mọi CLI), `isolation:worktree`.',
+          ].join('\n'),
         },
         {
-          name: 'Lệnh điều khiển nhanh',
+          name: 'Quản lý phiên & Hàng đợi',
           value: [
-            '• `/run prompt:... [tier] [split] [harness] [isolation]` — Xếp hàng task `--mode plan`.',
+            '• `/compact [focus]` — Tóm tắt thread thành checkpoint gọn rồi mở phiên CLI mới cho nhẹ quota.',
+            '• `/new` — Xóa sạch phiên hội thoại & checkpoint để bắt đầu từ đầu.',
             '• `/stop` (hoặc nút **⏹ Stop** trên thẻ) — Dừng ngay task đang chạy.',
-            '• `/new` — Reset ngữ cảnh hội thoại của thread hiện tại.',
-            '• `/busy mode:queue|steer` — Xếp hàng chờ (`queue`) hoặc bẻ lái sang tin mới (`steer`).',
-            '• `/pause` / `/resume` — Tạm dừng hoặc mở lại hàng đợi single-flight.',
+            '• `/status` — Xem trạng thái trực tiếp kèm nút **⏸ Tạm dừng / ▶ Tiếp tục** hàng đợi.',
           ].join('\n'),
         },
         {
           name: 'Cổng an toàn HITL (Fail-Closed)',
           value:
-            'Mọi thao tác chạm secret/lệnh hệ thống/`git push`/xóa file tự dừng chờ duyệt qua thẻ **Approve / Reject / Pause**.',
+            'Mọi thao tác chạm secret, lệnh hệ thống, `git push` hoặc xóa file tự dừng chờ duyệt qua thẻ **Approve / Reject / Pause**.',
         },
       ],
-      footer: { text: 'Gợi ý: /status • /kanban • /help topic:worktree' },
+      footer: { text: 'Gợi ý: /status • /compact • /help topic:project' },
       timestamp: new Date().toISOString(),
     };
   }
 
-  if (norm === 'worktree') {
+  if (norm === 'project') {
     return {
-      title: `🌿 Git Worktree Cô lập & Chạy song song Đa CLI`,
-      description: 'Giữ nhánh `main` sạch tuyệt đối khi thử nghiệm hoặc chạy nhiều CLI cùng lúc:',
+      title: `📁 /project, Git Worktree & Chạy song song Đa CLI`,
+      description: 'Quản lý cấu hình kênh/project và cô lập nhánh git an toàn:',
       color: COLOR_RESOLVED,
       fields: [
         {
-          name: 'Cô lập Worktree theo Thread / Project',
-          value:
-            'Bật bằng `/mode isolation:worktree` (hoặc lúc `/bind`, `/forum`). Mỗi thread làm việc trên nhánh git riêng và báo `diff --stat` ngay trên thẻ hoàn tất.',
+          name: 'Subcommand `/project`',
+          value: [
+            '• `/project config` — Bảng tương tác chỉnh `mode` (`turbo`/`accept-edits`/`plan`), `isolation`, và `busy` (`queue`/`steer`).',
+            '• `/project bind` — Gắn kênh/forum hiện tại với thư mục dự án trong allowlist.',
+            '• `/project forum` — Tạo Forum mới và tự gắn với workspace.',
+            '• `/project kanban` — Xem bảng Kanban tiến độ của project.',
+          ].join('\n'),
         },
         {
-          name: 'Đối chiếu song song Đa CLI (`harness:all`)',
+          name: 'Subcommand `/worktree`',
           value:
-            'Chạy `/run prompt:... harness:all isolation:worktree` để tự tạo worktree độc lập cho từng CLI đang bật (`agy`, `claude`, `codex`).',
+            '`/worktree list` • `/worktree inspect target:<id>` • `/worktree cleanup` • `/worktree remove target:<id>` • `/worktree prune`',
         },
         {
-          name: 'Quản lý & Dọn dẹp',
+          name: 'Đối chiếu song song Đa CLI',
           value:
-            '`/worktree action:list` • `/worktree action:inspect target:<id>` • `/worktree action:cleanup` • `/worktree action:remove`',
+            'Chạy `/run prompt:... harness:all isolation:worktree` để tự tạo worktree riêng cho từng CLI đang bật (`agy`, `claude`, `codex`).',
         },
       ],
-      footer: { text: 'Gợi ý: /worktree action:list • /mode harness:auto isolation:worktree' },
+      footer: { text: 'Gợi ý: /project config • /worktree list' },
       timestamp: new Date().toISOString(),
     };
   }
 
   if (norm === 'memory') {
     return {
-      title: `📚 Bộ nhớ kép (Dual-Memory) & Dynamic Skills Hub`,
-      description: 'Tách bạch rõ ghi chú cá nhân, thói quen vận hành và bài học kỹ thuật đã kiểm chứng:',
+      title: `📚 /learn, /memory & Dynamic Skills Hub`,
+      description: 'Học có duyệt, lưu trữ rõ ràng giữa ghi chú cá nhân, thói quen và bài học kỹ thuật:',
       color: COLOR_RUNNING,
       fields: [
         {
-          name: 'Hồ sơ & Ghi chú cá nhân (Cục bộ)',
+          name: '🎓 `/learn [focus]` (Mới)',
+          value:
+            'Đọc lại lịch sử thread hiện tại, rút trích ghi chú `MEMORY.md`, thói quen `USER.md` & bài học Core rồi gửi **thẻ duyệt** (Lưu tất cả / Chỉ Memory / Chỉ Lesson / Bỏ qua).',
+        },
+        {
+          name: 'Subcommand `/memory`',
           value: [
-            '• `/remember note:...` & `/user` (mặc định `view`) — Hồ sơ `USER.md`; xem chờ duyệt bằng `/user action:proposals`.',
-            '• `/memory` (mặc định `view`, hỗ trợ `add|patch|remove|compact|audit|archive|supersede|promote|sync`) — Sổ tay `MEMORY.md` cá nhân & bảo trì bài học Core.',
-            '• `/recall query:... [scope]` — Tìm kiếm toàn văn FTS5 lịch sử phiên & kết quả cũ.',
+            '• `/memory view` • `/memory add text:...` • `/memory edit action:patch|remove ...`',
+            '• `/memory find query:...` — Tìm lịch sử cũ bằng SQLite FTS5.',
+            '• `/memory profile` — Quản lý hồ sơ `USER.md` & duyệt đề xuất thói quen.',
+            '• `/memory maintain action:compact|audit|archive|supersede|promote|sync`',
           ].join('\n'),
         },
         {
-          name: 'Dynamic Skills Hub',
+          name: 'Subcommand `/skills`',
           value:
-            '`/skills action:list|propose|candidates|review|preview|approve|partial|merge|reject` — Đề xuất & thẩm định `SKILL.md` (xem chờ duyệt bằng `/skills action:candidates`).',
+            '`/skills list` • `/skills candidates` • `/skills propose` • `/skills review` • `/skills preview` • `/skills decide`',
         },
       ],
-      footer: { text: 'Gợi ý: /skills action:candidates • /user action:proposals • /recall query:router' },
+      footer: { text: 'Gợi ý: /learn • /memory view • /skills candidates' },
       timestamp: new Date().toISOString(),
     };
   }
@@ -1974,53 +2021,48 @@ export function buildHelpEmbed(topic?: string, brandLabel = 'the Assistant'): Re
       color: COLOR_LOW,
       fields: [
         {
+          name: 'Subcommand `/radar`',
+          value: '`/radar status` • `/radar scan [topic] [limit] [days] [dry_run]` • `/radar list` • `/radar reset` • `/radar cleanup`',
+        },
+        {
           name: 'Quy trình 4 bước trên thẻ tương tác',
           value: [
-            '1. `/radar action:scan` → Đăng thẻ repo kèm kiểm tra prompt-injection.',
-            '2. **🔍 Khảo sát code (Sandbox 1 → Đối chiếu nội bộ):** Clone chỉ-đọc cô lập để trích xuất repo ngoài, rồi tự đối chiếu với mã nguồn thật của project nội bộ.',
-            '3. **💡 Plan Ý tưởng / 🧪 Benchmark:** Lập kế hoạch cho project đích đã chọn.',
-            '4. **🚀 Triển khai (Sandbox 2 Worktree):** Code & chạy test trên nhánh tạm, duyệt giữ hoặc dọn sạch.',
+            '1. `/radar scan` → Đăng thẻ repo kèm kiểm tra prompt-injection.',
+            '2. **🔍 Khảo sát code:** Clone chỉ-đọc cô lập rồi đối chiếu mã nguồn project nội bộ.',
+            '3. **💡 Plan Ý tưởng / 🧪 Benchmark:** Lập kế hoạch cho project đích.',
+            '4. **🚀 Triển khai:** Code & test trên worktree tạm, duyệt giữ hoặc dọn sạch.',
           ].join('\n'),
         },
       ],
-      footer: { text: 'Gợi ý: /radar • /radar action:list • /radar action:scan dry_run:true' },
+      footer: { text: 'Gợi ý: /radar status • /radar scan dry_run:true' },
       timestamp: new Date().toISOString(),
     };
   }
 
   return {
-    title: `🧭 Bảng điều khiển Slash (/) — ${brandLabel}`,
+    title: `🧭 15 Lệnh Slash (/) Tối ưu — ${brandLabel}`,
     description:
-      'Gõ `/` trên Discord để chọn nhanh (hỗ trợ mô tả tiếng Việt tự động). Dùng `/help topic:<chuyên-mục>` để xem sâu từng phần:',
+      'Gõ `/` trên Discord để chọn nhanh (có mô tả tiếng Việt & subcommand chuẩn). Xem sâu bằng `/help topic:<chuyên-mục>`:',
     color: COLOR_RUNNING,
     fields: [
       {
-        name: '⚙️ Cài đặt ban đầu & Chính sách Định tuyến (/setting)',
-        value:
-          'Xem/đổi ngay không cần restart: `/setting` (`pinned_policy: flexible|strict` • `capability_mode: tier_first|capability_first` • `reset: defaults`). Giá trị gốc đặt trong `.env` lúc cài đặt.',
+        name: '⚡ Làm việc hằng ngày (5 lệnh)',
+        value: '`/run` _(plan/grill/goal)_ • `/compact` _(nén phiên)_ • `/stop` • `/new` • `/status` _(có nút Pause/Resume)_',
       },
       {
-        name: '⚡ Task & Luồng hội thoại',
-        value: '`/run` • `/status` • `/stop` • `/new` • `/busy` • `/pause` • `/resume` • `/kanban`',
+        name: '🎛️ Model & Project (3 lệnh)',
+        value: '`/model` _(Bảng dropdown chọn nhanh + `test`)_ • `/project` _(config/bind/forum/kanban)_ • `/worktree`',
       },
       {
-        name: '🧠 Phân bậc tải & Chọn Model',
-        value: '`/model` _(status / catalog / test 0-token / set / clear)_ • `/tier` _(auto/fast/low/medium/high + split)_ • `/mode`',
+        name: '🎓 Học & Bộ nhớ (2 lệnh)',
+        value: '`/learn` _(rút trích bài học có thẻ duyệt)_ • `/memory` _(view/add/edit/find/profile/maintain)_',
       },
       {
-        name: '📁 Project & Git Worktree',
-        value: '`/bind` • `/forum` • `/worktree` _(list / inspect / cleanup / remove / prune)_',
-      },
-      {
-        name: '📚 Bộ nhớ, Skills & Radar',
-        value: '`/memory` • `/recall` • `/remember` • `/user` • `/skills` • `/radar`',
-      },
-      {
-        name: '🖥️ Quota & Dàn máy (Fleet)',
-        value: '`/usage` _(limit / project)_ • `/fleet` _(tổng hợp hoặc chi tiết từng node)_',
+        name: '🛠️ Tiện ích & Giám sát (5 lệnh)',
+        value: '`/skills` • `/radar` • `/usage` _(limit/project)_ • `/fleet` • `/help`',
       },
     ],
-    footer: { text: 'Chuyên mục chi tiết: /help topic:routing • tasks • worktree • memory • radar' },
+    footer: { text: 'Chuyên mục: /help topic:model • tasks • project • memory • radar' },
     timestamp: new Date().toISOString(),
   };
 }
@@ -2395,7 +2437,7 @@ export function buildRoutingSettingsEmbed(input: {
   projectSummary?: string;
 }): Record<string, unknown> {
   const sourceLabel = (src: 'runtime' | 'env' | 'default'): string =>
-    src === 'runtime' ? 'runtime `/setting`' : src === 'env' ? '`.env` install' : 'default';
+    src === 'runtime' ? 'runtime `/model`' : src === 'env' ? '`.env` install' : 'default';
   const pinDesc = input.pinnedModelPolicy === 'strict'
     ? '**`strict`** — Khóa cứng model ghim (tắt chia pha 2 bước, failover & leo thang khi đang ghim).'
     : '**`flexible`** — Vẫn cho failover, leo thang & chia pha bỏ qua model ghim khi cần.';
@@ -2404,7 +2446,7 @@ export function buildRoutingSettingsEmbed(input: {
     : '**`tier_first`** — Ưu tiên thứ tự bậc tải (`tIdx`) trước; chỉ lọc capability khi truyền tường minh.';
 
   return {
-    title: truncate(input.title ?? '⚙️ Cài đặt Định tuyến & Chính sách Model (/setting)', 250),
+    title: truncate(input.title ?? '⚙️ Cài đặt Định tuyến & Chính sách Model', 250),
     description:
       'Có thể cấu hình sẵn trong `.env` lúc cài đặt hoặc đổi nóng ngay tại đây (lưu trong SQLite `daemon_state`).',
     color: COLOR_RUNNING,
@@ -2423,13 +2465,540 @@ export function buildRoutingSettingsEmbed(input: {
       {
         name: 'Cách dùng nhanh',
         value: [
-          '• `/setting pinned_policy:flexible|strict`',
-          '• `/setting capability_mode:tier_first|capability_first`',
-          '• `/setting reset:defaults` _(trả về mặc định `.env`)_',
+          '• `/model` → nút **Ghim: Linh hoạt / Khóa cứng**',
+          '• `/model` → nút **Ưu tiên: Bậc tải / Năng lực**',
         ].join('\n'),
       },
     ],
-    footer: { text: 'Xem hướng dẫn đầy đủ: /help • /help topic:routing' },
+    footer: { text: 'Xem hướng dẫn đầy đủ: /help • /help topic:model' },
     timestamp: new Date().toISOString(),
+  };
+}
+
+export interface ModelSetupPanelInput {
+  projectName?: string | null;
+  hasProject: boolean;
+  defaultHarness: 'auto' | 'agy' | 'claude' | 'codex';
+  defaultTier: 'auto' | 'fast' | 'low' | 'medium' | 'high';
+  splitStrategy: 'auto' | 'single' | 'phased';
+  preferredModel: string | null;
+  pinnedModelPolicy: 'flexible' | 'strict';
+  capabilityMode: 'tier_first' | 'capability_first';
+  enabledHarnesses: readonly ('agy' | 'claude' | 'codex')[];
+  availableModels: ReadonlyArray<{ slug: string; displayName: string }>;
+  showMatrix?: boolean;
+  matrixLines?: readonly string[];
+  cooldownSummary?: string;
+  feedbackNote?: string;
+}
+
+function modelSortScore(slug: string, displayName: string): number {
+  const hay = `${slug} ${displayName}`.toLowerCase();
+  if (hay.includes('orchestrator')) return 1;
+  return 10;
+}
+
+export function buildModelSetupPanelPayload(input: ModelSetupPanelInput): DiscordMessagePayload {
+  const modelOptions: DiscordSelectMenuOption[] = [
+    {
+      label: truncate('🔄 Tự động theo bậc tải (khuyên dùng)', 100),
+      value: '__auto__',
+      description: truncate('Để bộ định tuyến tự chọn & xoay model', 100),
+      default: !input.preferredModel,
+    },
+  ];
+  const seenValues = new Set<string>(['__auto__']);
+
+  const sortedAgy = [...input.availableModels].sort(
+    (a, b) => modelSortScore(a.slug, a.displayName) - modelSortScore(b.slug, b.displayName),
+  );
+  // Reserve room for Claude (2), Codex (1), and custom pinned (1).
+  const maxAgyOptions = 20;
+  for (const m of sortedAgy) {
+    if (modelOptions.length >= 1 + maxAgyOptions) break;
+    const rawValue = `agy:${m.slug}`.slice(0, 100);
+    if (seenValues.has(rawValue)) continue;
+    seenValues.add(rawValue);
+    const matchesPinned = Boolean(
+      input.preferredModel &&
+      (input.preferredModel.toLowerCase() === m.slug.toLowerCase() ||
+        input.preferredModel.toLowerCase() === m.displayName.toLowerCase()),
+    );
+    modelOptions.push({
+      label: truncate(m.displayName || m.slug, 100),
+      value: rawValue,
+      description: truncate(`Antigravity CLI • ${m.slug}`, 100),
+      default: matchesPinned,
+    });
+  }
+
+  // Never offer Haiku in the direct chat model picker (delegated worker only).
+  if (input.enabledHarnesses.includes('claude')) {
+    const claudeChoices: Array<{ label: string; value: string; match: string; desc: string }> = [
+      {
+        label: 'Claude Opus (kiến trúc / audit sâu)',
+        value: 'claude:opus',
+        match: 'opus',
+        desc: 'Claude Code CLI • tự chuyển CLI sang claude',
+      },
+      {
+        label: 'Claude Sonnet (cân bằng / coding)',
+        value: 'claude:sonnet',
+        match: 'sonnet',
+        desc: 'Claude Code CLI • tự chuyển CLI sang claude',
+      },
+    ];
+    for (const c of claudeChoices) {
+      if (modelOptions.length >= 24) break;
+      const matchesPinned = Boolean(
+        input.preferredModel &&
+        input.preferredModel.toLowerCase().includes(c.match),
+      );
+      modelOptions.push({
+        label: truncate(c.label, 100),
+        value: c.value,
+        description: truncate(c.desc, 100),
+        default: matchesPinned,
+      });
+      seenValues.add(c.value);
+    }
+  }
+
+  if (input.enabledHarnesses.includes('codex') && modelOptions.length < 24) {
+    const matchesCodex = Boolean(
+      !input.preferredModel && input.defaultHarness === 'codex',
+    );
+    modelOptions.push({
+      label: 'Codex CLI (mặc định)',
+      value: 'codex:default',
+      description: 'Tự chuyển CLI sang Codex (dùng model mặc định)',
+      default: matchesCodex,
+    });
+    seenValues.add('codex:default');
+  }
+
+  const hasSelected = modelOptions.some((o) => o.default);
+  if (input.preferredModel && !hasSelected) {
+    if (modelOptions.length >= 25) {
+      modelOptions.pop();
+    }
+    const pinnedVal = `agy:${input.preferredModel}`.slice(0, 100);
+    modelOptions.push({
+      label: truncate(`📌 ${input.preferredModel} (đang ghim)`, 100),
+      value: pinnedVal,
+      description: 'Model đang ghim hiện tại',
+      default: true,
+    });
+  }
+
+  const harnessOptions: DiscordSelectMenuOption[] = [
+    {
+      label: 'Tự động (Auto)',
+      value: 'auto',
+      description: 'Bộ định tuyến tự chọn CLI phù hợp',
+      default: input.defaultHarness === 'auto',
+    },
+    {
+      label: `Antigravity CLI${input.enabledHarnesses.includes('agy') ? '' : ' (đang tắt)'}`,
+      value: 'agy',
+      description: 'Dùng agy CLI',
+      default: input.defaultHarness === 'agy',
+    },
+    {
+      label: `Claude Code CLI${input.enabledHarnesses.includes('claude') ? '' : ' (đang tắt)'}`,
+      value: 'claude',
+      description: 'Dùng claude CLI (Opus / Sonnet)',
+      default: input.defaultHarness === 'claude',
+    },
+    {
+      label: `Codex CLI${input.enabledHarnesses.includes('codex') ? '' : ' (đang tắt)'}`,
+      value: 'codex',
+      description: 'Dùng OpenAI codex CLI',
+      default: input.defaultHarness === 'codex',
+    },
+  ];
+
+  const tierOptions: DiscordSelectMenuOption[] = [
+    { label: 'Auto — Tự động theo độ khó (Khuyên dùng)', value: 'auto', default: input.defaultTier === 'auto' },
+    { label: 'Fast — Siêu nhanh / hỏi đáp ngắn', value: 'fast', default: input.defaultTier === 'fast' },
+    { label: 'Low — Nhẹ / sửa 1 file, config', value: 'low', default: input.defaultTier === 'low' },
+    { label: 'Medium — Cân bằng / tính năng, test', value: 'medium', default: input.defaultTier === 'medium' },
+    { label: 'High — Nặng / kiến trúc, gỡ lỗi sâu', value: 'high', default: input.defaultTier === 'high' },
+  ];
+
+  const splitOptions: DiscordSelectMenuOption[] = [
+    { label: 'Auto — Tự chia pha khi gặp việc nặng', value: 'auto', default: input.splitStrategy === 'auto' },
+    { label: 'Single — Chạy thẳng 1 lượt duy nhất', value: 'single', default: input.splitStrategy === 'single' },
+    { label: 'Phased — Luôn chia 2 pha (Plan → Code)', value: 'phased', default: input.splitStrategy === 'phased' },
+  ];
+
+  const pinPolicyLabel = input.pinnedModelPolicy === 'strict'
+    ? '🔒 Khóa cứng (`strict` — tắt chia pha & failover khi ghim)'
+    : '🔓 Linh hoạt (`flexible` — vẫn failover & chia pha khi cần)';
+  const capModeLabel = input.capabilityMode === 'capability_first'
+    ? '🎯 Ưu tiên Năng lực (`capability_first`)'
+    : '🎯 Ưu tiên Bậc tải (`tier_first`)';
+
+  const statusLine = input.preferredModel
+    ? `Đang ghim **\`${redactSecrets(input.preferredModel)}\`**`
+    : 'Đang chạy **Tự động theo bậc tải**';
+
+  const fields: DiscordEmbedField[] = [
+    {
+      name: input.hasProject ? `Project: ${redactSecrets(input.projectName || 'unknown')}` : 'Chưa gắn project',
+      value: input.hasProject
+        ? `${statusLine}\nCLI: \`${input.defaultHarness}\` • Bậc tải: \`${input.defaultTier}\` • Chia pha: \`${input.splitStrategy}\``
+        : 'Kênh này chưa gắn project (`/project bind`). Bạn vẫn chỉnh được chính sách toàn cục bên dưới.',
+    },
+    {
+      name: 'Chính sách toàn cục',
+      value: `${pinPolicyLabel}\n${capModeLabel}`,
+    },
+  ];
+
+  if (input.showMatrix && input.matrixLines && input.matrixLines.length > 0) {
+    fields.push({
+      name: 'Ma trận Bậc tải → Model hiện hành',
+      value: truncate(input.matrixLines.join('\n'), 1000),
+    });
+  }
+  if (input.showMatrix && input.cooldownSummary) {
+    fields.push({
+      name: 'Cooldown / Circuit Breaker',
+      value: truncate(input.cooldownSummary, 600),
+    });
+  }
+  if (input.feedbackNote) {
+    fields.push({
+      name: 'Cập nhật gần nhất',
+      value: truncate(redactSecrets(input.feedbackNote), 300),
+    });
+  }
+
+  return {
+    embeds: [
+      {
+        title: '🎛️ Cài đặt Model & Định tuyến',
+        description: input.hasProject
+          ? 'Chọn trực tiếp ở 4 ô bên dưới — thay đổi áp dụng ngay, không cần gõ slug:'
+          : 'Chạy trong kênh đã `/project bind` để chỉnh riêng model/CLI/bậc tải cho project.',
+        color: COLOR_RUNNING,
+        fields,
+        footer: { text: truncate('Thử phân tải 0-token: /model test:<câu lệnh>', DISCORD_EMBED_FOOTER_MAX_LEN) },
+        timestamp: new Date().toISOString(),
+      },
+    ],
+    components: [
+      {
+        type: 1,
+        components: [
+          {
+            type: 3,
+            custom_id: buildPanelCustomId('model', 'pick_model'),
+            placeholder: '1) Chọn Model (hoặc Tự động)',
+            min_values: 1,
+            max_values: 1,
+            disabled: !input.hasProject,
+            options: modelOptions,
+          },
+        ],
+      },
+      {
+        type: 1,
+        components: [
+          {
+            type: 3,
+            custom_id: buildPanelCustomId('model', 'pick_harness'),
+            placeholder: '2) Chọn CLI Harness',
+            min_values: 1,
+            max_values: 1,
+            disabled: !input.hasProject,
+            options: harnessOptions,
+          },
+        ],
+      },
+      {
+        type: 1,
+        components: [
+          {
+            type: 3,
+            custom_id: buildPanelCustomId('model', 'pick_tier'),
+            placeholder: '3) Chọn Bậc tải mặc định',
+            min_values: 1,
+            max_values: 1,
+            disabled: !input.hasProject,
+            options: tierOptions,
+          },
+        ],
+      },
+      {
+        type: 1,
+        components: [
+          {
+            type: 3,
+            custom_id: buildPanelCustomId('model', 'pick_split'),
+            placeholder: '4) Chọn Chia pha (Split)',
+            min_values: 1,
+            max_values: 1,
+            disabled: !input.hasProject,
+            options: splitOptions,
+          },
+        ],
+      },
+      {
+        type: 1,
+        components: [
+          {
+            type: 2,
+            style: 3,
+            label: '🤖 Về Tự động',
+            custom_id: buildPanelCustomId('model', 'reset_auto'),
+            disabled: !input.hasProject,
+          },
+          {
+            type: 2,
+            style: 2,
+            label: input.pinnedModelPolicy === 'strict' ? '🔒 Ghim: Khóa cứng' : '🔓 Ghim: Linh hoạt',
+            custom_id: buildPanelCustomId('model', 'toggle_pin_policy'),
+          },
+          {
+            type: 2,
+            style: 2,
+            label: input.capabilityMode === 'capability_first' ? '🎯 Ưu tiên: Năng lực' : '🎯 Ưu tiên: Bậc tải',
+            custom_id: buildPanelCustomId('model', 'toggle_cap_mode'),
+          },
+          {
+            type: 2,
+            style: 1,
+            label: input.showMatrix ? '📋 Ẩn ma trận' : '📊 Xem ma trận',
+            custom_id: buildPanelCustomId('model', input.showMatrix ? 'hide_matrix' : 'show_matrix'),
+          },
+        ],
+      },
+    ],
+  };
+}
+
+export interface ProjectConfigPanelInput {
+  projectName: string;
+  workdir: string;
+  defaultMode: 'turbo' | 'accept-edits' | 'plan';
+  isolationMode: 'none' | 'worktree';
+  busyInputMode: 'queue' | 'steer';
+  defaultHarness: string;
+  defaultTier: string;
+  feedbackNote?: string;
+}
+
+export function buildProjectConfigPanelPayload(input: ProjectConfigPanelInput): DiscordMessagePayload {
+  const fields: DiscordEmbedField[] = [
+    {
+      name: 'Cấu hình hiện hành',
+      value: [
+        `• Chế độ chạy: \`${input.defaultMode}\``,
+        `• Worktree: \`${input.isolationMode}\``,
+        `• Khi thread bận: \`${input.busyInputMode}\``,
+        `• CLI / Bậc tải: \`${input.defaultHarness}\` / \`${input.defaultTier}\` _(chỉnh ở \`/model\`)_`,
+        `• Thư mục: \`${redactSecrets(input.workdir)}\``,
+      ].join('\n'),
+    },
+  ];
+  if (input.feedbackNote) {
+    fields.push({ name: 'Cập nhật gần nhất', value: truncate(redactSecrets(input.feedbackNote), 300) });
+  }
+  return {
+    embeds: [
+      {
+        title: truncate(`⚙️ Cấu hình Project — ${redactSecrets(input.projectName)}`, 250),
+        description: 'Chọn nhanh chế độ chạy, cô lập worktree và cách xử lý khi thread đang bận:',
+        color: COLOR_RUNNING,
+        fields,
+        footer: { text: 'Policy Gate + HITL luôn bảo vệ secret và thao tác phá hoại' },
+        timestamp: new Date().toISOString(),
+      },
+    ],
+    components: [
+      {
+        type: 1,
+        components: [
+          {
+            type: 3,
+            custom_id: buildPanelCustomId('project', 'pick_mode'),
+            placeholder: 'Chọn chế độ chạy (mode)',
+            min_values: 1,
+            max_values: 1,
+            options: [
+              { label: 'turbo — Tự sửa & test (có HITL)', value: 'turbo', default: input.defaultMode === 'turbo' },
+              { label: 'accept-edits — Sửa file có kiểm soát', value: 'accept-edits', default: input.defaultMode === 'accept-edits' },
+              { label: 'plan — Chỉ đọc & lập kế hoạch', value: 'plan', default: input.defaultMode === 'plan' },
+            ],
+          },
+        ],
+      },
+      {
+        type: 1,
+        components: [
+          {
+            type: 3,
+            custom_id: buildPanelCustomId('project', 'pick_isolation'),
+            placeholder: 'Chọn cô lập git worktree',
+            min_values: 1,
+            max_values: 1,
+            options: [
+              { label: 'none — Chạy trực tiếp trên workspace', value: 'none', default: input.isolationMode === 'none' },
+              { label: 'worktree — Nhánh git worktree cô lập', value: 'worktree', default: input.isolationMode === 'worktree' },
+            ],
+          },
+        ],
+      },
+      {
+        type: 1,
+        components: [
+          {
+            type: 2,
+            style: input.busyInputMode === 'steer' ? 1 : 2,
+            label: input.busyInputMode === 'steer'
+              ? '🔀 Khi bận: Bẻ lái (steer)'
+              : '📥 Khi bận: Xếp hàng (queue)',
+            custom_id: buildPanelCustomId('project', 'toggle_busy'),
+          },
+        ],
+      },
+    ],
+  };
+}
+
+export function buildStatusPanelComponents(paused: boolean): Array<{
+  type: 1;
+  components: DiscordMessageComponent[];
+}> {
+  return [
+    {
+      type: 1,
+      components: [
+        {
+          type: 2,
+          style: paused ? 3 : 2,
+          label: paused ? '▶ Tiếp tục hàng đợi' : '⏸ Tạm dừng hàng đợi',
+          custom_id: buildPanelCustomId('status', 'toggle_pause'),
+        },
+      ],
+    },
+  ];
+}
+
+export interface LearnReviewCardInput {
+  bundleId: string;
+  projectName?: string | null;
+  memoryItems: readonly string[];
+  userItems: readonly string[];
+  lessonItems: ReadonlyArray<{ title: string; content: string; tags: readonly string[]; verified: boolean }>;
+  status?: 'pending' | 'applied' | 'rejected';
+  decidedBy?: string | null;
+  summaryNote?: string | null;
+}
+
+export function buildLearnReviewCardPayload(input: LearnReviewCardInput): DiscordMessagePayload {
+  const status = input.status ?? 'pending';
+  const fields: DiscordEmbedField[] = [];
+  const memCount = input.memoryItems.length + input.userItems.length;
+  const lessonCount = input.lessonItems.length;
+
+  if (input.memoryItems.length > 0) {
+    fields.push({
+      name: `🧠 Ghi chú MEMORY.md (${input.memoryItems.length})`,
+      value: truncate(input.memoryItems.map((m) => `• ${redactSecrets(m)}`).join('\n'), 950),
+    });
+  }
+  if (input.userItems.length > 0) {
+    fields.push({
+      name: `👤 Thói quen USER.md (${input.userItems.length})`,
+      value: truncate(input.userItems.map((u) => `• ${redactSecrets(u)}`).join('\n'), 950),
+    });
+  }
+  if (input.lessonItems.length > 0) {
+    fields.push({
+      name: `📘 Bài học Core (${input.lessonItems.length})`,
+      value: truncate(
+        input.lessonItems
+          .map((l) => `• **${redactSecrets(l.title)}**: ${truncate(redactSecrets(l.content), 220)}`)
+          .join('\n'),
+        950,
+      ),
+    });
+  }
+  if (input.summaryNote) {
+    fields.push({
+      name: 'Kết quả xử lý',
+      value: truncate(redactSecrets(input.summaryNote), 900),
+    });
+  }
+
+  const title =
+    status === 'applied'
+      ? '✅ Đã lưu đề xuất từ /learn'
+      : status === 'rejected'
+        ? '❌ Đã bỏ qua đề xuất /learn'
+        : '🎓 Đề xuất rút trích từ phiên (/learn)';
+  const color =
+    status === 'applied'
+      ? COLOR_LOW
+      : status === 'rejected'
+        ? COLOR_REJECTED
+        : COLOR_RUNNING;
+  const desc =
+    status === 'pending'
+      ? `Tìm thấy **${memCount}** mục ghi chú/thói quen và **${lessonCount}** bài học${input.projectName ? ` từ project **${redactSecrets(input.projectName)}**` : ''}. Chọn mục muốn lưu:`
+      : `Đã xử lý bởi ${input.decidedBy ? `<@${input.decidedBy}>` : 'operator'}.`;
+
+  const components: Array<{ type: 1; components: DiscordMessageComponent[] }> =
+    status === 'pending'
+      ? [
+          {
+            type: 1,
+            components: [
+              {
+                type: 2,
+                style: 3,
+                label: '✅ Lưu tất cả',
+                custom_id: buildPanelCustomId('learn', 'approve_all', input.bundleId),
+              },
+              {
+                type: 2,
+                style: 1,
+                label: '🧠 Chỉ lưu Memory',
+                custom_id: buildPanelCustomId('learn', 'approve_memory', input.bundleId),
+                disabled: memCount === 0,
+              },
+              {
+                type: 2,
+                style: 1,
+                label: '📘 Chỉ lưu Lesson',
+                custom_id: buildPanelCustomId('learn', 'approve_lessons', input.bundleId),
+                disabled: lessonCount === 0,
+              },
+              {
+                type: 2,
+                style: 4,
+                label: '❌ Bỏ qua',
+                custom_id: buildPanelCustomId('learn', 'reject', input.bundleId),
+              },
+            ],
+          },
+        ]
+      : [];
+
+  return {
+    embeds: [
+      {
+        title,
+        description: truncate(desc, 4000),
+        color,
+        fields,
+        footer: { text: truncate(`bundle:${input.bundleId}`, DISCORD_EMBED_FOOTER_MAX_LEN) },
+        timestamp: new Date().toISOString(),
+      },
+    ],
+    components,
   };
 }

@@ -176,6 +176,7 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
     config: options.discordConfig,
     onHitlDecision: async (event) => orchestrator.handleHitlDecision(event),
     onProposalDecision: async (event) => taskQueue.handleProposalDecision(event),
+    onPanelAction: async (event) => taskQueue.handlePanelAction(event),
     ...(options.discordConfig.slashCommandsEnabled
       ? { onSlashCommand: async (event) => taskQueue.handleSlashCommand(event) }
       : {}),

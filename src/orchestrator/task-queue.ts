@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import type { ClaudePlanLimitBucket } from '../adapters/claude-code-cli-adapter.ts';
 import os from 'node:os';
@@ -25,9 +26,13 @@ import {
   buildHotRepoResolvedCardUpdate,
   buildHotRepoWorktreeReviewCardPayload,
   buildKanbanBoardEmbed,
+  buildLearnReviewCardPayload,
+  buildModelSetupPanelPayload,
+  buildProjectConfigPanelPayload,
   buildProposalResolvedCardUpdate,
   buildRoutingSettingsEmbed,
   buildSkillProposalCardPayload,
+  buildStatusPanelComponents,
   buildTaskProgressCardPayload,
   buildTaskProgressFinishedPayload,
   buildUsageQuotaEmbed,
@@ -43,6 +48,8 @@ import type {
   DiscordChannelInfo,
   DiscordMessageCreateEvent,
   FetchLike,
+  PanelActionEvent,
+  PanelActionOutcome,
   ProposalDecisionEvent,
   ProposalDecisionOutcome,
   SlashCommandEvent,
@@ -50,6 +57,7 @@ import type {
   TaskStopEvent,
   TaskStopOutcome,
 } from '../discord/gateway.ts';
+import type { SlashCommandName } from '../discord/commands.ts';
 import {
   MAX_PERSONAL_MEMORY_CHARS,
   MAX_USER_PROFILE_CHARS,
@@ -95,6 +103,8 @@ import {
   shouldRequeueTaskOnHitlApproval,
   type AssistantStore,
   type BusyInputMode,
+  type LearnBundleLessonItem,
+  type LearnBundleRecord,
   type PinnedModelPolicy,
   type ProjectDefaultMode,
   type ProjectDefaultTier,
@@ -412,6 +422,7 @@ export class SingleFlightTaskQueue {
   enqueueFromCommand(input: {
     prompt: string;
     workdir?: string;
+    mode?: ProjectDefaultMode;
     isolation?: IsolationMode;
     harness?: ProjectHarness;
     perHarnessWorktree?: boolean;
@@ -441,7 +452,7 @@ export class SingleFlightTaskQueue {
     const task = this.store.enqueueTask({
       prompt,
       workdir: safeWorkdir,
-      mode: 'plan',
+      mode: input.mode ?? 'plan',
       ...(effectiveIsolation ? { isolationMode: effectiveIsolation } : {}),
       ...(input.harness ? { harness: input.harness } : {}),
       ...(input.perHarnessWorktree ? { perHarnessWorktree: true } : {}),
@@ -1722,8 +1733,106 @@ export class SingleFlightTaskQueue {
     }
   }
 
+  private async buildModelMatrixSummary(nowMs: number): Promise<{
+    tierMatrixLines: string[];
+    claudeMatrixLines: string[];
+    cooldownText: string;
+  }> {
+    const tiers = ['high', 'medium', 'low', 'fast'] as const;
+    const matrixLine = async (t: (typeof tiers)[number], claudeOnly: boolean): Promise<string> => {
+      try {
+        const r = await this.engine.resolveChatRoute(t, nowMs, undefined, {
+          dryRun: true,
+          ...(claudeOnly ? { preferredProvider: 'claude-cli' } : {}),
+        });
+        if (claudeOnly && r.driver !== 'claude-cli' && r.driver !== 'claude') {
+          return `• **${t.toUpperCase()}** → ⚠️ không khả dụng (cooldown hoặc chưa cấu hình)`;
+        }
+        const fallback = claudeOnly ? undefined : chatFallbackModels(r)[0];
+        const fb = fallback ? ` *(dự phòng: \`${fallback}\`)*` : '';
+        const heliumGroup = t === 'low' ? 'light-ops' : t === 'fast' ? 'fast-triage' : undefined;
+        const heliumLocked =
+          !claudeOnly &&
+          r.driver !== 'agy' &&
+          r.driver !== 'agy-cli' &&
+          this.store
+            .getActiveCooldownGroups(nowMs)
+            .some(
+              (c) =>
+                c.groupId === heliumGroup &&
+                (c.reason === 'quota_exhausted' || c.reason === 'usage_threshold'),
+            );
+        const lockNote = heliumLocked ? ' — nhóm model nhẹ đang khóa quota' : '';
+        return `• **${t.toUpperCase()}** (\`${r.loadLevel ?? '—'}\`) → **${chatRouteLabel(r)}**${fb}${lockNote}`;
+      } catch (err) {
+        const safeErr = redactSecrets(err instanceof Error ? err.message : String(err));
+        return `• **${t.toUpperCase()}** → ⚠️ ${truncate(safeErr, 110)}`;
+      }
+    };
+    const claudeEnabled = this.engine.listEnabledHarnesses().includes('claude');
+    const [tierMatrixLines, claudeMatrixLines] = await Promise.all([
+      Promise.all(tiers.map((t) => matrixLine(t, false))),
+      claudeEnabled ? Promise.all(tiers.map((t) => matrixLine(t, true))) : Promise.resolve([]),
+    ]);
+    const cooldowns = this.store.getActiveCooldownGroups(nowMs);
+    const cooldownText = cooldowns.length > 0
+      ? cooldowns
+          .map(
+            (c) =>
+              `• \`${c.groupId}\` (${c.reason}) — mở lại <t:${Math.floor(c.cooldownUntilMs / 1000)}:R>`,
+          )
+          .join('\n')
+      : '✅ Không có nhóm model nào bị khóa cooldown.';
+    return { tierMatrixLines, claudeMatrixLines, cooldownText };
+  }
+
+  private async renderModelSetupPanel(
+    channelId: string,
+    opts?: { showMatrix?: boolean; feedbackNote?: string },
+  ): Promise<DiscordMessagePayload> {
+    const { project: proj } = await this.resolveProjectForChannelAsync(channelId);
+    const [availableModels, matrix] = await Promise.all([
+      this.engine.inspectAvailableModels().catch(() => []),
+      opts?.showMatrix ? this.buildModelMatrixSummary(this.nowFn()) : Promise.resolve(null),
+    ]);
+    const eff = this.engine.getEffectiveRoutingSettings
+      ? this.engine.getEffectiveRoutingSettings()
+      : {
+          pinnedModelPolicy: this.store.getPinnedModelPolicyOverride() ?? 'flexible',
+          capabilityMode: this.store.getRoutingCapabilityModeOverride() ?? 'tier_first',
+        };
+    return buildModelSetupPanelPayload({
+      projectName: proj?.name ?? null,
+      hasProject: Boolean(proj),
+      defaultHarness: proj?.defaultHarness ?? 'auto',
+      defaultTier: proj?.defaultTier ?? 'auto',
+      splitStrategy: proj?.splitStrategy ?? 'auto',
+      preferredModel: proj?.preferredModel ?? null,
+      pinnedModelPolicy: eff.pinnedModelPolicy,
+      capabilityMode: eff.capabilityMode,
+      enabledHarnesses: this.engine.listEnabledHarnesses(),
+      availableModels,
+      showMatrix: Boolean(opts?.showMatrix),
+      ...(matrix
+        ? {
+            matrixLines: [
+              ...matrix.tierMatrixLines,
+              ...(matrix.claudeMatrixLines.length > 0
+                ? ['', '**Claude CLI:**', ...matrix.claudeMatrixLines, 'Opus giao việc: LOW/FAST → haiku, MEDIUM/HIGH → sonnet']
+                : []),
+            ],
+            cooldownSummary: matrix.cooldownText,
+          }
+        : {}),
+      ...(opts?.feedbackNote ? { feedbackNote: opts.feedbackNote } : {}),
+    });
+  }
+
   async handleSlashCommand(event: SlashCommandEvent): Promise<SlashCommandResponse> {
-    if (event.commandName === 'help') {
+    const cmd = event.commandName as string;
+    const sub = event.subcommand?.trim().toLowerCase();
+
+    if (cmd === 'help') {
       return {
         content: '',
         embeds: [buildHelpEmbed(event.options.topic, 'the Assistant')],
@@ -1731,7 +1840,168 @@ export class SingleFlightTaskQueue {
       };
     }
 
-    if (event.commandName === 'setting') {
+    if (cmd === 'project') {
+      const targetSub = sub || 'config';
+      if (targetSub === 'bind' || targetSub === 'forum' || targetSub === 'kanban') {
+        return this.handleSlashCommand({
+          ...event,
+          commandName: targetSub as SlashCommandName,
+          subcommand: undefined,
+        });
+      }
+      if (targetSub === 'config') {
+        const { project: proj } = await this.resolveProjectForChannelAsync(event.channelId);
+        if (!proj) {
+          return {
+            content: 'Kênh này chưa gắn project. Hãy chạy `/project bind` trước.',
+            ephemeral: true,
+          };
+        }
+        const rawMode = (event.options.mode ?? '').trim().toLowerCase();
+        const rawIsolation = (event.options.isolation ?? '').trim().toLowerCase();
+        const rawBusy = (event.options.busy ?? '').trim().toLowerCase();
+        const patch: {
+          defaultMode?: ProjectDefaultMode;
+          isolationMode?: ProjectIsolationMode;
+          busyInputMode?: BusyInputMode;
+        } = {};
+        if (rawMode) {
+          if (rawMode !== 'plan' && rawMode !== 'accept-edits' && rawMode !== 'turbo') {
+            return { content: `Invalid mode "${rawMode}". Allowed: turbo, accept-edits, plan.`, ephemeral: true };
+          }
+          patch.defaultMode = rawMode as ProjectDefaultMode;
+        }
+        if (rawIsolation) {
+          try {
+            const parsedIso = parseIsolationMode(rawIsolation);
+            this.assertWorktreeIsolationReady(parsedIso);
+            patch.isolationMode = parsedIso;
+          } catch (err) {
+            const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+            return { content: `Rejected /project config isolation: ${safeMsg}`, ephemeral: true };
+          }
+        }
+        if (rawBusy) {
+          if (rawBusy !== 'queue' && rawBusy !== 'steer') {
+            return { content: `Invalid busy "${rawBusy}". Allowed: queue, steer.`, ephemeral: true };
+          }
+          patch.busyInputMode = rawBusy as BusyInputMode;
+        }
+        const hasChanges = Boolean(rawMode || rawIsolation || rawBusy);
+        const current = hasChanges ? this.store.updateProjectSettings(proj.id, patch)! : proj;
+        const panel = buildProjectConfigPanelPayload({
+          projectName: current.name,
+          workdir: current.workdir,
+          defaultMode: current.defaultMode,
+          isolationMode: current.isolationMode,
+          busyInputMode: current.busyInputMode,
+          defaultHarness: current.defaultHarness,
+          defaultTier: current.defaultTier,
+          ...(hasChanges ? { feedbackNote: 'Đã cập nhật cấu hình project.' } : {}),
+        });
+        return {
+          content: '',
+          embeds: panel.embeds as unknown as Record<string, unknown>[],
+          components: panel.components as unknown as Array<Record<string, unknown>>,
+          ephemeral: !hasChanges,
+        };
+      }
+      return {
+        content: `Subcommand \`/project ${targetSub}\` không hợp lệ. Hỗ trợ: config, bind, forum, kanban.`,
+        ephemeral: true,
+      };
+    }
+
+    if (cmd === 'compact') {
+      const { project: proj, thread: thr } = await this.resolveProjectForChannelAsync(event.channelId);
+      if (!proj || !thr) {
+        return {
+          content: 'Hãy chạy `/compact` bên trong một thread đã gắn project.',
+          ephemeral: true,
+        };
+      }
+      const turns = this.store.listThreadTurns(
+        thr.threadId,
+        undefined,
+        20,
+        thr.compactedAt ?? undefined,
+      );
+      if (turns.length === 0 && !thr.compactSummary?.trim()) {
+        return {
+          content: 'Thread này chưa có lịch sử để nén.',
+          ephemeral: true,
+        };
+      }
+      const focus = (event.options.focus ?? '').trim();
+      const compactPrompt = [
+        'Hãy nén toàn bộ ngữ cảnh `thread_history` của thread này thành một bản **Checkpoint tiếng Việt súc tích** (tối đa 1800 ký tự) để dùng lại cho phiên CLI mới, gồm đúng 4 mục:',
+        '1. **Mục tiêu:** việc chính đang làm.',
+        '2. **Đã chốt / đã làm:** quyết định quan trọng, kết quả chính.',
+        '3. **File / thành phần liên quan:** tên file hoặc lệnh chính.',
+        '4. **Việc tiếp theo:** bước còn dang dở (nếu có).',
+        ...(focus ? [`Ưu tiên giữ lại chi tiết về: ${focus}`] : []),
+        'Không sửa file, không chạy lệnh, đặt toàn bộ checkpoint trong trường `reply`.',
+      ].join('\n');
+      const task = this.enqueueFromCommand({
+        prompt: compactPrompt,
+        workdir: proj.workdir,
+        mode: 'plan',
+        isolation: 'none',
+        requestedTier: 'low',
+        splitStrategy: 'single',
+        source: 'discord:compact',
+        requestedBy: event.userId,
+        channelId: event.channelId,
+        threadId: thr.threadId,
+        followup: {
+          interactionToken: event.interactionToken,
+          applicationId: event.applicationId,
+        },
+      });
+      return {
+        content: `🗜️ Đang nén ngữ cảnh thread này (task \`${task.id}\`, ${turns.length} lượt)...`,
+      };
+    }
+
+    if (cmd === 'learn') {
+      const { project: proj, thread: thr } = await this.resolveProjectForChannelAsync(event.channelId);
+      if (!proj) {
+        return {
+          content: 'Hãy chạy `/learn` bên trong kênh hoặc thread đã gắn project.',
+          ephemeral: true,
+        };
+      }
+      const focus = (event.options.focus ?? '').trim();
+      const learnPrompt = [
+        'Rà soát lại các lượt hội thoại gần đây trong `thread_history` của phiên này để rút trích các quy ước, sửa lỗi hoặc bài học tái sử dụng được:',
+        '- Đặt các ghi chú cá nhân / quy tắc vận hành ngắn (<= 280 chars, tối đa 3 mục) vào `memoryProposals`.',
+        '- Đặt các thói quen lâu dài của chủ máy (nếu có rõ ràng) vào `habitProposals`.',
+        '- Đặt các bài học kỹ thuật / engineering patterns đã kiểm chứng (tối đa 2 mục gồm `title`, `content`, `tags`, `verified`) vào `lessonProposals`.',
+        ...(focus ? [`Tập trung rút trích về: ${focus}`] : []),
+        'Không sửa file, không tự ghi nhớ — hệ thống sẽ gửi thẻ duyệt lên Discord. Nếu không có gì mới đáng lưu, trả mảng rỗng và giải thích ngắn trong `reply`.',
+      ].join('\n');
+      const task = this.enqueueFromCommand({
+        prompt: learnPrompt,
+        workdir: proj.workdir,
+        mode: 'plan',
+        isolation: 'none',
+        requestedTier: 'low',
+        splitStrategy: 'single',
+        source: 'discord:learn',
+        requestedBy: event.userId,
+        channelId: event.channelId,
+        threadId: thr?.threadId ?? null,
+        followup: {
+          interactionToken: event.interactionToken,
+          applicationId: event.applicationId,
+        },
+      });
+      return {
+        content: `🎓 Đang rút trích ghi chú & bài học từ phiên này để bạn duyệt (task \`${task.id}\`)...`,
+      };
+    }
+
+    if (cmd === 'setting') {
       const rawPin = (event.options.pinned_policy ?? '').trim().toLowerCase();
       const rawCap = (event.options.capability_mode ?? '').trim().toLowerCase();
       const rawReset = (event.options.reset ?? '').trim().toLowerCase();
@@ -1773,7 +2043,7 @@ export class SingleFlightTaskQueue {
       }
 
       if (!rawPin && !rawCap) {
-        return buildSettingsResponse('⚙️ Cài đặt Định tuyến & Chính sách Model (/setting)', true);
+        return buildSettingsResponse('⚙️ Cài đặt Định tuyến & Chính sách Model', true);
       }
 
       if (rawPin && !VALID_PINNED_MODEL_POLICIES.has(rawPin as PinnedModelPolicy)) {
@@ -1793,18 +2063,29 @@ export class SingleFlightTaskQueue {
         'routing_settings_updated',
         `Updated routing settings (pinned_policy=${rawPin || 'unchanged'}, capability_mode=${rawCap || 'unchanged'}) by ${event.userId}.`,
       );
-      return buildSettingsResponse('✅ Đã cập nhật cài đặt định tuyến (/setting)', false);
+      return buildSettingsResponse('✅ Đã cập nhật cài đặt định tuyến', false);
     }
 
-    if (event.commandName === 'model') {
-      const action = (event.options.action ?? 'status').trim().toLowerCase() || 'status';
+    if (cmd === 'model') {
+      const testPrompt = (event.options.test ?? '').trim();
+      const explicitLegacyAction = (event.options.action ?? '').trim().toLowerCase();
+      if (!testPrompt && !explicitLegacyAction) {
+        const panel = await this.renderModelSetupPanel(event.channelId);
+        return {
+          content: '',
+          embeds: panel.embeds as unknown as Record<string, unknown>[],
+          components: panel.components as unknown as Array<Record<string, unknown>>,
+          ephemeral: true,
+        };
+      }
+      const action = testPrompt ? 'test' : (explicitLegacyAction || 'status');
       const rawModelArg = (event.options.model ?? '').trim();
-      const rawPromptArg = (event.options.prompt ?? '').trim();
+      const rawPromptArg = testPrompt || (event.options.prompt ?? '').trim();
       const { project: proj } = await this.resolveProjectForChannelAsync(event.channelId);
 
       if (action === 'set') {
         if (!proj) {
-          return { content: 'This channel is not bound to a project. Run `/bind` first.', ephemeral: true };
+          return { content: 'This channel is not bound to a project. Run `/project bind` first.', ephemeral: true };
         }
         if (!rawModelArg) {
           return {
@@ -1823,7 +2104,7 @@ export class SingleFlightTaskQueue {
 
       if (action === 'clear') {
         if (!proj) {
-          return { content: 'This channel is not bound to a project. Run `/bind` first.', ephemeral: true };
+          return { content: 'This channel is not bound to a project. Run `/project bind` first.', ephemeral: true };
         }
         const updated = this.store.updateProjectSettings(proj.id, { preferredModel: null })!;
         this.onLog('info', 'project_model_cleared', `Cleared preferredModel for project ${proj.id} by ${event.userId}.`);
@@ -1847,7 +2128,7 @@ export class SingleFlightTaskQueue {
             name: 'Project hiện tại',
             value: proj
               ? `**${proj.name}**\ntier=\`${proj.defaultTier}\` • split=\`${proj.splitStrategy}\`\npinned=\`${proj.preferredModel ?? 'none (auto)'}\``
-              : 'Chưa gắn project (`/bind`)',
+              : 'Chưa gắn project (`/project bind`)',
             inline: true,
           },
         ];
@@ -1996,54 +2277,11 @@ export class SingleFlightTaskQueue {
 
       // action === 'status'
       const nowMs = this.nowFn();
-      const tiers = ['high', 'medium', 'low', 'fast'] as const;
-      const matrixLine = async (t: (typeof tiers)[number], claudeOnly: boolean): Promise<string> => {
-        try {
-          const r = await this.engine.resolveChatRoute(t, nowMs, undefined, {
-            dryRun: true,
-            ...(claudeOnly ? { preferredProvider: 'claude-cli' } : {}),
-          });
-          if (claudeOnly && r.driver !== 'claude-cli' && r.driver !== 'claude') {
-            return `• **${t.toUpperCase()}** → ⚠️ không khả dụng (cooldown hoặc chưa cấu hình)`;
-          }
-          const fallback = claudeOnly ? undefined : chatFallbackModels(r)[0];
-          const fb = fallback ? ` *(dự phòng: \`${fallback}\`)*` : '';
-          const heliumGroup = t === 'low' ? 'light-ops' : t === 'fast' ? 'fast-triage' : undefined;
-          const heliumLocked =
-            !claudeOnly &&
-            r.driver !== 'agy' &&
-            r.driver !== 'agy-cli' &&
-            this.store
-              .getActiveCooldownGroups(nowMs)
-              .some(
-                (c) =>
-                  c.groupId === heliumGroup &&
-                  (c.reason === 'quota_exhausted' || c.reason === 'usage_threshold'),
-              );
-          const lockNote = heliumLocked ? ' — nhóm model nhẹ đang khóa quota' : '';
-          return `• **${t.toUpperCase()}** (\`${r.loadLevel ?? '—'}\`) → **${chatRouteLabel(r)}**${fb}${lockNote}`;
-        } catch (err) {
-          const safeErr = redactSecrets(err instanceof Error ? err.message : String(err));
-          return `• **${t.toUpperCase()}** → ⚠️ ${truncate(safeErr, 110)}`;
-        }
-      };
-      const claudeEnabled = this.engine.listEnabledHarnesses().includes('claude');
-      const [tierMatrixLines, claudeMatrixLines] = await Promise.all([
-        Promise.all(tiers.map((t) => matrixLine(t, false))),
-        claudeEnabled ? Promise.all(tiers.map((t) => matrixLine(t, true))) : Promise.resolve([]),
-      ]);
+      const { tierMatrixLines, claudeMatrixLines, cooldownText } = await this.buildModelMatrixSummary(nowMs);
       const cooldowns = this.store.getActiveCooldownGroups(nowMs);
-      const cooldownText = cooldowns.length > 0
-        ? cooldowns
-            .map(
-              (c) =>
-                `• \`${c.groupId}\` (${c.reason}) — mở lại <t:${Math.floor(c.cooldownUntilMs / 1000)}:R>`,
-            )
-            .join('\n')
-        : '✅ Không có nhóm model nào bị khóa cooldown.';
       const projText = proj
         ? `**${proj.name}**\nTier: \`${proj.defaultTier}\` • Split: \`${proj.splitStrategy}\` • CLI: \`${proj.defaultHarness}\`\nModel ghim: \`${proj.preferredModel ?? 'none (tự động)'}\``
-        : 'Chưa gắn project cho kênh này (`/bind`).';
+        : 'Chưa gắn project cho kênh này (`/project bind`).';
 
       return {
         content: '',
@@ -2073,7 +2311,7 @@ export class SingleFlightTaskQueue {
       };
     }
 
-    if (event.commandName === 'usage') {
+    if (cmd === 'usage') {
       const explicitScope = event.options.scope?.trim().toLowerCase();
       const rawPeriod = (event.options.period ?? 'all').trim().toLowerCase() || 'all';
       const rawTarget = (event.options.target ?? 'current').trim().toLowerCase() || 'current';
@@ -2239,7 +2477,7 @@ export class SingleFlightTaskQueue {
       };
     }
 
-    if (event.commandName === 'fleet') {
+    if (cmd === 'fleet') {
       const nodeQuery = event.options.node?.trim();
       const nowMs = this.nowFn();
       const offlineMs = this.fleetOptions?.offlineMs ?? 180_000;
@@ -2266,7 +2504,7 @@ export class SingleFlightTaskQueue {
       };
     }
 
-    if (event.commandName === 'status') {
+    if (cmd === 'status') {
       const base = this.formatStatusSummary();
       const { project: proj, thread: thr } = await this.resolveProjectForChannelAsync(event.channelId);
       const extras: string[] = [];
@@ -2284,7 +2522,7 @@ export class SingleFlightTaskQueue {
         extras.push(`Worktrees: ${activeWt}/${this.worktreeManager.policy.maxActiveWorktrees} active`);
       }
       if (thr) {
-        extras.push(`Thread session: \`${thr.conversationId ?? 'new'}\``);
+        extras.push(`Thread session: \`${thr.conversationId ?? 'new'}\`${thr.compactSummary ? ' • compacted' : ''}`);
       } else {
         const radarProp = await this.resolveRadarThreadProposalAsync(event.channelId);
         if (radarProp) {
@@ -2296,18 +2534,19 @@ export class SingleFlightTaskQueue {
       }
       return {
         content: extras.length > 0 ? redactSecrets(`${base}\n${extras.join('\n')}`) : base,
+        components: buildStatusPanelComponents(this.store.getDaemonPaused()) as unknown as Array<Record<string, unknown>>,
         ephemeral: true,
       };
     }
 
-    if (event.commandName === 'pause') {
+    if (cmd === 'pause') {
       this.pause(`discord:${event.userId}`);
       return {
-        content: 'Queue **PAUSED**. No new tasks will start until `/resume` is issued.',
+        content: 'Queue **PAUSED**. No new tasks will start until resumed.',
       };
     }
 
-    if (event.commandName === 'resume') {
+    if (cmd === 'resume') {
       this.resume(`discord:${event.userId}`);
       const queued = this.store.countTasksByStatus().queued;
       const openHitl = this.store.listPendingHitl().length;
@@ -2317,9 +2556,11 @@ export class SingleFlightTaskQueue {
       };
     }
 
-    if (event.commandName === 'skills') {
-      const action = (event.options.action ?? 'list').trim().toLowerCase() || 'list';
-      const target = (event.options.target ?? '').trim();
+    if (cmd === 'skills') {
+      const action = sub === 'decide'
+        ? (event.options.action ?? '').trim().toLowerCase()
+        : (sub || (event.options.action ?? 'list').trim().toLowerCase() || 'list');
+      const target = (event.options.target ?? event.options.tag ?? '').trim();
 
       if (action === 'list') {
         const skills = discoverDynamicSkills({
@@ -2600,11 +2841,11 @@ export class SingleFlightTaskQueue {
       };
     }
 
-    if (event.commandName === 'kanban') {
+    if (cmd === 'kanban') {
       const { project: proj } = await this.resolveProjectForChannelAsync(event.channelId);
       if (!proj) {
         return {
-          content: 'This channel is not bound to a project. Run `/bind` first.',
+          content: 'This channel is not bound to a project. Run `/project bind` first.',
           ephemeral: true,
         };
       }
@@ -2622,7 +2863,7 @@ export class SingleFlightTaskQueue {
       };
     }
 
-    if (event.commandName === 'new') {
+    if (cmd === 'new') {
       const { thread: thr } = await this.resolveProjectForChannelAsync(event.channelId);
       if (!thr) {
         const radarProp = await this.resolveRadarThreadProposalAsync(event.channelId);
@@ -2642,14 +2883,14 @@ export class SingleFlightTaskQueue {
           ephemeral: true,
         };
       }
-      this.store.resetThreadConversation(thr.threadId);
+      this.store.resetThreadConversation(thr.threadId, { clearCompactSummary: true });
       this.onLog('info', 'thread_session_reset', `Reset conversation session for thread ${thr.threadId} by ${event.userId}.`);
       return {
-        content: 'Conversation session reset. Your next message in this thread will start a fresh assistant context + session.',
+        content: 'Conversation session and compact checkpoint reset. Your next message in this thread will start a fresh assistant context + session.',
       };
     }
 
-    if (event.commandName === 'stop') {
+    if (cmd === 'stop') {
       await this.resolveProjectForChannelAsync(event.channelId);
       const targetTask =
         (this.activeTask && this.activeTask.threadId === event.channelId
@@ -2674,10 +2915,10 @@ export class SingleFlightTaskQueue {
       };
     }
 
-    if (event.commandName === 'mode') {
+    if (cmd === 'mode') {
       const { project: proj } = await this.resolveProjectForChannelAsync(event.channelId);
       if (!proj) {
-        return { content: 'This channel is not bound to a project. Run `/bind` first.', ephemeral: true };
+        return { content: 'This channel is not bound to a project. Run `/project bind` first.', ephemeral: true };
       }
       const rawMode = (event.options.mode ?? '').trim().toLowerCase();
       const rawIsolation = (event.options.isolation ?? '').trim().toLowerCase();
@@ -2734,14 +2975,14 @@ export class SingleFlightTaskQueue {
       };
     }
 
-    if (event.commandName === 'worktree') {
+    if (cmd === 'worktree') {
       if (!this.worktreeManager) {
         return {
           content: 'Worktree management is unavailable (configure `THE_ASSISTANT_WORKTREE_ROOT`).',
           ephemeral: true,
         };
       }
-      const action = (event.options.action ?? 'list').trim().toLowerCase() || 'list';
+      const action = sub || (event.options.action ?? 'list').trim().toLowerCase() || 'list';
       const target = (event.options.target ?? '').trim();
       const confirm = (event.options.confirm ?? '').trim();
       const deleteBranch = (event.options.delete_branch ?? 'keep').trim().toLowerCase() === 'delete';
@@ -2857,10 +3098,10 @@ export class SingleFlightTaskQueue {
       }
     }
 
-    if (event.commandName === 'busy') {
+    if (cmd === 'busy') {
       const { project: proj } = await this.resolveProjectForChannelAsync(event.channelId);
       if (!proj) {
-        return { content: 'This channel is not bound to a project. Run `/bind` first.', ephemeral: true };
+        return { content: 'This channel is not bound to a project. Run `/project bind` first.', ephemeral: true };
       }
       const rawBusy = (event.options.mode ?? '').trim().toLowerCase();
       if (rawBusy !== 'queue' && rawBusy !== 'steer') {
@@ -2872,10 +3113,10 @@ export class SingleFlightTaskQueue {
       };
     }
 
-    if (event.commandName === 'tier') {
+    if (cmd === 'tier') {
       const { project: proj } = await this.resolveProjectForChannelAsync(event.channelId);
       if (!proj) {
-        return { content: 'This channel is not bound to a project. Run `/bind` first.', ephemeral: true };
+        return { content: 'This channel is not bound to a project. Run `/project bind` first.', ephemeral: true };
       }
       const rawTier = (event.options.tier ?? '').trim().toLowerCase();
       const rawSplit = (event.options.split ?? '').trim().toLowerCase();
@@ -2916,7 +3157,7 @@ export class SingleFlightTaskQueue {
       };
     }
 
-    if (event.commandName === 'remember') {
+    if (cmd === 'remember') {
       const note = event.options.note ?? '';
       try {
         const res = addUserProfileEntry(note, this.contextOptions?.userProfilePath);
@@ -2939,7 +3180,7 @@ export class SingleFlightTaskQueue {
       }
     }
 
-    if (event.commandName === 'user') {
+    if (cmd === 'user') {
       const action = (event.options.action ?? 'view').trim().toLowerCase() || 'view';
       const match = (event.options.match ?? '').trim();
       const text = event.options.text ?? '';
@@ -3085,8 +3326,41 @@ export class SingleFlightTaskQueue {
       }
     }
 
-    if (event.commandName === 'memory') {
-      const action = (event.options.action ?? 'view').trim().toLowerCase() || 'view';
+    if (cmd === 'memory') {
+      if (sub === 'find') {
+        return this.handleSlashCommand({
+          ...event,
+          commandName: 'recall' as SlashCommandName,
+          subcommand: undefined,
+        });
+      }
+      if (sub === 'profile') {
+        const profileAction = (event.options.action ?? 'view').trim().toLowerCase() || 'view';
+        if (profileAction === 'add') {
+          return this.handleSlashCommand({
+            ...event,
+            commandName: 'remember' as SlashCommandName,
+            subcommand: undefined,
+            options: { note: event.options.text ?? '' },
+          });
+        }
+        return this.handleSlashCommand({
+          ...event,
+          commandName: 'user' as SlashCommandName,
+          subcommand: undefined,
+          options: { ...event.options, action: profileAction },
+        });
+      }
+      const action =
+        sub === 'view'
+          ? 'view'
+          : sub === 'add'
+            ? 'add'
+            : sub === 'edit'
+              ? ((event.options.action ?? 'patch').trim().toLowerCase() || 'patch')
+              : sub === 'maintain'
+                ? ((event.options.action ?? '').trim().toLowerCase())
+                : ((event.options.action ?? 'view').trim().toLowerCase() || 'view');
       const match = (event.options.match ?? '').trim();
       const text = event.options.text ?? '';
       const memoryPath = this.contextOptions?.personalMemoryPath;
@@ -3374,7 +3648,7 @@ export class SingleFlightTaskQueue {
       }
     }
 
-    if (event.commandName === 'recall') {
+    if (cmd === 'recall') {
       const query = (event.options.query ?? '').trim();
       const scope = (event.options.scope ?? 'all').trim().toLowerCase();
       const rawLimit = Number(event.options.limit ?? 5);
@@ -3404,8 +3678,8 @@ export class SingleFlightTaskQueue {
       };
     }
 
-    if (event.commandName === 'radar') {
-      const action = (event.options.action ?? 'status').trim().toLowerCase() || 'status';
+    if (cmd === 'radar') {
+      const action = sub || (event.options.action ?? 'status').trim().toLowerCase() || 'status';
       try {
         if (action === 'status') {
           const cfg = this.radarOptions;
@@ -3589,7 +3863,7 @@ export class SingleFlightTaskQueue {
       }
     }
 
-    if (event.commandName === 'bind') {
+    if (cmd === 'bind') {
       const name = (event.options.name ?? '').trim();
       const rawWorkdir = (event.options.workdir ?? '').trim();
       const rawBusyMode = (event.options.busy_mode ?? 'queue').trim().toLowerCase();
@@ -3659,7 +3933,7 @@ export class SingleFlightTaskQueue {
       }
     }
 
-    if (event.commandName === 'forum') {
+    if (cmd === 'forum') {
       const name = (event.options.name ?? '').trim();
       const rawWorkdir = (event.options.workdir ?? '').trim();
       const rawBusyMode = (event.options.busy_mode ?? 'queue').trim().toLowerCase();
@@ -3728,20 +4002,34 @@ export class SingleFlightTaskQueue {
       }
     }
 
-    if (event.commandName === 'run') {
-      const prompt = event.options.prompt ?? '';
+    if (cmd === 'run') {
+      const rawPrompt = event.options.prompt ?? '';
+      const rawWorkflow = (event.options.workflow ?? 'plan').trim().toLowerCase() || 'plan';
       const workdir = event.options.workdir;
       const rawIsolation = event.options.isolation;
       const rawHarness = (event.options.harness ?? '').trim().toLowerCase();
       const rawTier = (event.options.tier ?? '').trim().toLowerCase();
       const rawSplit = (event.options.split ?? '').trim().toLowerCase();
       try {
+        if (rawWorkflow !== 'plan' && rawWorkflow !== 'grill' && rawWorkflow !== 'goal') {
+          throw new Error(`Invalid workflow "${rawWorkflow}". Allowed values: plan, grill, goal.`);
+        }
         if (rawTier && rawTier !== 'auto' && rawTier !== 'fast' && rawTier !== 'low' && rawTier !== 'medium' && rawTier !== 'high') {
           throw new Error(`Invalid tier "${rawTier}". Allowed values: auto, fast, low, medium, high.`);
         }
         if (rawSplit && !VALID_PROJECT_SPLIT_STRATEGIES.has(rawSplit as ProjectSplitStrategy)) {
           throw new Error(`Invalid split "${rawSplit}". Allowed values: auto, single, phased.`);
         }
+        const prompt = !rawPrompt.trim()
+          ? ''
+          : rawWorkflow === 'grill'
+            ? `[WORKFLOW: GRILL-ME]\nHãy phỏng vấn từng câu ngắn gọn (kèm phương án gợi ý) để làm rõ yêu cầu, trường hợp biên và trade-off trước khi code. KHÔNG sửa file.\n\nYêu cầu:\n${rawPrompt}`
+            : rawWorkflow === 'goal'
+              ? `[WORKFLOW: GOAL]\nTự chủ lập kế hoạch, thực hiện và chạy kiểm chứng cho tới khi đạt mục tiêu (luôn tuân thủ Policy Gate & HITL).\n\nMục tiêu:\n${rawPrompt}`
+              : rawPrompt;
+        const boundProj = (await this.resolveProjectForChannelAsync(event.channelId)).project;
+        const runMode: ProjectDefaultMode =
+          rawWorkflow === 'goal' && boundProj ? boundProj.defaultMode : 'plan';
         const requestedTier = rawTier ? (rawTier as ProjectDefaultTier) : undefined;
         const splitStrategy = rawSplit ? (rawSplit as ProjectSplitStrategy) : undefined;
 
@@ -3758,6 +4046,7 @@ export class SingleFlightTaskQueue {
             const t = this.enqueueFromCommand({
               prompt,
               workdir,
+              mode: runMode,
               isolation: 'worktree',
               harness: h,
               perHarnessWorktree: true,
@@ -3770,7 +4059,7 @@ export class SingleFlightTaskQueue {
             queuedTasks.push({ harness: h, taskId: t.id });
           }
           const pausedNote = this.store.getDaemonPaused()
-            ? ' Daemon is currently PAUSED; run `/resume` to start.'
+            ? ' Daemon is currently PAUSED; use `/status` to resume.'
             : '';
           const disabledNote = disabled.length > 0
             ? `\nSkipped disabled harness(es): ${disabled.map((h) => `\`${h}\``).join(', ')} (enable via \`CLAUDE_CLI_ENABLED=true\` / \`CODEX_CLI_ENABLED=true\`).`
@@ -3778,7 +4067,7 @@ export class SingleFlightTaskQueue {
           const lines = queuedTasks.map((q) => `- **${q.harness}**: \`${q.taskId}\` (isolated \`assistant/<project>/${q.harness}-*\`)`);
           return {
             content: redactSecrets(
-              `Queued **${queuedTasks.length}** multi-CLI isolated worktree task(s) (mode=\`plan\`${requestedTier ? `, tier=\`${requestedTier}\`` : ''}):\n${lines.join('\n')}${disabledNote}${pausedNote}`,
+              `Queued **${queuedTasks.length}** multi-CLI isolated worktree task(s) (mode=\`${runMode}\`${rawWorkflow !== 'plan' ? `, workflow=\`${rawWorkflow}\`` : ''}${requestedTier ? `, tier=\`${requestedTier}\`` : ''}):\n${lines.join('\n')}${disabledNote}${pausedNote}`,
             ),
           };
         }
@@ -3791,6 +4080,7 @@ export class SingleFlightTaskQueue {
         const task = this.enqueueFromCommand({
           prompt,
           workdir,
+          mode: runMode,
           ...(isolation ? { isolation } : {}),
           ...(harness ? { harness } : {}),
           ...(requestedTier ? { requestedTier } : {}),
@@ -3805,7 +4095,7 @@ export class SingleFlightTaskQueue {
         });
         const counts = this.store.countTasksByStatus();
         const pausedNote = this.store.getDaemonPaused()
-          ? ' Daemon is currently PAUSED; run `/resume` to start.'
+          ? ' Daemon is currently PAUSED; use `/status` to resume.'
           : '';
         const hitlNote = this.store.listPendingHitl().length > 0
           ? ' Waiting for open HITL decision before running next task.'
@@ -3813,8 +4103,9 @@ export class SingleFlightTaskQueue {
         const harnessNote = harness ? `, harness=\`${harness}\`` : '';
         const tierNote = requestedTier ? `, tier=\`${requestedTier}\`` : '';
         const splitNote = splitStrategy ? `, split=\`${splitStrategy}\`` : '';
+        const workflowNote = rawWorkflow !== 'plan' ? `, workflow=\`${rawWorkflow}\`` : '';
         return {
-          content: `Queued task \`${task.id}\` (mode=\`plan\`${harnessNote}${tierNote}${splitNote}, queued=${counts.queued}).${pausedNote}${hitlNote}`,
+          content: `Queued task \`${task.id}\` (mode=\`${runMode}\`${workflowNote}${harnessNote}${tierNote}${splitNote}, queued=${counts.queued}).${pausedNote}${hitlNote}`,
         };
       } catch (err) {
         const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
@@ -3861,11 +4152,14 @@ export class SingleFlightTaskQueue {
           : effectiveHarness === 'codex'
             ? 'codex-cli'
             : 'agy';
-      const effectiveConversationId = task.source === 'hot_repo_chat'
-        ? (radarChatConvId ?? undefined)
-        : task.threadId
-          ? (this.store.getThreadConversationId(task.threadId, convDriverKey) ?? undefined)
-          : (task.conversationId ?? undefined);
+      const isMetaTask = task.source === 'discord:compact' || task.source === 'discord:learn';
+      const effectiveConversationId = isMetaTask
+        ? undefined
+        : task.source === 'hot_repo_chat'
+          ? (radarChatConvId ?? undefined)
+          : task.threadId
+            ? (this.store.getThreadConversationId(task.threadId, convDriverKey) ?? undefined)
+            : (task.conversationId ?? undefined);
       if (effectiveConversationId && effectiveConversationId !== task.conversationId) {
         this.store.updateTaskMetadata(task.id, { conversationId: effectiveConversationId });
       }
@@ -3981,10 +4275,10 @@ export class SingleFlightTaskQueue {
         let effectivePrompt = task.prompt;
         let effectiveWorkdir = task.workdir;
         let effectiveIsolationForTask: IsolationMode = effectiveIsolation;
-        let effectiveModeForTask = task.source === 'hot_repo_chat' || task.source === 'hot_repo_compare'
+        let effectiveModeForTask = task.source === 'hot_repo_chat' || task.source === 'hot_repo_compare' || isMetaTask
           ? 'plan'
           : task.mode;
-        let effectiveAllowEditsForTask = task.source === 'hot_repo_chat' || task.source === 'hot_repo_compare'
+        let effectiveAllowEditsForTask = task.source === 'hot_repo_chat' || task.source === 'hot_repo_compare' || isMetaTask
           ? false
           : task.mode !== 'plan';
         const taskExtraDirs: string[] = [];
@@ -4122,6 +4416,7 @@ export class SingleFlightTaskQueue {
           },
           ...(effectiveConversationId ? { conversationId: effectiveConversationId } : {}),
           ...(contextBlock ? { contextBlock } : {}),
+          ...(task.source === 'discord:learn' ? { deferLessonPersistence: true } : {}),
           conversational: isThreadChat,
           allowPlainTextChatFallback: isThreadChat,
           onProgress: (detail) => {
@@ -4290,7 +4585,8 @@ export class SingleFlightTaskQueue {
         }
 
         if (
-          (outcome.outcome === 'auto_approved' || outcome.outcome === 'hitl_required')
+          !isMetaTask
+          && (outcome.outcome === 'auto_approved' || outcome.outcome === 'hitl_required')
           && outcome.conversationId
         ) {
           this.store.updateTaskMetadata(task.id, { conversationId: outcome.conversationId });
@@ -4318,6 +4614,99 @@ export class SingleFlightTaskQueue {
           const summary = `Done (${result.mode}, model=${modelLabel}, run=${result.runId}${wtLabel}${result.fallbackUsed ? ', fallback=true' : ''}).${outcome.verifyFailed ? ' ⚠️ Verify FAIL' : ''}`;
           this.store.updateTaskStatus(task.id, 'completed', { resultSummary: summary });
           this.store.updateKanbanTaskStatusByQueueId(task.id, 'done');
+
+          if (task.source === 'discord:compact' && task.threadId) {
+            const compactedText = (outcome.reply ?? outcome.summary ?? '').trim();
+            if (compactedText) {
+              this.store.setThreadCompactSummary(task.threadId, compactedText.slice(0, 3000), new Date(this.nowFn()).toISOString());
+              this.store.resetThreadConversation(task.threadId);
+            }
+            await this.finalizeProgressCard(active, 'completed', '🗜️ Đã nén ngữ cảnh & làm mới phiên CLI.', undefined, worktreeCard);
+            if (targetChannelId && this.notifier?.sendMessageToChannel) {
+              await this.notifier.sendMessageToChannel(targetChannelId, {
+                embeds: [
+                  {
+                    title: '🗜️ Đã nén ngữ cảnh thread (/compact)',
+                    description: truncate(
+                      redactSecrets(compactedText || 'Đã tạo checkpoint trống.'),
+                      3500,
+                    ),
+                    color: 0x16a34a,
+                    footer: { text: 'Phiên CLI đã làm mới; lượt tiếp theo tự gắn checkpoint này. Dùng /new để xóa trắng.' },
+                    timestamp: new Date(this.nowFn()).toISOString(),
+                  },
+                ],
+              }).catch(() => {});
+            }
+            if (followup && this.notifier?.sendFollowupMessage) {
+              await this.notifier.sendFollowupMessage(
+                followup.interactionToken,
+                `🗜️ Đã nén ngữ cảnh thread thành công (\`${task.id}\`).`,
+                { applicationId: followup.applicationId },
+              ).catch(() => {});
+            }
+            continue;
+          }
+
+          if (task.source === 'discord:learn') {
+            const memoryItems = (outcome.memoryProposals ?? []).map((s) => s.trim()).filter(Boolean).slice(0, 3);
+            const userItems = (outcome.habitProposals ?? []).map((s) => s.trim()).filter(Boolean).slice(0, 3);
+            const lessonItems: LearnBundleLessonItem[] = (outcome.proposedLessons ?? []).slice(0, 2).map((l) => ({
+              title: l.title,
+              content: l.content,
+              tags: [...(l.tags ?? [])],
+              verified: Boolean(l.verified),
+            }));
+            await this.finalizeProgressCard(active, 'completed', '🎓 Đã rút trích đề xuất học từ phiên.', undefined, worktreeCard);
+            const totalItems = memoryItems.length + userItems.length + lessonItems.length;
+            if (targetChannelId && this.notifier?.sendMessageToChannel) {
+              if (totalItems === 0) {
+                const note = (outcome.reply ?? '').trim()
+                  || 'Không tìm thấy ghi chú, thói quen hoặc bài học mới nào đáng lưu từ phiên này.';
+                await this.notifier.sendMessageToChannel(
+                  targetChannelId,
+                  truncate(`🎓 \`/learn\`: ${redactSecrets(note)}`, 1800),
+                ).catch(() => {});
+              } else {
+                const bundleId = `learn_${crypto.randomBytes(6).toString('hex')}`;
+                const tsIso = new Date(this.nowFn()).toISOString();
+                const bundle: LearnBundleRecord = {
+                  id: bundleId,
+                  projectId: projectRecord?.id ?? null,
+                  threadId: task.threadId ?? null,
+                  channelId: targetChannelId,
+                  status: 'pending',
+                  memoryItems,
+                  userItems,
+                  lessonItems,
+                  sourceTaskId: task.id,
+                  createdAt: tsIso,
+                  updatedAt: tsIso,
+                };
+                this.store.saveLearnBundle(bundle);
+                const card = buildLearnReviewCardPayload({
+                  bundleId,
+                  projectName: projectRecord?.name ?? null,
+                  memoryItems,
+                  userItems,
+                  lessonItems,
+                  status: 'pending',
+                });
+                await this.notifier.sendMessageToChannel(targetChannelId, card).catch(() => {});
+              }
+            }
+            if (followup && this.notifier?.sendFollowupMessage) {
+              await this.notifier.sendFollowupMessage(
+                followup.interactionToken,
+                totalItems > 0
+                  ? `🎓 Đã tạo thẻ duyệt **${totalItems}** đề xuất từ \`/learn\` (\`${task.id}\`).`
+                  : `🎓 Không tìm thấy đề xuất mới từ \`/learn\` (\`${task.id}\`).`,
+                { applicationId: followup.applicationId },
+              ).catch(() => {});
+            }
+            continue;
+          }
+
           if (outcome.habitProposals && outcome.habitProposals.length > 0) {
             for (const candidate of outcome.habitProposals) {
               try {
@@ -4833,6 +5222,294 @@ export class SingleFlightTaskQueue {
         }
       }
     }
+  }
+
+  async handlePanelAction(event: PanelActionEvent): Promise<PanelActionOutcome> {
+    if (event.scope === 'status') {
+      if (event.action === 'toggle_pause') {
+        const wasPaused = this.store.getDaemonPaused();
+        if (wasPaused) {
+          this.resume(`discord:${event.userId}`);
+        } else {
+          this.pause(`discord:${event.userId}`);
+        }
+        const nowPaused = this.store.getDaemonPaused();
+        const base = this.formatStatusSummary();
+        const { project: proj, thread: thr } = await this.resolveProjectForChannelAsync(event.channelId);
+        const extras: string[] = [];
+        if (proj) {
+          extras.push(
+            `Project: **${proj.name}** (mode=\`${proj.defaultMode}\`, isolation=\`${proj.isolationMode}\`, harness=\`${proj.defaultHarness}\`, busy=\`${proj.busyInputMode}\`, tier=\`${proj.defaultTier}\`, split=\`${proj.splitStrategy}\`${proj.preferredModel ? `, model=\`${proj.preferredModel}\`` : ''}, workdir=\`${proj.workdir}\`)`,
+          );
+        }
+        if (thr) {
+          extras.push(`Thread session: \`${thr.conversationId ?? 'new'}\`${thr.compactSummary ? ' • compacted' : ''}`);
+        }
+        return {
+          accepted: true,
+          updatedCard: {
+            content: extras.length > 0 ? redactSecrets(`${base}\n${extras.join('\n')}`) : base,
+            components: buildStatusPanelComponents(nowPaused),
+          },
+        };
+      }
+      return { accepted: false, message: `Hành động status không hợp lệ: ${event.action}` };
+    }
+
+    if (event.scope === 'project') {
+      const { project: proj } = await this.resolveProjectForChannelAsync(event.channelId);
+      if (!proj) {
+        return { accepted: false, message: 'Kênh này chưa gắn project (`/project bind`).' };
+      }
+      const picked = event.values?.[0]?.trim().toLowerCase() ?? '';
+      let updated = proj;
+      let note = '';
+      if (event.action === 'pick_mode') {
+        if (picked !== 'turbo' && picked !== 'accept-edits' && picked !== 'plan') {
+          return { accepted: false, message: `Mode không hợp lệ: ${picked}` };
+        }
+        updated = this.store.updateProjectSettings(proj.id, { defaultMode: picked as ProjectDefaultMode })!;
+        note = `Đã đổi mode → \`${updated.defaultMode}\`.`;
+      } else if (event.action === 'pick_isolation') {
+        try {
+          const iso = parseIsolationMode(picked);
+          this.assertWorktreeIsolationReady(iso);
+          updated = this.store.updateProjectSettings(proj.id, { isolationMode: iso })!;
+          note = `Đã đổi worktree → \`${updated.isolationMode}\`.`;
+        } catch (err) {
+          return { accepted: false, message: redactSecrets(err instanceof Error ? err.message : String(err)) };
+        }
+      } else if (event.action === 'toggle_busy') {
+        const nextBusy: BusyInputMode = proj.busyInputMode === 'steer' ? 'queue' : 'steer';
+        updated = this.store.updateProjectSettings(proj.id, { busyInputMode: nextBusy })!;
+        note = `Đã đổi xử lý khi bận → \`${updated.busyInputMode}\`.`;
+      } else {
+        return { accepted: false, message: `Hành động project không hợp lệ: ${event.action}` };
+      }
+      return {
+        accepted: true,
+        updatedCard: buildProjectConfigPanelPayload({
+          projectName: updated.name,
+          workdir: updated.workdir,
+          defaultMode: updated.defaultMode,
+          isolationMode: updated.isolationMode,
+          busyInputMode: updated.busyInputMode,
+          defaultHarness: updated.defaultHarness,
+          defaultTier: updated.defaultTier,
+          feedbackNote: note,
+        }),
+      };
+    }
+
+    if (event.scope === 'model') {
+      const { project: proj } = await this.resolveProjectForChannelAsync(event.channelId);
+      const picked = event.values?.[0]?.trim() ?? '';
+      let showMatrix = false;
+      let feedbackNote = '';
+
+      if (event.action === 'show_matrix') {
+        showMatrix = true;
+      } else if (event.action === 'hide_matrix') {
+        showMatrix = false;
+      } else if (event.action === 'toggle_pin_policy') {
+        const curr = this.engine.getEffectiveRoutingSettings
+          ? this.engine.getEffectiveRoutingSettings().pinnedModelPolicy
+          : (this.store.getPinnedModelPolicyOverride() ?? 'flexible');
+        const next: PinnedModelPolicy = curr === 'strict' ? 'flexible' : 'strict';
+        this.store.setPinnedModelPolicyOverride(next);
+        feedbackNote = next === 'strict'
+          ? 'Đã chuyển chính sách ghim → Khóa cứng (`strict`).'
+          : 'Đã chuyển chính sách ghim → Linh hoạt (`flexible`).';
+      } else if (event.action === 'toggle_cap_mode') {
+        const curr = this.engine.getEffectiveRoutingSettings
+          ? this.engine.getEffectiveRoutingSettings().capabilityMode
+          : (this.store.getRoutingCapabilityModeOverride() ?? 'tier_first');
+        const next: RoutingCapabilityMode = curr === 'capability_first' ? 'tier_first' : 'capability_first';
+        this.store.setRoutingCapabilityModeOverride(next);
+        feedbackNote = next === 'capability_first'
+          ? 'Đã chuyển ưu tiên → Năng lực (`capability_first`).'
+          : 'Đã chuyển ưu tiên → Bậc tải (`tier_first`).';
+      } else {
+        if (!proj) {
+          return { accepted: false, message: 'Kênh này chưa gắn project (`/project bind`).' };
+        }
+        if (event.action === 'reset_auto') {
+          this.store.updateProjectSettings(proj.id, {
+            defaultTier: 'auto',
+            splitStrategy: 'auto',
+            defaultHarness: 'auto',
+            preferredModel: null,
+          });
+          feedbackNote = 'Đã đưa toàn bộ cài đặt về Tự động (`auto`).';
+        } else if (event.action === 'pick_model') {
+          if (picked === '__auto__') {
+            this.store.updateProjectSettings(proj.id, { preferredModel: null });
+            feedbackNote = 'Đã gỡ model ghim — quay về Tự động theo bậc tải.';
+          } else if (picked.startsWith('claude:')) {
+            const modelSlug = picked.slice('claude:'.length).trim().toLowerCase();
+            if (modelSlug === 'haiku') {
+              return { accepted: false, message: 'Haiku chỉ dùng khi Opus giao việc, không chọn cho chat trực tiếp.' };
+            }
+            this.store.updateProjectSettings(proj.id, { preferredModel: modelSlug, defaultHarness: 'claude' });
+            feedbackNote = `Đã ghim \`${modelSlug}\` (tự chuyển CLI → \`claude\`).`;
+          } else if (picked === 'codex:default') {
+            this.store.updateProjectSettings(proj.id, { preferredModel: null, defaultHarness: 'codex' });
+            feedbackNote = 'Đã chuyển CLI → `codex` (model mặc định).';
+          } else if (picked.startsWith('agy:')) {
+            const modelSlug = picked.slice('agy:'.length).trim();
+            if (!modelSlug) return { accepted: false, message: 'Model slug rỗng.' };
+            const patch: { preferredModel: string; defaultHarness?: ProjectHarness } = { preferredModel: modelSlug };
+            if (proj.defaultHarness === 'claude' || proj.defaultHarness === 'codex') {
+              patch.defaultHarness = 'agy';
+            }
+            this.store.updateProjectSettings(proj.id, patch);
+            feedbackNote = `Đã ghim model \`${modelSlug}\`.`;
+          } else {
+            return { accepted: false, message: `Lựa chọn model không hợp lệ: ${picked}` };
+          }
+        } else if (event.action === 'pick_harness') {
+          const h = picked.toLowerCase();
+          if (!VALID_PROJECT_HARNESSES.has(h as ProjectHarness)) {
+            return { accepted: false, message: `CLI không hợp lệ: ${picked}` };
+          }
+          this.store.updateProjectSettings(proj.id, { defaultHarness: h as ProjectHarness });
+          feedbackNote = `Đã đổi CLI → \`${h}\`.`;
+        } else if (event.action === 'pick_tier') {
+          const t = picked.toLowerCase();
+          if (t !== 'auto' && t !== 'fast' && t !== 'low' && t !== 'medium' && t !== 'high') {
+            return { accepted: false, message: `Bậc tải không hợp lệ: ${picked}` };
+          }
+          this.store.updateProjectSettings(proj.id, { defaultTier: t as ProjectDefaultTier });
+          feedbackNote = `Đã đổi bậc tải → \`${t}\`.`;
+        } else if (event.action === 'pick_split') {
+          const s = picked.toLowerCase();
+          if (!VALID_PROJECT_SPLIT_STRATEGIES.has(s as ProjectSplitStrategy)) {
+            return { accepted: false, message: `Chia pha không hợp lệ: ${picked}` };
+          }
+          this.store.updateProjectSettings(proj.id, { splitStrategy: s as ProjectSplitStrategy });
+          feedbackNote = `Đã đổi chia pha → \`${s}\`.`;
+        } else {
+          return { accepted: false, message: `Hành động model không hợp lệ: ${event.action}` };
+        }
+      }
+
+      const updatedCard = await this.renderModelSetupPanel(event.channelId, {
+        showMatrix,
+        ...(feedbackNote ? { feedbackNote } : {}),
+      });
+      return { accepted: true, updatedCard };
+    }
+
+    if (event.scope === 'learn') {
+      const bundleId = event.target?.trim() ?? '';
+      if (!bundleId) {
+        return { accepted: false, message: 'Thiếu mã đề xuất /learn.' };
+      }
+      const bundle = this.store.getLearnBundle(bundleId);
+      if (!bundle) {
+        return { accepted: false, message: `Không tìm thấy đề xuất \`${bundleId}\`.` };
+      }
+      if (bundle.status !== 'pending') {
+        return { accepted: false, message: `Đề xuất \`${bundleId}\` đã được xử lý (${bundle.status}).` };
+      }
+      const projectName = bundle.projectId ? this.store.getProject(bundle.projectId)?.name ?? null : null;
+
+      if (event.action === 'reject') {
+        this.store.updateLearnBundleStatus(bundleId, 'rejected', {
+          decidedBy: event.userId,
+          summaryNote: 'Người dùng đã bỏ qua.',
+        });
+        return {
+          accepted: true,
+          updatedCard: buildLearnReviewCardPayload({
+            bundleId,
+            projectName,
+            memoryItems: bundle.memoryItems,
+            userItems: bundle.userItems,
+            lessonItems: bundle.lessonItems,
+            status: 'rejected',
+            decidedBy: event.userId,
+            summaryNote: 'Không có mục nào được lưu.',
+          }),
+        };
+      }
+
+      const saveMem = event.action === 'approve_all' || event.action === 'approve_memory';
+      const saveLessons = event.action === 'approve_all' || event.action === 'approve_lessons';
+      if (!saveMem && !saveLessons) {
+        return { accepted: false, message: `Hành động /learn không hợp lệ: ${event.action}` };
+      }
+
+      const notes: string[] = [];
+      let savedMem = 0;
+      let savedUser = 0;
+      let savedLessons = 0;
+
+      if (saveMem) {
+        for (const item of bundle.memoryItems) {
+          try {
+            const added = addPersonalMemoryEntry(item, this.contextOptions?.personalMemoryPath);
+            if (added.added) savedMem += 1;
+          } catch (err) {
+            notes.push(`MEMORY.md lỗi: ${redactSecrets(err instanceof Error ? err.message : String(err))}`);
+          }
+        }
+        for (const item of bundle.userItems) {
+          try {
+            const added = addUserProfileEntry(item, this.contextOptions?.userProfilePath);
+            if (added.added) savedUser += 1;
+          } catch (err) {
+            notes.push(`USER.md lỗi: ${redactSecrets(err instanceof Error ? err.message : String(err))}`);
+          }
+        }
+      }
+
+      if (saveLessons) {
+        if (!this.coreAdapter) {
+          if (bundle.lessonItems.length > 0) {
+            notes.push('Core adapter chưa bật nên không lưu được bài học.');
+          }
+        } else {
+          for (const lesson of bundle.lessonItems) {
+            try {
+              await this.coreAdapter.recordLearning({
+                title: lesson.title,
+                content: lesson.content,
+                tags: lesson.tags,
+                verified: lesson.verified,
+              });
+              savedLessons += 1;
+            } catch (err) {
+              notes.push(`Lesson "${lesson.title}" lỗi: ${redactSecrets(err instanceof Error ? err.message : String(err))}`);
+            }
+          }
+        }
+      }
+
+      const summaryNote = [
+        `Đã lưu: **${savedMem}** MEMORY.md • **${savedUser}** USER.md • **${savedLessons}** bài học Core.`,
+        ...notes.slice(0, 3),
+      ].join('\n');
+      this.store.updateLearnBundleStatus(bundleId, 'applied', {
+        decidedBy: event.userId,
+        summaryNote,
+      });
+      return {
+        accepted: true,
+        updatedCard: buildLearnReviewCardPayload({
+          bundleId,
+          projectName,
+          memoryItems: bundle.memoryItems,
+          userItems: bundle.userItems,
+          lessonItems: bundle.lessonItems,
+          status: 'applied',
+          decidedBy: event.userId,
+          summaryNote,
+        }),
+      };
+    }
+
+    return { accepted: false, message: `Scope panel không hỗ trợ: ${String(event.scope)}` };
   }
 
   async handleProposalDecision(event: ProposalDecisionEvent): Promise<ProposalDecisionOutcome> {

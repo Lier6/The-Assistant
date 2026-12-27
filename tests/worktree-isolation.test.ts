@@ -565,11 +565,12 @@ test('End-to-end TaskQueue + /bind + /mode + /worktree + idempotent SQLite migra
 
     // Verify slash command definition includes /worktree and isolation options.
     assert.ok(SLASH_COMMAND_NAMES.includes('worktree'));
-    const bindDef = SLASH_COMMAND_DEFINITIONS.find((c) => c.name === 'bind');
-    const modeDef = SLASH_COMMAND_DEFINITIONS.find((c) => c.name === 'mode');
+    const projectDef = SLASH_COMMAND_DEFINITIONS.find((c) => c.name === 'project');
+    const bindDef = projectDef?.options?.find((o) => o.name === 'bind' && o.type === 1);
+    const configDef = projectDef?.options?.find((o) => o.name === 'config' && o.type === 1);
     const runDef = SLASH_COMMAND_DEFINITIONS.find((c) => c.name === 'run');
     assert.ok(bindDef?.options?.some((o) => o.name === 'isolation'));
-    assert.ok(modeDef?.options?.some((o) => o.name === 'isolation'));
+    assert.ok(configDef?.options?.some((o) => o.name === 'isolation'));
     assert.ok(runDef?.options?.some((o) => o.name === 'isolation'));
 
     const workdirPolicy = loadWorkdirPolicy({ THE_ASSISTANT_WORKDIR: workspaces }, { requireDefaultWorkdir: true });

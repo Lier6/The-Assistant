@@ -24,19 +24,35 @@ export function buildThreadHistory(
   excludeTaskId: string | undefined,
   resumeSessionId: string | undefined,
 ): UntrustedTaskInput | undefined {
+  const thread = typeof store.getThread === 'function' ? store.getThread(threadId) : null;
   const blocks: string[] = [];
   let total = 0;
+
+  // Include compact checkpoint only when starting/switching to a fresh CLI session.
+  const checkpoint = !resumeSessionId && thread?.compactSummary?.trim()
+    ? `[Compacted Context Checkpoint]\n${clip(thread.compactSummary, 3000)}`
+    : undefined;
+  const checkpointBudget = checkpoint ? checkpoint.length + 2 : 0;
+
   // Newest first, so the size budget drops the oldest turns.
-  for (const turn of store.listThreadTurns(threadId, excludeTaskId, MAX_TURNS)) {
+  for (const turn of store.listThreadTurns(
+    threadId,
+    excludeTaskId,
+    MAX_TURNS,
+    thread?.compactedAt ?? undefined,
+  )) {
     if (resumeSessionId && turn.status !== 'failed' && turn.conversationId === resumeSessionId) break;
     const answer = turn.status === 'failed'
       // A rejected HITL turn is stored as failed but its reply is still worth keeping.
       ? `(turn failed: ${turn.lastError ?? 'unknown error'})${turn.reply ? `\n${turn.reply}` : ''}`
       : (turn.reply ?? '(no reply recorded)');
     const block = `User: ${clip(turn.prompt, MAX_USER_CHARS)}\nAssistant: ${clip(answer, MAX_REPLY_CHARS)}`;
-    if (total + block.length > MAX_TOTAL_CHARS) break;
+    if (checkpointBudget + total + block.length > MAX_TOTAL_CHARS) break;
     total += block.length;
     blocks.unshift(block);
+  }
+  if (checkpoint) {
+    blocks.unshift(checkpoint);
   }
   if (blocks.length === 0) return undefined;
   return { label: 'thread_history', source: `discord-thread:${threadId}`, content: blocks.join('\n\n') };

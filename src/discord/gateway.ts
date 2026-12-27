@@ -5,12 +5,14 @@ import {
   buildProposalResolvedCardUpdate,
   buildResolvedCardUpdate,
   parseHitlCustomId,
+  parsePanelCustomId,
   parseProposalCustomId,
   parseTaskStopCustomId,
   truncate,
   type DiscordMessagePayload,
   type HandoffCardInput,
   type HitlButtonAction,
+  type PanelScope,
   type PreservedEmbedInput,
   type ProposalButtonAction,
 } from './cards.ts';
@@ -70,8 +72,28 @@ export interface ProposalDecisionOutcome {
   updatedCard?: DiscordMessagePayload;
 }
 
+export interface PanelActionEvent {
+  scope: PanelScope;
+  action: string;
+  target?: string;
+  values?: string[];
+  channelId: string;
+  messageId?: string;
+  userId: string;
+  username?: string;
+  interactionId: string;
+  interactionToken: string;
+}
+
+export interface PanelActionOutcome {
+  accepted: boolean;
+  message?: string;
+  updatedCard?: DiscordMessagePayload | Record<string, unknown>;
+}
+
 export interface SlashCommandEvent {
   commandName: SlashCommandName;
+  subcommand?: string;
   options: Record<string, string>;
   guildId: string;
   channelId: string;
@@ -86,6 +108,7 @@ export interface SlashCommandResponse {
   content: string;
   ephemeral?: boolean;
   embeds?: Record<string, unknown>[];
+  components?: Array<Record<string, unknown> | { type: 1; components: unknown[] }>;
 }
 
 export interface DiscordMessageCreateEvent {
@@ -182,6 +205,7 @@ export interface DiscordGatewayClientOptions {
   config: DiscordConfig;
   onHitlDecision: (event: HitlDecisionEvent) => Promise<HitlDecisionOutcome> | HitlDecisionOutcome;
   onProposalDecision?: (event: ProposalDecisionEvent) => Promise<ProposalDecisionOutcome> | ProposalDecisionOutcome;
+  onPanelAction?: (event: PanelActionEvent) => Promise<PanelActionOutcome> | PanelActionOutcome;
   onSlashCommand?: (event: SlashCommandEvent) => Promise<SlashCommandResponse> | SlashCommandResponse;
   onMessageCreate?: (event: DiscordMessageCreateEvent) => Promise<void> | void;
   onTaskStop?: (event: TaskStopEvent) => Promise<TaskStopOutcome> | TaskStopOutcome;
@@ -229,8 +253,7 @@ const EPHEMERAL_DEFER_SLASH_COMMANDS = new Set<string>([
   'status',
   'usage',
   'fleet',
-  'kanban',
-  'recall',
+  'model',
 ]);
 export const DEFAULT_DISCORD_GATEWAY_INTENTS = 33281; // GUILDS (1) | GUILD_MESSAGES (512) | MESSAGE_CONTENT (32768)
 const DEFAULT_CHANNEL_CACHE_TTL_MS = 5 * 60_000;
@@ -326,6 +349,7 @@ export class DiscordGatewayClient implements HitlNotifier {
   private readonly config: DiscordConfig;
   private readonly onHitlDecision: DiscordGatewayClientOptions['onHitlDecision'];
   private readonly onProposalDecision?: DiscordGatewayClientOptions['onProposalDecision'];
+  private readonly onPanelAction?: DiscordGatewayClientOptions['onPanelAction'];
   private readonly onSlashCommand?: DiscordGatewayClientOptions['onSlashCommand'];
   private readonly onMessageCreate?: DiscordGatewayClientOptions['onMessageCreate'];
   private readonly onTaskStop?: DiscordGatewayClientOptions['onTaskStop'];
@@ -371,6 +395,7 @@ export class DiscordGatewayClient implements HitlNotifier {
     this.config = options.config;
     this.onHitlDecision = options.onHitlDecision;
     this.onProposalDecision = options.onProposalDecision;
+    this.onPanelAction = options.onPanelAction;
     this.onSlashCommand = options.onSlashCommand;
     this.onMessageCreate = options.onMessageCreate;
     this.onTaskStop = options.onTaskStop;
@@ -904,7 +929,7 @@ export class DiscordGatewayClient implements HitlNotifier {
 
     if (res.status === 403) {
       throw new Error(
-        'Missing Discord "Manage Channels" permission to create Forum channel (create the Forum manually and run /bind with channel option).',
+        'Missing Discord "Manage Channels" permission to create Forum channel (create the Forum manually and run /project bind with channel option).',
       );
     }
 
@@ -1263,7 +1288,12 @@ export class DiscordGatewayClient implements HitlNotifier {
   async sendFollowupMessage(
     interactionToken: string,
     content: string,
-    opts: { applicationId?: string; ephemeral?: boolean; embeds?: Record<string, unknown>[] } = {},
+    opts: {
+      applicationId?: string;
+      ephemeral?: boolean;
+      embeds?: Record<string, unknown>[];
+      components?: Array<Record<string, unknown> | { type: 1; components: unknown[] }>;
+    } = {},
   ): Promise<boolean> {
     const appId = opts.applicationId?.trim() || this.config.applicationId;
     if (!appId || !interactionToken) {
@@ -1275,6 +1305,7 @@ export class DiscordGatewayClient implements HitlNotifier {
     const body: Record<string, unknown> = {
       content: safeContent,
       ...(opts.embeds && opts.embeds.length > 0 ? { embeds: opts.embeds } : {}),
+      ...(opts.components && opts.components.length > 0 ? { components: opts.components } : {}),
       ...(opts.ephemeral ? { flags: 64 } : {}),
     };
     try {
@@ -1425,6 +1456,162 @@ export class DiscordGatewayClient implements HitlNotifier {
         data: {
           flags: 64,
           content,
+        },
+      });
+      return;
+    }
+
+    const parsedPanel = parsePanelCustomId(customId);
+    if (parsedPanel) {
+      if (isBot) {
+        this.onLog(
+          'warn',
+          'discord_panel_bot_blocked',
+          `Blocked panel interaction from bot user ${actorId || 'unknown'}.`,
+        );
+        await this.respondInteraction(interactionId, interactionToken, {
+          type: 4,
+          data: {
+            flags: 64,
+            content: 'Rejected: bot accounts are not permitted to use control panels.',
+          },
+        });
+        return;
+      }
+
+      const guildId = typeof interaction.guild_id === 'string' ? interaction.guild_id : '';
+      if (guildId && this.config.guildId && guildId !== this.config.guildId) {
+        this.onLog(
+          'warn',
+          'discord_panel_wrong_guild',
+          `Blocked panel interaction from unexpected guild ${guildId}.`,
+        );
+        await this.respondInteraction(interactionId, interactionToken, {
+          type: 4,
+          data: {
+            flags: 64,
+            content: 'Invalid guild: panel actions are restricted to the configured guild.',
+          },
+        });
+        return;
+      }
+
+      if (!channelId || !(await this.checkChannelAllowed(channelId))) {
+        this.onLog(
+          'warn',
+          'discord_panel_wrong_channel',
+          `Blocked panel interaction from unexpected channel ${channelId || 'unknown'}.`,
+        );
+        await this.respondInteraction(interactionId, interactionToken, {
+          type: 4,
+          data: {
+            flags: 64,
+            content: 'Invalid channel: panel actions are only allowed in configured or bound channels.',
+          },
+        });
+        return;
+      }
+
+      if (!actorId || !this.config.allowedUserIds.has(actorId)) {
+        this.onLog(
+          'warn',
+          'discord_panel_unauthorized',
+          `Blocked panel interaction from unauthorized user ${actorId || 'unknown'}.`,
+        );
+        await this.respondInteraction(interactionId, interactionToken, {
+          type: 4,
+          data: {
+            flags: 64,
+            content: 'Unauthorized: your Discord user ID is not in DISCORD_ALLOWED_USER_IDS.',
+          },
+        });
+        return;
+      }
+
+      if (!this.onPanelAction) {
+        await this.respondInteraction(interactionId, interactionToken, {
+          type: 4,
+          data: {
+            flags: 64,
+            content: 'Panel action handler is not enabled on this instance.',
+          },
+        });
+        return;
+      }
+
+      const msgObj = interaction.message as { id?: unknown } | undefined;
+      const messageId = typeof msgObj?.id === 'string' && msgObj.id ? msgObj.id : undefined;
+      const rawValues = (interaction.data as { values?: unknown } | undefined)?.values;
+      const values = Array.isArray(rawValues)
+        ? rawValues.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+        : undefined;
+
+      const actionPromise = Promise.resolve(this.onPanelAction({
+        scope: parsedPanel.scope,
+        action: parsedPanel.action,
+        ...(parsedPanel.target ? { target: parsedPanel.target } : {}),
+        ...(values && values.length > 0 ? { values } : {}),
+        channelId,
+        ...(messageId ? { messageId } : {}),
+        userId: actorId,
+        ...(username ? { username } : {}),
+        interactionId,
+        interactionToken,
+      }));
+
+      let deferred = false;
+      let outcome: PanelActionOutcome;
+      const canDefer = Boolean(this.config.applicationId && interactionToken);
+      if (canDefer) {
+        const DEFER_SENTINEL = Symbol('defer');
+        let deferTimer: ReturnType<typeof setTimeout> | undefined;
+        const raced = await Promise.race([
+          actionPromise,
+          new Promise<typeof DEFER_SENTINEL>((resolve) => {
+            deferTimer = setTimeout(() => resolve(DEFER_SENTINEL), 1_500);
+            deferTimer.unref?.();
+          }),
+        ]);
+        if (deferTimer) clearTimeout(deferTimer);
+        if (raced === DEFER_SENTINEL) {
+          deferred = true;
+          await this.respondInteraction(interactionId, interactionToken, { type: 6 });
+          outcome = await actionPromise;
+        } else {
+          outcome = raced;
+        }
+      } else {
+        outcome = await actionPromise;
+      }
+
+      if (deferred) {
+        if (outcome.accepted && outcome.updatedCard) {
+          await this.editOriginalInteractionMessage(
+            interactionToken,
+            outcome.updatedCard as Record<string, unknown>,
+          );
+        } else if (outcome.message) {
+          await this.sendFollowupMessage(interactionToken, outcome.message, { ephemeral: true });
+        }
+        return;
+      }
+
+      if (outcome.accepted && outcome.updatedCard) {
+        await this.respondInteraction(interactionId, interactionToken, {
+          type: 7,
+          data: outcome.updatedCard,
+        });
+        return;
+      }
+
+      await this.respondInteraction(interactionId, interactionToken, {
+        type: 4,
+        data: {
+          flags: 64,
+          content: truncate(
+            outcome.message ?? (outcome.accepted ? 'Đã cập nhật.' : 'Thao tác không hợp lệ.'),
+            DISCORD_MESSAGE_CONTENT_MAX_LEN,
+          ),
         },
       });
       return;
@@ -1796,8 +1983,34 @@ export class DiscordGatewayClient implements HitlNotifier {
     } | undefined;
     const rawName = typeof data?.name === 'string' ? data.name.trim().toLowerCase() : '';
 
+    let subcommand: string | undefined;
+    const parsedOptions: Record<string, string> = {};
+    if (Array.isArray(data?.options)) {
+      for (const opt of data.options) {
+        if (!opt || typeof opt !== 'object') continue;
+        const rec = opt as { name?: unknown; type?: unknown; value?: unknown; options?: unknown };
+        if (rec.type === 1 && typeof rec.name === 'string') {
+          subcommand = rec.name.trim().toLowerCase();
+          if (Array.isArray(rec.options)) {
+            for (const subOpt of rec.options) {
+              if (!subOpt || typeof subOpt !== 'object') continue;
+              const srec = subOpt as { name?: unknown; value?: unknown };
+              if (typeof srec.name === 'string' && typeof srec.value === 'string') {
+                parsedOptions[srec.name] = srec.value;
+              }
+            }
+          }
+        } else if (typeof rec.name === 'string' && typeof rec.value === 'string') {
+          parsedOptions[rec.name] = rec.value;
+        }
+      }
+    }
+
     const channelId = typeof interaction.channel_id === 'string' ? interaction.channel_id : '';
-    const channelAllowed = rawName === 'bind' || rawName === 'forum' || rawName === 'help'
+    const isBindOrForum =
+      rawName === 'help' ||
+      (rawName === 'project' && (subcommand === 'bind' || subcommand === 'forum'));
+    const channelAllowed = isBindOrForum
       ? Boolean(channelId)
       : await this.checkChannelAllowed(channelId);
     if (!channelAllowed) {
@@ -1840,23 +2053,20 @@ export class DiscordGatewayClient implements HitlNotifier {
       ? interaction.application_id
       : this.config.applicationId;
 
-    const parsedOptions: Record<string, string> = {};
-    if (Array.isArray(data?.options)) {
-      for (const opt of data.options) {
-        if (!opt || typeof opt !== 'object') continue;
-        const rec = opt as { name?: unknown; value?: unknown };
-        if (typeof rec.name === 'string' && typeof rec.value === 'string') {
-          parsedOptions[rec.name] = rec.value;
-        }
-      }
-    }
-
     const shouldDeferEphemeral =
       EPHEMERAL_DEFER_SLASH_COMMANDS.has(rawName) ||
-      (rawName === 'model' &&
-        parsedOptions.action !== 'set' &&
-        parsedOptions.action !== 'clear') ||
-      (rawName === 'tier' && !parsedOptions.tier && !parsedOptions.split);
+      (rawName === 'project' && (
+        subcommand === 'kanban' ||
+        (subcommand === 'config' && !parsedOptions.mode && !parsedOptions.isolation && !parsedOptions.busy)
+      )) ||
+      (rawName === 'worktree' && (subcommand === 'list' || subcommand === 'inspect')) ||
+      (rawName === 'memory' && (
+        subcommand === 'view' ||
+        subcommand === 'find' ||
+        (subcommand === 'profile' && (!parsedOptions.action || parsedOptions.action === 'view' || parsedOptions.action === 'proposals'))
+      )) ||
+      (rawName === 'skills' && (subcommand === 'list' || subcommand === 'candidates' || subcommand === 'preview')) ||
+      (rawName === 'radar' && (subcommand === 'status' || subcommand === 'list'));
 
     // Immediately send deferred ACK (type 5) well within Discord's 3-second deadline.
     await this.respondInteraction(
@@ -1867,6 +2077,7 @@ export class DiscordGatewayClient implements HitlNotifier {
 
     const event: SlashCommandEvent = {
       commandName: rawName as SlashCommandName,
+      ...(subcommand ? { subcommand } : {}),
       options: parsedOptions,
       guildId,
       channelId,
@@ -1883,6 +2094,7 @@ export class DiscordGatewayClient implements HitlNotifier {
         applicationId,
         ephemeral: response.ephemeral,
         embeds: response.embeds,
+        components: response.components,
       });
     } catch (err) {
       const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));

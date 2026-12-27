@@ -128,10 +128,12 @@ test('registerGuildSlashCommands supports dry-run, guild-scoped REST PUT mock, a
     [...SLASH_COMMAND_NAMES],
   );
   const runCmd = dryRes.commands.find((c) => c.name === 'run')!;
-  assert.deepEqual(runCmd.options?.map((o) => o.name), ['prompt', 'workdir', 'isolation', 'harness', 'tier', 'split']);
-  const bindCmd = dryRes.commands.find((c) => c.name === 'bind')!;
+  assert.deepEqual(runCmd.options?.map((o) => o.name), ['prompt', 'workflow', 'workdir', 'isolation', 'harness', 'tier', 'split']);
+  const projectCmd = dryRes.commands.find((c) => c.name === 'project')!;
+  assert.ok(projectCmd);
+  const bindCmd = projectCmd.options?.find((o) => o.name === 'bind' && o.type === 1)!;
   assert.ok(bindCmd);
-  assert.deepEqual(bindCmd.options?.map((o) => o.name), ['name', 'workdir', 'busy_mode', 'mode', 'channel', 'isolation', 'harness', 'tier']);
+  assert.deepEqual(bindCmd.options?.map((o) => o.name), ['name', 'workdir', 'mode', 'isolation', 'busy_mode', 'harness', 'tier', 'channel']);
   assert.deepEqual(
     bindCmd.options?.find((o) => o.name === 'busy_mode')?.choices?.map((c) => c.value),
     ['queue', 'steer'],
@@ -142,9 +144,9 @@ test('registerGuildSlashCommands supports dry-run, guild-scoped REST PUT mock, a
   );
   assert.equal(bindCmd.options?.find((o) => o.name === 'channel')?.type, 7);
   assert.deepEqual(bindCmd.options?.find((o) => o.name === 'channel')?.channel_types, [0, 15]);
-  const forumCmd = dryRes.commands.find((c) => c.name === 'forum')!;
+  const forumCmd = projectCmd.options?.find((o) => o.name === 'forum' && o.type === 1)!;
   assert.ok(forumCmd);
-  assert.deepEqual(forumCmd.options?.map((o) => o.name), ['name', 'workdir', 'busy_mode', 'mode', 'category', 'isolation', 'harness', 'tier']);
+  assert.deepEqual(forumCmd.options?.map((o) => o.name), ['name', 'workdir', 'mode', 'isolation', 'busy_mode', 'harness', 'tier', 'category']);
   assert.equal(forumCmd.options?.find((o) => o.name === 'category')?.type, 7);
   assert.deepEqual(forumCmd.options?.find((o) => o.name === 'category')?.channel_types, [4]);
 

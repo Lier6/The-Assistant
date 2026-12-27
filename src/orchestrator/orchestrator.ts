@@ -70,6 +70,7 @@ export type StepOutcome =
       verifyFailed?: boolean;
       habitProposals?: string[];
       memoryProposals?: string[];
+      proposedLessons?: CoreLearningRecordInput[];
       learning?: {
         newlySavedCount: number;
         verifiedSavedCount: number;
@@ -133,6 +134,7 @@ export class TheAssistantOrchestrator {
     task: WorkerTaskInput;
     signal?: AbortSignal;
     notifyChannelId?: string;
+    deferLessonPersistence?: boolean;
     getWorktreeCardInfo?: () => Promise<{
       branch: string;
       aheadCommits: number;
@@ -338,7 +340,7 @@ export class TheAssistantOrchestrator {
       let learningSummary:
         | { newlySavedCount: number; verifiedSavedCount: number; recordedIds: string[] }
         | undefined;
-      if (this.coreAdapter && handoffLessons.length > 0) {
+      if (!input.deferLessonPersistence && this.coreAdapter && handoffLessons.length > 0) {
         const stepCwd = input.task.cwd;
         const inferredScope = stepCwd
           ? (() => {
@@ -376,6 +378,9 @@ export class TheAssistantOrchestrator {
           : {}),
         ...(handoff.memoryProposals && handoff.memoryProposals.length > 0
           ? { memoryProposals: handoff.memoryProposals }
+          : {}),
+        ...(input.deferLessonPersistence && handoffLessons.length > 0
+          ? { proposedLessons: handoffLessons }
           : {}),
         ...(learningSummary ? { learning: learningSummary } : {}),
         ...(executionResult.conversationId ? { conversationId: executionResult.conversationId } : {}),

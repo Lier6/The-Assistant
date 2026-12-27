@@ -108,6 +108,8 @@ CREATE TABLE IF NOT EXISTS threads (
   project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
   conversation_id TEXT,
   conversations_json TEXT,
+  compact_summary TEXT,
+  compacted_at TEXT,
   title TEXT,
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'archived')),
   created_at TEXT NOT NULL,

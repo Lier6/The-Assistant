@@ -242,11 +242,12 @@ test('Stage 2: end-to-end /skills propose -> card -> button approve/reject, dedu
   fs.mkdirSync(skillsDir, { recursive: true });
   fs.mkdirSync(geminiConfigDir, { recursive: true });
 
-  // Verify /skills options remain optional so bare /skills stays compatible.
+  // Verify /skills uses native Discord subcommands including list, candidates, propose, review, preview, decide.
   const skillsDef = SLASH_COMMAND_DEFINITIONS.find((c) => c.name === 'skills');
   assert.ok(skillsDef);
-  assert.equal(skillsDef.options?.find((o) => o.name === 'action')?.required, false);
-  assert.equal(skillsDef.options?.find((o) => o.name === 'target')?.required, false);
+  const subNames = skillsDef.options?.filter((o) => o.type === 1).map((o) => o.name) ?? [];
+  assert.deepEqual(subNames, ['list', 'candidates', 'propose', 'review', 'preview', 'decide']);
+  assert.equal(skillsDef.options?.find((o) => o.name === 'propose')?.options?.find((o) => o.name === 'tag')?.required, false);
 
   const coreCalls: string[][] = [];
   const coreRunner = new RecordingRunner(async (_bin, args) => {

@@ -99,6 +99,7 @@ export interface ExecuteTaskInput {
   splitStrategy?: SplitStrategy;
   conversationId?: string;
   disableSlashCommands?: boolean;
+  deferLessonPersistence?: boolean;
   contextBlock?: string;
   conversational?: boolean;
   allowPlainTextChatFallback?: boolean;
@@ -1361,6 +1362,7 @@ export class TaskExecutionEngine {
           task,
           signal: input.signal,
           notifyChannelId: input.notifyChannelId,
+          ...(input.deferLessonPersistence ? { deferLessonPersistence: true } : {}),
           ...(getWorktreeCardInfo ? { getWorktreeCardInfo } : {}),
           onUsage: (reported) => {
             usage = reported;
