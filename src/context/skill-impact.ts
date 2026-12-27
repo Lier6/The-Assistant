@@ -23,7 +23,7 @@ export const SKILL_RECOMMENDATION_LABELS_VI: Record<SkillRecommendation, string>
 export const SKILL_RECOMMENDATION_BUTTON_LABELS_VI: Record<SkillRecommendation, string> = {
   install_full: 'Cài toàn bộ',
   install_partial: 'Cài 1 phần',
-  merge_project: 'Gộp project',
+  merge_project: 'Gộp ý tưởng',
   reject: 'Bỏ qua',
 };
 

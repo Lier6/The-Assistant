@@ -912,7 +912,7 @@ test('Skill impact review (VI): static check, async review button, partial insta
     });
     const mergeRecField = staticMergeCard.embeds[0]?.fields?.find((f) => f.name === 'Khuyến nghị');
     assert.match(mergeRecField?.value ?? '', /Gộp ý tưởng vào project/);
-    assert.match(mergeRecField?.value ?? '', /→ Bấm \*\*Gộp project\*\*/);
+    assert.match(mergeRecField?.value ?? '', /→ Bấm \*\*Gộp ý tưởng\*\*/);
 
     const staticPartialCard = buildSkillProposalCardPayload({
       proposalId: 'prop_partial_hint',

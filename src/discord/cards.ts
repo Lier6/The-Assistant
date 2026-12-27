@@ -755,7 +755,7 @@ export function buildSkillProposalCardPayload(input: SkillProposalCardInput): Di
           {
             type: 2,
             style: 2,
-            label: 'Gộp project',
+            label: 'Gộp ý tưởng',
             custom_id: buildProposalCustomId('merge', input.proposalId),
           },
           {
@@ -858,7 +858,7 @@ export function buildProposalResolvedCardUpdate(input: {
           {
             type: 2,
             style: 2,
-            label: 'Gộp project',
+            label: 'Gộp ý tưởng',
             custom_id: buildProposalCustomId('merge', input.proposalId),
             disabled: true,
           },
