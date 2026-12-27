@@ -54,6 +54,21 @@ The fast 3-step flow:
 
 ---
 
+## Curated Routing Preset & Auto Version Matching
+
+Copy `the-core/config/routing.preset.agy-claude.example.json` straight to `the-core/config/routing.local.json` (`claude-*` groups start `disabled: true` — flip to `false` when `CLAUDE_CLI_ENABLED=true`):
+
+| Tier | Primary -> Fallback Order | Typical Role |
+| --- | --- | --- |
+| `high` | `neon-coding` → `orchestrator-neon` → `claude-opus` *(opt-in)* → `carbon-deep` → `orchestrator-carbon` → `claude-sonnet` *(opt-in)* | Single-repo coding/architecture (`neon-coding`), `deep_audit` (`claude-opus`), `system_architect` (`carbon-deep` / `orchestrator-carbon`) |
+| `medium` | `orchestrator-neon` → `claude-sonnet` *(opt-in)* → `neon-coding` → `light-ops` | Multi-file feature work & tests |
+| `low` | `light-ops` (`gemini-helium-medium`) → `claude-sonnet` *(opt-in)* → `fast-triage` | Targeted edits, ops checks, config tweaks |
+| `fast` | `fast-triage` (`gemini-helium-low`) → `light-ops` → `claude-sonnet` *(opt-in, delegated Haiku only)* | Triage, log compression, quick lookups |
+
+> **Auto version matching:** Once family names are in `config/routing.local.json`, **the Assistant** (`src/adapters/agy-model-resolver.ts`) automatically matches future version bumps from `agy models` across releases, and Claude short aliases (`opus`/`sonnet`/`haiku`) track the latest release automatically.
+
+---
+
 ## 15 Discord Slash Commands
 
 Everything is organized into 15 clean commands:

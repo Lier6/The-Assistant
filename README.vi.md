@@ -54,6 +54,21 @@ Quy trình gọn 3 bước:
 
 ---
 
+## Preset phân loại model & tự khớp version mới
+
+Copy thẳng `the-core/config/routing.preset.agy-claude.example.json` sang `the-core/config/routing.local.json` (các nhóm `claude-*` mặc định `disabled: true`, chỉ đổi sang `false` khi bật `CLAUDE_CLI_ENABLED=true`):
+
+| Bậc tải | Thứ tự chính → dự phòng | Vai trò điển hình |
+| --- | --- | --- |
+| `high` | `neon-coding` → `orchestrator-neon` → `claude-opus` *(tùy chọn)* → `carbon-deep` → `orchestrator-carbon` → `claude-sonnet` *(tùy chọn)* | Code/kiến trúc 1 repo (`neon-coding`), `deep_audit` (`claude-opus`), `system_architect` (`carbon-deep` / `orchestrator-carbon`) |
+| `medium` | `orchestrator-neon` → `claude-sonnet` *(tùy chọn)* → `neon-coding` → `light-ops` | Làm tính năng nhiều file & test |
+| `low` | `light-ops` (`gemini-helium-medium`) → `claude-sonnet` *(tùy chọn)* → `fast-triage` | Sửa nhỏ, kiểm tra vận hành, chỉnh config |
+| `fast` | `fast-triage` (`gemini-helium-low`) → `light-ops` → `claude-sonnet` *(tùy chọn, Haiku chỉ chạy khi Opus giao)* | Phân loại nhanh, nén log, tra cứu ngắn |
+
+> **Tự khớp version mới:** Khi đã có tên họ model trong `config/routing.local.json`, **the Assistant** (`src/adapters/agy-model-resolver.ts`) tự khớp version mới từ `agy models` qua từng đợt cập nhật mà không cần sửa JSON tay; alias ngắn của Claude (`opus`/`sonnet`/`haiku`) cũng tự bám bản mới nhất.
+
+---
+
 ## 15 lệnh Discord Slash hiện hành
 
 Toàn bộ tính năng đã được gom gọn thành đúng 15 lệnh:
