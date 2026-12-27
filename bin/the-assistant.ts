@@ -140,6 +140,16 @@ function parseCapabilityModeEnv(env: NodeJS.ProcessEnv): 'tier_first' | 'capabil
   );
 }
 
+function parseDefaultModeEnv(env: NodeJS.ProcessEnv): 'plan' | 'accept-edits' | 'turbo' {
+  const raw = env.THE_ASSISTANT_DEFAULT_MODE?.trim().toLowerCase();
+  if (!raw) return 'plan';
+  if (raw === 'plan' || raw === 'accept-edits' || raw === 'turbo') return raw;
+  throw new ExecutionConfigError(
+    'INVALID_ENV',
+    `THE_ASSISTANT_DEFAULT_MODE must be "plan", "accept-edits" or "turbo", got "${raw}".`,
+  );
+}
+
 function parseMaxErrors(env: NodeJS.ProcessEnv): number {
   const raw = env.THE_ASSISTANT_MAX_CONSECUTIVE_ERRORS?.trim();
   if (!raw) return 2;
@@ -328,6 +338,7 @@ function cmdCheckEnv(args: string[]): number {
   const coreConfigured = Boolean(process.env.THE_CORE_ENTRY?.trim());
   const defaultPinnedModelPolicy = parsePinnedModelPolicyEnv(process.env);
   const defaultCapabilityMode = parseCapabilityModeEnv(process.env);
+  const defaultBoundMode = parseDefaultModeEnv(process.env);
   const autoLearning = parseAutoLearningEnv(process.env);
   const radar = parseRadarSchedulerConfig(process.env);
   const fleet = parseFleetConfig(process.env);
@@ -355,6 +366,7 @@ function cmdCheckEnv(args: string[]): number {
       sweepIntervalSec: hitlScheduler.sweepIntervalSec,
     },
     execution: {
+      defaultBoundMode,
       agyCliBin,
       workdir: workdirPolicy.defaultWorkdir,
       allowedWorkdirs: workdirPolicy.allowedWorkdirs,
@@ -812,8 +824,15 @@ function cmdStart(): number {
   const autoLearning = parseAutoLearningEnv(process.env);
   const radarOptions = parseRadarSchedulerConfig(process.env);
   const fleetOptions = parseFleetConfig(process.env);
+  const defaultBoundMode = parseDefaultModeEnv(process.env);
 
   const runtime = createDaemonRuntime({
+    // Exit 78 (EX_CONFIG) so systemd marks the unit failed instead of looping on a bad config.
+    onFatal: () => {
+      process.exitCode = 78;
+      setTimeout(() => process.exit(78), 10_000).unref();
+      void runtime.stop();
+    },
     discordConfig,
     dbPath,
     logDir,
@@ -842,7 +861,7 @@ function cmdStart(): number {
       ...(personalMemoryPath ? { personalMemoryPath } : {}),
       ...(dynamicSkillsDir ? { dynamicSkillsDir } : {}),
       // Newly bound projects start read-only; raise per project with /project config.
-      defaultBoundMode: 'plan',
+      defaultBoundMode,
       autoLearning,
     },
     radarOptions,

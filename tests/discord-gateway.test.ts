@@ -844,3 +844,31 @@ test('DiscordGatewayClient stops reconnecting on fatal close codes and explains 
     client.disconnect();
   }
 });
+
+test('DiscordGatewayClient calls onFatal exactly once on close code 4014', () => {
+  const sockets: MockWebSocket[] = [];
+  const fatal: number[] = [];
+  const client = new DiscordGatewayClient({
+    config: loadDiscordConfig(VALID_ENV),
+    webSocketFactory: () => {
+      const ws = new MockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+    onFatal: (code) => fatal.push(code),
+  });
+  client.connect();
+  sockets[0]!.emit('close', { code: 4014 });
+  sockets[0]!.emit('close', { code: 4014 });
+  assert.deepEqual(fatal, [4014]);
+  client.disconnect();
+});
+
+test('check-env reports THE_ASSISTANT_DEFAULT_MODE and rejects unknown values', async () => {
+  const run = (mode: string) => execFileAsync(process.execPath, ['bin/the-assistant.ts', 'check-env', '--json'], {
+    env: { ...VALID_ENV, THE_ASSISTANT_WORKDIR: process.cwd(), THE_ASSISTANT_DEFAULT_MODE: mode },
+  });
+  assert.equal(JSON.parse((await run('turbo')).stdout).execution.defaultBoundMode, 'turbo');
+  assert.equal(JSON.parse((await run('')).stdout).execution.defaultBoundMode, 'plan');
+  await assert.rejects(run('yolo'), (err: { stdout?: string }) => /THE_ASSISTANT_DEFAULT_MODE/.test(err.stdout ?? ''));
+});

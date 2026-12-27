@@ -190,6 +190,20 @@ chown -R "${SERVICE_USER}:${SERVICE_GROUP}" "${STATE_DIR}"
 chmod 0750 "${STATE_DIR}" "${STATE_DIR}/data" "${STATE_DIR}/logs" "${STATE_DIR}/skills"
 chown "${RUN_USER}:${SERVICE_GROUP}" "${WORKDIR}"
 chmod 2775 "${WORKDIR}"
+# New files under WORKDIR stay group-writable for both you and the service (existing files are untouched).
+if command -v setfacl >/dev/null 2>&1; then
+  setfacl -m "g:${SERVICE_GROUP}:rwX" -m "d:g:${SERVICE_GROUP}:rwX" "${WORKDIR}" \
+    || log "WARNING: could not set ACL on ${WORKDIR}; files you create may be read-only for the service"
+else
+  log "WARNING: setfacl not found (apt install acl); files you create in ${WORKDIR} may be read-only for the service"
+fi
+
+# Git config for the service user only: repos in WORKDIR are owned by other users, and commits need an identity.
+# Written once, as that user; an existing file is never changed.
+if [[ ! -e "${STATE_DIR}/.gitconfig" && ! -L "${STATE_DIR}/.gitconfig" ]]; then
+  printf '[safe]\n\tdirectory = *\n[user]\n\tname = the Assistant\n\temail = %s@localhost\n' "${SERVICE_USER}" \
+    | runuser -u "${SERVICE_USER}" -- tee "${STATE_DIR}/.gitconfig" >/dev/null
+fi
 
 # 3. Create /etc/the-assistant/the-assistant.env once (never overwrite an existing real env file).
 log "3/7 checking env file at ${ENV_FILE}"
@@ -291,6 +305,12 @@ rsync -a --delete "${CORE_EXCLUDES[@]}" "${CORE_SRC}/" "${CORE_DEST}/" || rollba
 if [[ -f "${CORE_SRC}/config/routing.local.json" && ! -f "${CORE_DEST}/config/routing.local.json" ]]; then
   cp "${CORE_SRC}/config/routing.local.json" "${CORE_DEST}/config/routing.local.json"
 fi
+# Without a local routing file the-core falls back to the example config with placeholder model names.
+ROUTING_PRESET="${CORE_SRC}/config/routing.preset.agy-claude.example.json"
+if [[ ! -f "${CORE_DEST}/config/routing.local.json" && -f "${ROUTING_PRESET}" ]]; then
+  cp "${ROUTING_PRESET}" "${CORE_DEST}/config/routing.local.json"
+  log "created ${CORE_DEST}/config/routing.local.json from the agy-claude preset"
+fi
 mkdir -p "${CORE_DEST}/data/memory"
 # Lessons in data/ belong to the running service: add new ones, never overwrite or delete.
 if [[ -d "${CORE_SRC}/data" ]]; then
@@ -367,8 +387,18 @@ if [[ "${HAS_REAL_TOKEN}" != "yes" ]]; then
   exit 0
 fi
 
+# Exit status 78 means the config is wrong, not the code: keep the new install and say how to fix it.
+check_config_exit() {
+  [[ "$(systemctl show "${SERVICE}" -p ExecMainStatus --value)" == "78" ]] || return 0
+  ARMED=0
+  journalctl -u "${SERVICE}" -n 20 --no-pager >&2 || true
+  die "Discord rejected the configuration. Check DISCORD_BOT_TOKEN in ${ENV_FILE} and enable Message Content Intent, then: sudo systemctl restart ${SERVICE}"
+}
+
+systemctl reset-failed "${SERVICE}" 2>/dev/null || true
 systemctl restart "${SERVICE}" || rollback "service failed to start"
-sleep 5
+sleep 10
+check_config_exit
 systemctl is-active --quiet "${SERVICE}" || rollback "service not active after restart"
 
 log "OK: deployed $(manifest "${ASSISTANT_DEST}" | wc -l) files; backup at ${BACKUP_DIR}"

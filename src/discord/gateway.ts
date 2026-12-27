@@ -213,6 +213,8 @@ export interface DiscordGatewayClientOptions {
   onReady?: () => void;
   onHitlResolved?: (event: HitlDecisionEvent, outcome: HitlDecisionOutcome) => void;
   onLog?: (level: 'info' | 'warn' | 'error', eventType: string, message: string) => void;
+  /** Called when the Gateway closes with a code that only an operator can fix. */
+  onFatal?: (code: number) => void;
   webSocketFactory?: WebSocketFactory;
   fetchImpl?: FetchLike;
   intents?: number;
@@ -362,6 +364,7 @@ export class DiscordGatewayClient implements HitlNotifier {
   private readonly onReady?: () => void;
   private readonly onHitlResolved?: DiscordGatewayClientOptions['onHitlResolved'];
   private readonly onLog: NonNullable<DiscordGatewayClientOptions['onLog']>;
+  private readonly onFatal?: DiscordGatewayClientOptions['onFatal'];
   private readonly webSocketFactory: WebSocketFactory;
   private readonly fetchImpl: FetchLike;
   private readonly intents: number;
@@ -408,6 +411,7 @@ export class DiscordGatewayClient implements HitlNotifier {
     this.onReady = options.onReady;
     this.onHitlResolved = options.onHitlResolved;
     this.onLog = options.onLog ?? (() => {});
+    this.onFatal = options.onFatal;
     this.webSocketFactory = options.webSocketFactory
       ?? ((url: string) => new WebSocket(url) as unknown as WebSocketLike);
     this.fetchImpl = options.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
@@ -2270,6 +2274,7 @@ export class DiscordGatewayClient implements HitlNotifier {
       // Retrying cannot succeed until the operator fixes the configuration and restarts.
       this.clearReconnectTimer();
       this.onLog('error', 'discord_ws_fatal', `Discord Gateway closed (code=${code}). ${fatalHint} Not reconnecting; restart after fixing.`);
+      this.onFatal?.(code!);
       return;
     }
 

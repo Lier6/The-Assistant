@@ -51,7 +51,7 @@ The fast 3-step flow:
 1. Clone both repos into `~/apps` (your normal user folder — never `/opt`, zero `sudo git clone`).
 2. Paste **one prompt** into your existing AI CLI (`agy`, `claude`, or `codex`) to copy the curated routing preset (`the-core/config/routing.preset.agy-claude.example.json`), create `.env`, and run tests.
 3. For 24/7 Linux `systemd` deployment, run **one single command**: `sudo bash ~/apps/the-assistant/deploy/install-linux.sh` (handles staging tests, backup, `/opt` runtime copies, `systemd`, and automatic rollback).
-   Before using it: enable **Message Content Intent**, sign in `agy` for the `the-assistant` service user (see [SETUP](docs/SETUP.md)), and note that new projects start in read-only `plan`. In `turbo` the safety gate reviews results only **after** the run.
+   Before using it: enable **Message Content Intent**, sign in `agy` for the `the-assistant` service user (see [SETUP](docs/SETUP.md)), and note that new projects start in read-only `plan`. In `turbo` the safety gate reviews results only **after** the run. Set `THE_ASSISTANT_DEFAULT_MODE` to change the mode for new projects; a bad token or missing intent stops the service (exit `78`).
 
 ---
 

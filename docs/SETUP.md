@@ -133,6 +133,19 @@ What this single command does automatically:
 sudo -u the-assistant -H env AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true agy
 ```
 
+**What the installer also sets up (only when missing):**
+- `/opt/the-core/config/routing.local.json` from the `agy-claude` preset. Edit this file for routing changes after install.
+- `/var/lib/the-assistant/.gitconfig` for the service user, with `safe.directory=*` (that user trusts every repo it opens) and a generic commit identity.
+- A default ACL so new files in the workspace stay group-writable (needs `setfacl`, package `acl`).
+
+**Mode and errors:** `THE_ASSISTANT_DEFAULT_MODE=plan|accept-edits|turbo` sets the mode for newly bound projects (default `plan`). A rejected bot token or missing intent stops the service with exit code `78` instead of restarting; check `journalctl -u the-assistant`.
+
+**Enable Claude (optional):** install `claude` outside `/home`, set `CLAUDE_CLI_ENABLED=true` and `CLAUDE_CONFIG_DIR=/var/lib/the-assistant/.claude` in `/etc/the-assistant/the-assistant.env`, set `"disabled": false` on the `claude-*` groups in `/opt/the-core/config/routing.local.json`, sign in as below, then restart.
+
+```bash
+sudo -u the-assistant -H env CLAUDE_CONFIG_DIR=/var/lib/the-assistant/.claude claude auth login
+```
+
 > **Upgrading later:** Pull new commits in `~/apps/the-core` and `~/apps/the-assistant`, then re-run that exact same command: `sudo bash ~/apps/the-assistant/deploy/install-linux.sh`.
 > **Live logs:** `sudo journalctl -u the-assistant -f`
 

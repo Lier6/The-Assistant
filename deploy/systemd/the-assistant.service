@@ -20,8 +20,10 @@ Environment=XDG_CACHE_HOME=/var/lib/the-assistant/.cache
 Environment=AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true
 Environment=AGY_CLI_DISABLE_AUTO_UPDATE=true
 ExecStart=/usr/bin/node /opt/the-assistant/bin/the-assistant.ts start
-Restart=on-failure
+Restart=always
 RestartSec=5
+# 78 = configuration only the operator can fix (bad Discord token/intents).
+RestartPreventExitStatus=78
 StandardOutput=journal
 StandardError=journal
 

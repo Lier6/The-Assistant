@@ -133,6 +133,19 @@ Script này tự làm trọn gói an toàn:
 sudo -u the-assistant -H env AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true agy
 ```
 
+**Script cũng tự thiết lập (chỉ khi còn thiếu):**
+- `/opt/the-core/config/routing.local.json` từ preset `agy-claude`. Sau khi cài, muốn đổi routing thì sửa file này.
+- `/var/lib/the-assistant/.gitconfig` cho user service, có `safe.directory=*` (user này tin mọi repo nó mở) và tên commit chung.
+- ACL mặc định để file mới trong workspace vẫn ghi được theo group (cần `setfacl`, gói `acl`).
+
+**Mode và lỗi cấu hình:** `THE_ASSISTANT_DEFAULT_MODE=plan|accept-edits|turbo` đặt mode cho project mới bind (mặc định `plan`). Token sai hoặc thiếu intent thì service dừng với mã `78`, không tự restart; xem `journalctl -u the-assistant`.
+
+**Bật Claude (tùy chọn):** cài `claude` ngoài `/home`, đặt `CLAUDE_CLI_ENABLED=true` và `CLAUDE_CONFIG_DIR=/var/lib/the-assistant/.claude` trong `/etc/the-assistant/the-assistant.env`, đổi `"disabled": false` cho các nhóm `claude-*` trong `/opt/the-core/config/routing.local.json`, đăng nhập bằng lệnh dưới rồi restart.
+
+```bash
+sudo -u the-assistant -H env CLAUDE_CONFIG_DIR=/var/lib/the-assistant/.claude claude auth login
+```
+
 > **Khi muốn cập nhật bản mới:** `git pull` trong `~/apps/the-core` và `~/apps/the-assistant`, rồi chạy lại đúng lệnh `sudo bash ~/apps/the-assistant/deploy/install-linux.sh`.
 > **Xem log live:** `sudo journalctl -u the-assistant -f`
 

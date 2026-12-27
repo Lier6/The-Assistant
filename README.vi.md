@@ -51,7 +51,7 @@ Quy trình gọn 3 bước:
 1. Clone 2 repo vào `~/apps` (thư mục user thường — không clone vào `/opt`, không cần `sudo git clone`).
 2. Dán **1 prompt có sẵn** vào AI CLI (`agy`, `claude`, hoặc `codex`) để tự copy preset phân loại sẵn (`the-core/config/routing.preset.agy-claude.example.json`), tạo `.env` và chạy test.
 3. Muốn chạy nền 24/7 trên Linux (`systemd`), chạy **1 lệnh duy nhất**: `sudo bash ~/apps/the-assistant/deploy/install-linux.sh` (tự test staging, backup, sync runtime `/opt`, cài service và auto-rollback nếu lỗi).
-   Trước khi dùng: bật **Message Content Intent**, đăng nhập `agy` cho user service `the-assistant` (xem [SETUP](docs/SETUP.vi.md)); project mới bắt đầu ở `plan` chỉ đọc. Ở `turbo`, safety gate chỉ chấm kết quả **sau khi chạy**.
+   Trước khi dùng: bật **Message Content Intent**, đăng nhập `agy` cho user service `the-assistant` (xem [SETUP](docs/SETUP.vi.md)); project mới bắt đầu ở `plan` chỉ đọc. Ở `turbo`, safety gate chỉ chấm kết quả **sau khi chạy**. Đổi mode cho project mới bằng `THE_ASSISTANT_DEFAULT_MODE`; token sai hoặc thiếu intent thì service dừng (mã `78`).
 
 ---
 
