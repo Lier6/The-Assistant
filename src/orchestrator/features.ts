@@ -60,7 +60,7 @@ export function loadFeatureConfig(env: Env): FeatureConfig {
   const specFile = env.THE_ASSISTANT_CLI_ADAPTERS?.trim();
   return {
     maxConcurrentTasks: intEnv(env, 'THE_ASSISTANT_MAX_CONCURRENT_TASKS', 2, 1, 8),
-    preExecTargets: parsePreExecTargets(env.THE_ASSISTANT_PREEXEC_GATE),
+    preExecTargets: parsePreExecTargets(env.THE_ASSISTANT_PREEXEC_GATE?.trim() || 'all'),
     turboRequiresWorktree: turboWorktreeEnv(env),
     worktreeLinkPaths: (env.THE_ASSISTANT_WORKTREE_LINK ?? '')
       .split(',')

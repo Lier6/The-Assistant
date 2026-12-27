@@ -6,7 +6,7 @@
 
 > **Understand it in 30 seconds:** Imagine texting your own private Discord channel from your phone: *"Fix this bug"*, *"Check why the server restarted"*, or *"Summarize this project"*. **the Assistant** receives the message, asks **the Core** to pick the right AI model and remember past lessons, and runs your AI CLI inside an approved folder. When a result looks risky, it **stops and asks you with Approve / Reject buttons**.
 
-> **Safe defaults:** new projects start in read-only `plan`. Once you switch to `turbo`, git repositories are edited in a **separate git worktree** (your main checkout is untouched). By default the safety gate reviews what the AI reports **after** a run; enable `THE_ASSISTANT_PREEXEC_GATE` to approve dangerous commands **before they run** ([limits](#parallel-tasks-pre-run-approval-and-diff-review)).
+> **Safe defaults:** new projects start in read-only `plan`. Once you switch to `turbo`, git repositories are edited in a **separate git worktree** (your main checkout is untouched) and dangerous commands need approval **before they run** ([limits](#parallel-tasks-pre-run-approval-and-diff-review)).
 
 ![How the Assistant and the Core work together](./docs/images/architecture.svg)
 
@@ -53,7 +53,7 @@ A bad token or missing intent stops the service (exit `78`).
 | --- | --- | --- |
 | Parallel tasks | 2 slots | `THE_ASSISTANT_MAX_CONCURRENT_TASKS=1..8` |
 | Turbo runs in a git worktree (git repos) | **on** | off: `THE_ASSISTANT_TURBO_REQUIRE_WORKTREE=false` |
-| Approve dangerous commands **before they run** | off | `THE_ASSISTANT_PREEXEC_GATE=claude,agy,codex` or `all` |
+| Approve dangerous commands **before they run** | **on** (`all`) | `THE_ASSISTANT_PREEXEC_GATE=off` or `claude,agy,codex` |
 | "Open in VS Code" links | off | `THE_ASSISTANT_VSCODE_SSH_HOST=local` or an SSH host name |
 | Diff review page with line comments | off | `THE_ASSISTANT_REVIEW_PORT` (plus `_HOST`, `_URL`) |
 | Merge / Create PR buttons on that page | off | `THE_ASSISTANT_REVIEW_ALLOW_PUBLISH=true` |
