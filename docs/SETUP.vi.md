@@ -208,7 +208,7 @@ Xem trước, rồi đăng ký bằng PowerShell quyền **Administrator**. Cầ
 1. `/help` — mở bảng hướng dẫn nhanh (ephemeral).
 2. `/project bind` — gắn kênh hoặc forum với thư mục dự án trong `THE_ASSISTANT_WORKDIR`.
 3. `/model` — mở bảng dropdown chọn **Auto**, ghim model/CLI, **Flexible / Strict**, **Tier / Capability**, và diễn tập 0-token bằng `/model test:<nội dung>`.
-4. `/run` — giao task trong thread riêng (mặc định `plan` chỉ đọc; đổi sang `accept-edits` hoặc `turbo` trong `/project config` khi cần sửa code). Project mới bind cũng bắt đầu ở `plan`; project đã bind giữ mode cũ. Ở `turbo`, repo git được sửa trong worktree riêng và lệnh nguy hiểm phải duyệt trước khi chạy (shim của `agy`/`codex` bỏ sót lệnh gọi bằng đường dẫn tuyệt đối). Xem [chạy song song và review diff](../README.vi.md#chạy-song-song-duyệt-trước-và-review-diff).
+4. `/run` — giao task trong thread riêng (mặc định `plan` chỉ đọc; đổi sang `accept-edits` hoặc `turbo` trong `/project config` khi cần sửa code). Project mới bind cũng bắt đầu ở `plan`; project đã bind giữ mode cũ. Ở `turbo`, repo git được sửa trong worktree riêng và safety gate mặc định chấm kết quả **sau khi chạy xong**; bật `THE_ASSISTANT_PREEXEC_GATE` nếu muốn duyệt lệnh nguy hiểm trước khi chạy (shim của `agy`/`codex` bỏ sót lệnh gọi bằng đường dẫn tuyệt đối). Xem [chạy song song và review diff](../README.vi.md#chạy-song-song-duyệt-trước-và-review-diff).
 5. `/status` & `/usage` — theo dõi hàng đợi và lượng quota AI còn lại.
 
 ---

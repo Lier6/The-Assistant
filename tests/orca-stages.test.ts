@@ -239,9 +239,9 @@ test('generic CLI adapter: validated spec, read-only refused without planArgs', 
 test('feature config has safe defaults and the default worktree root avoids git checkouts', () => {
   const off = loadFeatureConfig({});
   assert.equal(off.maxConcurrentTasks, 2);
-  assert.deepEqual(off.preExecTargets, ['claude', 'agy', 'codex']);
+  assert.deepEqual(off.preExecTargets, []);
   assert.equal(off.turboRequiresWorktree, 'auto');
-  assert.deepEqual(loadFeatureConfig({ THE_ASSISTANT_PREEXEC_GATE: 'off' }).preExecTargets, []);
+  assert.deepEqual(loadFeatureConfig({ THE_ASSISTANT_PREEXEC_GATE: 'all' }).preExecTargets, ['claude', 'agy', 'codex']);
   assert.equal(loadFeatureConfig({ THE_ASSISTANT_TURBO_REQUIRE_WORKTREE: 'false' }).turboRequiresWorktree, false);
   assert.equal(off.review, undefined);
   assert.equal(off.autoReview, false);

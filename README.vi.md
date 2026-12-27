@@ -6,7 +6,7 @@
 
 > **Hiểu nhanh trong 30 giây:** Hãy tưởng tượng bạn nhắn vào kênh Discord riêng trên điện thoại: *"Sửa giúp lỗi này"*, *"Kiểm tra sao máy vừa khởi động lại"*, hay *"Tóm tắt dự án này"*. **the Assistant** nhận tin, nhờ **the Core** chọn model AI phù hợp và lục lại bài học cũ, rồi cho AI làm việc đúng trong thư mục cho phép. Khi kết quả có dấu hiệu rủi ro, bot **dừng lại hỏi bạn bằng nút Approve / Reject**.
 
-> **An toàn mặc định:** project mới bắt đầu ở `plan` (chỉ đọc). Khi chuyển sang `turbo`: repo git được sửa trong **git worktree riêng** (không đụng checkout chính), và lệnh nguy hiểm phải được duyệt **trước khi chạy** ([giới hạn](#chạy-song-song-duyệt-trước-và-review-diff)).
+> **An toàn mặc định:** project mới bắt đầu ở `plan` (chỉ đọc). Khi chuyển sang `turbo`, repo git được sửa trong **git worktree riêng** (không đụng checkout chính). Mặc định safety gate chấm báo cáo **sau khi chạy**; muốn duyệt lệnh nguy hiểm **trước khi chạy** thì bật `THE_ASSISTANT_PREEXEC_GATE` ([giới hạn](#chạy-song-song-duyệt-trước-và-review-diff)).
 
 ![Cách the Assistant và the Core phối hợp với nhau](./docs/images/architecture.svg)
 
@@ -53,7 +53,7 @@ Token sai hoặc thiếu intent thì service dừng (mã `78`).
 | --- | --- | --- |
 | Chạy song song | 2 slot | `THE_ASSISTANT_MAX_CONCURRENT_TASKS=1..8` |
 | Turbo chạy trong git worktree (nếu là repo git) | **bật** | tắt: `THE_ASSISTANT_TURBO_REQUIRE_WORKTREE=false` |
-| Duyệt lệnh nguy hiểm **trước khi chạy** | **bật** (`all`) | `THE_ASSISTANT_PREEXEC_GATE=off` hoặc `claude,agy,codex` |
+| Duyệt lệnh nguy hiểm **trước khi chạy** | tắt | `THE_ASSISTANT_PREEXEC_GATE=claude,agy,codex` hoặc `all` |
 | Link "Mở trong VS Code" | tắt | `THE_ASSISTANT_VSCODE_SSH_HOST=local` hoặc tên host SSH |
 | Trang review diff, comment theo dòng | tắt | `THE_ASSISTANT_REVIEW_PORT` (kèm `_HOST`, `_URL`) |
 | Nút Merge / Tạo PR trên trang review | tắt | `THE_ASSISTANT_REVIEW_ALLOW_PUBLISH=true` |
