@@ -16,6 +16,7 @@
 - **Keep risky actions safe:** Deleting files, pushing code, touching password (`.env`) files, or running admin commands automatically stop and wait for you to tap **Approve**, **Reject**, or **Pause**.
 - **Save AI quota without thinking about it:** Paired with **the Core**, easy questions go to fast/light models, hard tasks go to strong models (or split into *plan first -> build second*), and if one model hits its limit, it switches automatically.
 - **Remember what worked before:** Personal notes stay separate from technical project lessons, so the setup gets more helpful over time without mixing up projects.
+- **Built-in Discord UX rules (`config/SOUL.example.md`):** Ships ready with mobile-friendly command-block splitting (`---------` separators), automatic image attachment via absolute paths, and a 1-line Context & Quota Guard reminder at the end of every reply.
 
 ---
 

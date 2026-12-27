@@ -16,6 +16,7 @@
 - **Tự động chặn việc nguy hiểm:** Trước khi xóa file, đẩy code lên GitHub, đụng vào file mật khẩu (`.env`) hay chạy lệnh quản trị máy chủ, bot tự dừng lại chờ bạn bấm **Approve**, **Reject**, hoặc **Pause**.
 - **Tiết kiệm quota AI tự động:** Khi đi cùng **the Core**, câu hỏi dễ tự chuyển sang model nhẹ/nhanh, việc khó dùng model mạnh (hoặc *lập kế hoạch trước -> thi công sau*), và hết quota model này sẽ tự nhảy sang model khác.
 - **Càng dùng càng hiểu việc:** Ghi chú cá nhân được tách riêng với bài học kỹ thuật của từng dự án nên bot hỗ trợ ngày càng sát ý mà không bị lẫn lộn.
+- **Tích hợp sẵn 3 rule tiện ích Discord (`config/SOUL.example.md`):** Tự tách từng khối lệnh kèm dòng phân cách `---------` dễ copy trên điện thoại, đính kèm ảnh theo đường dẫn tuyệt đối, và gắn 1 dòng Context & Quota Guard nhắc nén phiên cuối mỗi câu trả lời.
 
 ---
 
