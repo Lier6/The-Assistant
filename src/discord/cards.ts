@@ -517,6 +517,36 @@ export function parseHitlCustomId(
   return { action, hitlId };
 }
 
+export function parsePreExecCustomId(customId: string): { approved: boolean; requestId: string } | null {
+  const match = /^preexec:(approve|deny):([0-9a-f]{16})$/.exec(customId);
+  return match ? { approved: match[1] === 'approve', requestId: match[2] } : null;
+}
+
+export function buildPreExecCardPayload(input: {
+  requestId: string;
+  runId: string;
+  tool: string;
+  subject: string;
+  reasons: readonly string[];
+}): DiscordMessagePayload {
+  return {
+    embeds: [{
+      title: '⛔ Lệnh đang chờ duyệt trước khi chạy',
+      description: `\`\`\`\n${input.subject.replace(/```/g, '` ` `').slice(0, 1500)}\n\`\`\``,
+      color: 0xdc2626,
+      fields: [{ name: input.tool, value: input.reasons.join('\n').slice(0, 900) || '-' }],
+      footer: { text: `run ${input.runId || '-'} • tự từ chối nếu không trả lời` },
+    }],
+    components: [{
+      type: 1,
+      components: [
+        { type: 2, style: 3, label: 'Cho chạy', custom_id: `preexec:approve:${input.requestId}` },
+        { type: 2, style: 4, label: 'Từ chối', custom_id: `preexec:deny:${input.requestId}` },
+      ],
+    }],
+  };
+}
+
 export function buildTaskStopCustomId(taskId: string): string {
   const trimmed = taskId.trim();
   if (!trimmed) {

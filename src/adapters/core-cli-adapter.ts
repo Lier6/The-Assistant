@@ -511,6 +511,14 @@ export class CoreCliAdapter implements WorkerAdapter {
     return (await this.runJsonObject(args)) as CoreLearningRecordResponse;
   }
 
+  /** Merge duplicate and archive stale lessons in the-core. */
+  async maintainMemory(): Promise<number> {
+    const args = [this.coreEntryPath, 'memory', 'maintain', '--apply', '--json'];
+    if (this.coreRootDir) args.push('--root', this.coreRootDir);
+    const res = (await this.runJsonObject(args)) as { actions?: unknown[] };
+    return res.actions?.length ?? 0;
+  }
+
   async searchMemory(
     query: string,
     opts: {

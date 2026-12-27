@@ -1718,13 +1718,21 @@ export class AssistantStore {
    * only if no task is currently running.
    * Enforces persistent single-flight execution across daemon restarts.
    */
-  claimNextQueuedTask(preferredTaskId?: string): TaskQueueRecord | null {
+  claimNextQueuedTask(
+    preferredTaskId?: string,
+    opts: {
+      /** Upper bound of tasks in `running` state (default 1). */
+      maxRunning?: number;
+      /** Called in queue order; return false to leave the task queued for now. */
+      canClaim?: (task: TaskQueueRecord) => boolean;
+    } = {},
+  ): TaskQueueRecord | null {
     this.db.exec('BEGIN IMMEDIATE;');
     try {
       const running = this.db
-        .prepare("SELECT id FROM task_queue WHERE status = 'running' LIMIT 1")
-        .get() as unknown as { id: string } | undefined;
-      if (running) {
+        .prepare("SELECT COUNT(*) AS n FROM task_queue WHERE status = 'running'")
+        .get() as unknown as { n: number };
+      if (Number(running.n) >= (opts.maxRunning ?? 1)) {
         this.db.exec('COMMIT;');
         return null;
       }
@@ -1735,10 +1743,14 @@ export class AssistantStore {
           .prepare("SELECT * FROM task_queue WHERE id = ? AND status = 'queued' LIMIT 1")
           .get(preferredTaskId) as unknown as TaskQueueRow | undefined;
       }
+      if (candidate && opts.canClaim && !opts.canClaim(mapTask(candidate))) {
+        candidate = undefined;
+      }
       if (!candidate) {
-        candidate = this.db
-          .prepare("SELECT * FROM task_queue WHERE status = 'queued' ORDER BY created_at ASC, rowid ASC LIMIT 1")
-          .get() as unknown as TaskQueueRow | undefined;
+        const queued = this.db
+          .prepare("SELECT * FROM task_queue WHERE status = 'queued' ORDER BY created_at ASC, rowid ASC LIMIT 100")
+          .all() as unknown as TaskQueueRow[];
+        candidate = queued.find((row) => !opts.canClaim || opts.canClaim(mapTask(row)));
       }
       if (!candidate) {
         this.db.exec('COMMIT;');

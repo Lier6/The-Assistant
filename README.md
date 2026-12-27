@@ -6,7 +6,7 @@
 
 > **Understand it in 30 seconds:** Imagine texting your own private Discord channel from your phone: *"Fix this bug"*, *"Check why the server restarted"*, or *"Summarize this project"*. **the Assistant** receives the message, asks **the Core** to pick the right AI model and remember past lessons, and runs your AI CLI inside an approved folder. When a result looks risky, it **stops and asks you with Approve / Reject buttons**.
 
-> **Know the limit of that safety net:** new projects start in `plan` (read-only). The safety gate reviews what the AI reports **after** a run, so in `turbo` it cannot stop a command before it executes.
+> **Know the limit of that safety net:** new projects start in `plan` (read-only). The safety gate reviews what the AI reports **after** a run, so by default in `turbo` it cannot stop a command before it executes; enable `THE_ASSISTANT_PREEXEC_GATE` to approve commands first ([limits](#parallel-tasks-pre-run-approval-and-diff-review)).
 
 ![How the Assistant and the Core work together](./docs/images/architecture.svg)
 
@@ -44,6 +44,28 @@ A bad token or missing intent stops the service (exit `78`).
 - **Remember what worked:** personal notes stay separate from per-project lessons, and new skill guides wait for your approval.
 - **Light and private:** Node.js 24 with **0 npm packages**, outbound-only connection to Discord (no open ports), and your own `agy` / `claude` / `codex` accounts.
 - **Mobile-friendly Discord rules (`config/SOUL.example.md`):** command blocks split with `---------`, images attached by absolute path, and a 1-line Context & Quota Guard after each reply.
+
+---
+
+## Parallel Tasks, Pre-Run Approval and Diff Review
+
+| Feature | Default | Enable / tune with |
+| --- | --- | --- |
+| Parallel tasks | 2 slots | `THE_ASSISTANT_MAX_CONCURRENT_TASKS=1..8` |
+| Turbo always runs in a worktree (git repos) | off | `THE_ASSISTANT_TURBO_REQUIRE_WORKTREE=true` |
+| Approve dangerous commands **before they run** | off | `THE_ASSISTANT_PREEXEC_GATE=claude,agy,codex` or `all` |
+| Diff review page with line comments | off | `THE_ASSISTANT_REVIEW_PORT` (plus `_HOST`, `_URL`) |
+| Merge / Create PR buttons on that page | off | `THE_ASSISTANT_REVIEW_ALLOW_PUBLISH=true` |
+| Second read-only model review of the diff | off | `THE_ASSISTANT_AUTO_REVIEW=true` |
+| GitHub issue/PR intake (analysis only) | off | `THE_ASSISTANT_GITHUB_SECRET`, `_GITHUB_REPOS`, `_GITHUB_LABEL` |
+| Bring your own CLI | off | `THE_ASSISTANT_CLI_ADAPTERS=<JSON file>` |
+| Scheduled memory maintenance | off | `THE_ASSISTANT_MEMORY_MAINTENANCE_HOURS` (needs an up-to-date `the-core`) |
+
+- Tasks sharing a thread, or the same or a nested directory, still run one at a time. A non-worktree task at the workspace root blocks non-worktree tasks in the projects below it.
+- Merge/PR is refused while a task uses the same thread or repository (including a pending auto-review); try again afterwards.
+- The `agy`/`codex` gate uses `PATH` shims, so **a command called by absolute path is not intercepted**. An unanswered approval card means denied.
+- Anyone holding a review link can read and comment. The webhook shares the review port: expose it only if you need it.
+- Creating a PR needs `git push` access and a `gh` login for the user running the service.
 
 ---
 
@@ -143,7 +165,8 @@ Copy `the-core/config/routing.preset.agy-claude.example.json` to `the-core/confi
 - `src/discord/` — Outbound-only Discord Gateway WebSocket, bilingual EN/VI slash commands, mobile-friendly command message splitting, Embed cards, and strict `DISCORD_ALLOWED_USER_IDS` allowlist.
 - `src/context/` — Prompt context, personal memory and user profile, skill installation and impact tracking.
 - `src/fleet/` — Optional read-only health monitor for your Tailscale machines.
-- `src/orchestrator/` — Single-flight queue, 0-token NL intent router (`nl-intent.ts`), 3-stage load routing + quota failover + 2-phase `Architect -> Worker` splitting, worktree manager, skill proposals, and Hot-Repo Radar.
+- `src/review/` — Diff review page, GitHub webhook, auto-review (opt-in).
+- `src/orchestrator/` — Parallel queue with thread/directory locks, 0-token NL intent router (`nl-intent.ts`), 3-stage load routing + quota failover + 2-phase `Architect -> Worker` splitting, worktree manager, skill proposals, and Hot-Repo Radar.
 
 </details>
 

@@ -6,7 +6,7 @@
 
 > **Hiểu nhanh trong 30 giây:** Hãy tưởng tượng bạn nhắn vào kênh Discord riêng trên điện thoại: *"Sửa giúp lỗi này"*, *"Kiểm tra sao máy vừa khởi động lại"*, hay *"Tóm tắt dự án này"*. **the Assistant** nhận tin, nhờ **the Core** chọn model AI phù hợp và lục lại bài học cũ, rồi cho AI làm việc đúng trong thư mục cho phép. Khi kết quả có dấu hiệu rủi ro, bot **dừng lại hỏi bạn bằng nút Approve / Reject**.
 
-> **Giới hạn của lớp an toàn này:** project mới bắt đầu ở `plan` (chỉ đọc). Safety gate chấm báo cáo của AI **sau khi chạy**, nên ở `turbo` nó không chặn được lệnh trước khi lệnh thực thi.
+> **Giới hạn của lớp an toàn này:** project mới bắt đầu ở `plan` (chỉ đọc). Safety gate chấm báo cáo của AI **sau khi chạy**, nên mặc định ở `turbo` nó không chặn được lệnh trước khi lệnh thực thi; bật `THE_ASSISTANT_PREEXEC_GATE` để duyệt trước ([giới hạn](#chạy-song-song-duyệt-trước-và-review-diff)).
 
 ![Cách the Assistant và the Core phối hợp với nhau](./docs/images/architecture.svg)
 
@@ -30,7 +30,7 @@ sudo bash ~/apps/the-assistant/deploy/install-linux.sh
 - [ ] Đã bật **Message Content Intent** cho bot.
 - [ ] Đã đăng nhập `agy` cho user service `the-assistant` (xem [SETUP](./docs/SETUP.vi.md)).
 - [ ] Đã biết project mới bắt đầu ở `plan` chỉ đọc; đổi bằng `THE_ASSISTANT_DEFAULT_MODE`.
-- [ ] Đã biết ở `turbo`, safety gate chỉ chấm kết quả **sau khi chạy**.
+- [ ] Đã biết ở `turbo`, safety gate chỉ chấm kết quả **sau khi chạy**, trừ khi bật `THE_ASSISTANT_PREEXEC_GATE`.
 
 Token sai hoặc thiếu intent thì service dừng (mã `78`).
 
@@ -44,6 +44,28 @@ Token sai hoặc thiếu intent thì service dừng (mã `78`).
 - **Càng dùng càng hiểu việc:** ghi chú cá nhân tách riêng với bài học từng dự án, skill mới phải chờ bạn duyệt.
 - **Nhẹ và riêng tư:** Node.js 24 với **0 gói npm**, chỉ kết nối *ra ngoài* tới Discord (không mở port), dùng tài khoản `agy` / `claude` / `codex` của bạn.
 - **Rule Discord tiện cho điện thoại (`config/SOUL.example.md`):** tách khối lệnh bằng `---------`, đính kèm ảnh theo đường dẫn tuyệt đối, 1 dòng Context & Quota Guard cuối mỗi câu trả lời.
+
+---
+
+## Chạy song song, duyệt trước và review diff
+
+| Tính năng | Mặc định | Bật / chỉnh bằng |
+| --- | --- | --- |
+| Chạy song song | 2 slot | `THE_ASSISTANT_MAX_CONCURRENT_TASKS=1..8` |
+| Turbo luôn chạy trong worktree (nếu là repo git) | tắt | `THE_ASSISTANT_TURBO_REQUIRE_WORKTREE=true` |
+| Duyệt lệnh nguy hiểm **trước khi chạy** | tắt | `THE_ASSISTANT_PREEXEC_GATE=claude,agy,codex` hoặc `all` |
+| Trang review diff, comment theo dòng | tắt | `THE_ASSISTANT_REVIEW_PORT` (kèm `_HOST`, `_URL`) |
+| Nút Merge / Tạo PR trên trang review | tắt | `THE_ASSISTANT_REVIEW_ALLOW_PUBLISH=true` |
+| Model review lại diff (chỉ đọc) | tắt | `THE_ASSISTANT_AUTO_REVIEW=true` |
+| Nhận issue/PR từ GitHub (chỉ phân tích) | tắt | `THE_ASSISTANT_GITHUB_SECRET`, `_GITHUB_REPOS`, `_GITHUB_LABEL` |
+| CLI tự khai báo | tắt | `THE_ASSISTANT_CLI_ADAPTERS=<file JSON>` |
+| Dọn memory định kỳ | tắt | `THE_ASSISTANT_MEMORY_MAINTENANCE_HOURS` (cần triển khai core trước) |
+
+- Cùng thread hoặc thư mục trùng/lồng nhau vẫn chạy tuần tự. Task không dùng worktree ở thư mục gốc workspace sẽ chặn task không dùng worktree ở các project con.
+- Merge/PR bị từ chối khi còn task dùng cùng thread hoặc repo (kể cả lúc auto-review chưa xong); thử lại sau.
+- Cổng duyệt với `agy`/`codex` dùng shim trên `PATH` nên **không chặn được lệnh gọi bằng đường dẫn tuyệt đối**. Không trả lời thẻ thì lệnh bị từ chối.
+- Ai có link review đều xem và comment được. Webhook dùng chung cổng review: chỉ mở ra ngoài khi cần.
+- Tạo PR cần user chạy service đã có quyền `git push` và đăng nhập `gh`.
 
 ---
 
@@ -143,7 +165,8 @@ Copy `the-core/config/routing.preset.agy-claude.example.json` sang `the-core/con
 - `src/discord/` — Gateway WebSocket chỉ kết nối ra ngoài, slash command song ngữ EN/VI, tách khối lệnh dễ copy trên điện thoại, thẻ Embed và allowlist `DISCORD_ALLOWED_USER_IDS`.
 - `src/context/` — ngữ cảnh prompt, bộ nhớ và hồ sơ cá nhân, cài skill và theo dõi hiệu quả.
 - `src/fleet/` — theo dõi máy Tailscale (tùy chọn, chỉ đọc).
-- `src/orchestrator/` — hàng đợi single-flight, `nl-intent.ts` phân tích ý định 0-token, định tuyến tải 3 giai đoạn + đổi model khi hết quota + chia pha `Architect -> Worker`, worktree manager, skill proposals, Hot-Repo Radar.
+- `src/review/` — trang review diff, GitHub webhook, auto-review (tùy chọn).
+- `src/orchestrator/` — hàng đợi song song có khóa thread/thư mục, `nl-intent.ts` phân tích ý định 0-token, định tuyến tải 3 giai đoạn + đổi model khi hết quota + chia pha `Architect -> Worker`, worktree manager, skill proposals, Hot-Repo Radar.
 
 </details>
 

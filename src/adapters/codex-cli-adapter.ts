@@ -1,4 +1,5 @@
 import { wrapWorkerPrompt } from '../orchestrator/prompt-envelope.ts';
+import { gatedWorkerEnv } from '../policy/preexec-gate.ts';
 import { redactSecrets } from '../policy/redact.ts';
 import type { CooldownRecorder } from './agy-cli-adapter.ts';
 import { extractWorkerHandoff } from './handoff-extract.ts';
@@ -229,7 +230,7 @@ export class CodexCliAdapter implements WorkerAdapter {
     const res = await this.runner.run(this.bin, args, {
       cwd: task.cwd,
       stdin: promptPayload,
-      env: buildSanitizedCodexEnv(this.env ?? process.env),
+      env: gatedWorkerEnv('codex', mode, task.runId, buildSanitizedCodexEnv(this.env ?? process.env)),
       timeoutMs: task.timeoutMs ?? this.timeoutMs,
       signal: task.signal,
       onStdoutLine: (line) => {

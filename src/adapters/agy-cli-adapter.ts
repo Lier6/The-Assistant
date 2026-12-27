@@ -1,4 +1,5 @@
 import { redactSecrets } from '../policy/redact.ts';
+import { gatedWorkerEnv } from '../policy/preexec-gate.ts';
 import type { SetCooldownInput } from '../store/sqlite-store.ts';
 import {
   parseAgyModelsOutput,
@@ -1124,7 +1125,7 @@ export class AgyCliAdapter implements WorkerAdapter {
       cwd: task.cwd,
       stdin: stdinFrame,
       timeoutMs: task.timeoutMs ?? this.timeoutMs,
-      env: this.getSanitizedEnv(),
+      env: gatedWorkerEnv('agy', ctx.effectiveMode, task.runId, this.getSanitizedEnv()),
       ...(task.signal ? { signal: task.signal } : {}),
       ...(task.onProgress
         ? {
@@ -1471,7 +1472,7 @@ export class AgyCliAdapter implements WorkerAdapter {
       cwd: task.cwd,
       stdin: `${requestFrame}\n`,
       timeoutMs: task.timeoutMs ?? this.timeoutMs,
-      env: this.getSanitizedEnv(),
+      env: gatedWorkerEnv('agy', ctx.effectiveMode, task.runId, this.getSanitizedEnv()),
       ...(task.signal ? { signal: task.signal } : {}),
     });
 

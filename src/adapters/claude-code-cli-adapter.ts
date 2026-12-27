@@ -1,4 +1,5 @@
 import os from 'node:os';
+import { gatedWorkerEnv, getActivePreExecGate } from '../policy/preexec-gate.ts';
 import { wrapWorkerPrompt } from '../orchestrator/prompt-envelope.ts';
 import { redactSecrets } from '../policy/redact.ts';
 import type { CooldownRecorder } from './agy-cli-adapter.ts';
@@ -558,7 +559,11 @@ export class ClaudeCodeCliAdapter implements WorkerAdapter {
       usage: undefined as WorkerUsage | undefined,
     });
 
-    const sanitizedEnv = buildSanitizedClaudeEnv(this.env ?? process.env);
+    const gate = getActivePreExecGate();
+    if (gate && mode !== 'plan' && gate.covers('claude')) {
+      args.push('--settings', gate.claudeSettingsJson());
+    }
+    const sanitizedEnv = gatedWorkerEnv('claude', mode, task.runId, buildSanitizedClaudeEnv(this.env ?? process.env));
     const startMs = this.nowFn();
     let streamState = makeStreamState();
     let res = await this.runner.run(this.bin, args, {

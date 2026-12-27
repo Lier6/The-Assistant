@@ -36,6 +36,11 @@ import { HitlTimeoutScheduler, type HitlSchedulerConfig } from './hitl-scheduler
 import { TheAssistantOrchestrator } from './orchestrator.ts';
 import { HotRepoRadarScheduler, type RadarSchedulerConfig } from './radar-scheduler.ts';
 import { SingleFlightTaskQueue } from './task-queue.ts';
+import type { FeatureConfig } from './features.ts';
+import { createWorktreeFollowup, enqueueGithubTask, enqueueReviewComments } from '../review/worktree-followup.ts';
+import { ReviewServer } from '../review/review-server.ts';
+import { PreExecGate, setActivePreExecGate } from '../policy/preexec-gate.ts';
+import { GenericCliAdapter } from '../adapters/generic-cli-adapter.ts';
 import { WorktreeManager } from './worktree-manager.ts';
 
 export interface AutoLearningOptions {
@@ -67,6 +72,8 @@ export interface DaemonRuntimeOptions {
   hitlSchedulerConfig: HitlSchedulerConfig;
   workdirPolicy: WorkdirPolicy;
   worktreePolicy?: WorktreePolicy;
+  /** Parallel slots, approval gate, review server and other opt-ins. Omitted = all off. */
+  features?: FeatureConfig;
   agyCliBin?: string;
   agyOptions?: Omit<AgyCliAdapterOptions, 'bin' | 'cooldownStore'>;
   claudeCliBin?: string;
@@ -170,8 +177,26 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
     adapters: options.adapterOverrides,
   });
 
+  const features = options.features;
+  for (const spec of features?.cliSpecs ?? []) {
+    adapterRegistry.register(spec.name, new GenericCliAdapter(spec, { timeoutMs: options.agyOptions?.timeoutMs }));
+  }
+
   let orchestrator!: TheAssistantOrchestrator;
   let taskQueue!: SingleFlightTaskQueue;
+
+  const preExecGate = features?.preExecTargets.length
+    ? new PreExecGate({
+        targets: features.preExecTargets,
+        shimDir: path.join(path.dirname(path.resolve(options.dbPath)), 'preexec-shims'),
+        onRequest: (request) => taskQueue.postPreExecCard(request),
+        onSettled: (request, approved, by) => emitLog(
+          approved ? 'info' : 'warn',
+          'preexec_decision',
+          `${approved ? 'Allowed' : 'Denied'} by ${by} (run ${request.runId}): ${request.subject.slice(0, 200)}`,
+        ),
+      })
+    : undefined;
 
   const gateway = new DiscordGatewayClient({
     config: options.discordConfig,
@@ -183,6 +208,7 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
       : {}),
     onMessageCreate: async (event) => taskQueue.handleMessageCreate(event),
     onTaskStop: async (event) => taskQueue.handleTaskStop(event),
+    onPreExecDecision: (id, approved, userId) => preExecGate?.decide(id, approved, userId) ?? false,
     isAllowedChannel: (channelId) =>
       store.isTrackedChannelOrThread(channelId)
       || Boolean(
@@ -215,6 +241,7 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
         store,
         workdirPolicy: options.workdirPolicy,
         worktreePolicy: options.worktreePolicy,
+        ...(features ? { linkPaths: features.worktreeLinkPaths } : {}),
         onLog: emitLog,
       })
     : undefined;
@@ -267,7 +294,42 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
     ? new ClaudeCodeCliAdapter({ ...options.claudeOptions, bin: options.claudeCliBin || 'claude' })
     : undefined;
 
+  const reviewServer = features?.review
+    ? new ReviewServer({
+        ...features.review,
+        getWorktree: (id) => store.getWorktree(id),
+        listSiblings: (wt) => store.listWorktrees({ status: 'active', limit: 100 }).filter(
+          (other) => other.id !== wt.id && wt.threadId !== null && other.threadId === wt.threadId,
+        ),
+        onComments: (wt, comments) => enqueueReviewComments(store, taskQueue, wt, comments),
+        withPublishLock: (wt, publish) => taskQueue.withCheckoutLock(wt, publish),
+        ...(features.github
+          ? { github: { ...features.github, onTask: (request) => enqueueGithubTask(store, taskQueue, request) } }
+          : {}),
+        onLog: emitLog,
+      })
+    : undefined;
+
+  const worktreeFollowup = features && (features.autoReview || reviewServer)
+    ? createWorktreeFollowup({
+        store,
+        adapterRegistry,
+        autoReview: features.autoReview,
+        ...(reviewServer ? { linkFor: (id: string) => reviewServer.linkFor(id) } : {}),
+        send: async (channelId, content) => {
+          await gateway.sendMessageToChannel(channelId, { content, allowed_mentions: { parse: [] } });
+        },
+      })
+    : undefined;
+
   taskQueue = new SingleFlightTaskQueue({
+    ...(features
+      ? {
+          maxConcurrentTasks: features.maxConcurrentTasks,
+          turboRequiresWorktree: features.turboRequiresWorktree,
+        }
+      : {}),
+    ...(worktreeFollowup ? { onWorktreeResult: worktreeFollowup } : {}),
     store,
     engine,
     workdirPolicy: options.workdirPolicy,
@@ -341,6 +403,7 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
     : undefined;
 
   let stopPromise: Promise<void> | null = null;
+  let maintenanceTimer: ReturnType<typeof setInterval> | null = null;
 
   return {
     store,
@@ -368,7 +431,38 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
         });
       }
       fleetMonitor?.start();
-      taskQueue.start();
+      if (reviewServer) {
+        // stop() may have run while the port was still binding: close it again.
+        void reviewServer.start().then(() => (stopPromise ? reviewServer.stop() : undefined)).catch((err) => {
+          const msg = redactSecrets(err instanceof Error ? err.message : String(err));
+          emitLog('error', 'review_server_start_failed', `Review server failed to start: ${msg}`);
+        });
+      }
+      if (features?.memoryMaintenanceHours && coreAdapter) {
+        maintenanceTimer = setInterval(() => {
+          coreAdapter.maintainMemory()
+            .then((n) => emitLog('info', 'memory_maintenance', `Memory maintenance changed ${n} entr(ies).`))
+            .catch((err) => emitLog('warn', 'memory_maintenance_failed', redactSecrets(String(err))));
+        }, features.memoryMaintenanceHours * 3_600_000);
+        maintenanceTimer.unref();
+      }
+      if (preExecGate) {
+        // No task may start before the gate is listening: that would run it unguarded.
+        void preExecGate.start().then(
+          () => {
+            // stop() ran first: the store is closed, so nothing may start.
+            if (stopPromise) return void preExecGate.stop();
+            setActivePreExecGate(preExecGate);
+            taskQueue.start();
+          },
+          (err) => {
+            emitLog('error', 'preexec_gate_start_failed', redactSecrets(String(err)));
+            options.onFatal?.(err as never);
+          },
+        );
+      } else {
+        taskQueue.start();
+      }
     },
     stop(): Promise<void> {
       if (stopPromise) return stopPromise;
@@ -379,7 +473,11 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
           await radarScheduler?.stop();
           await fleetMonitor?.stop();
           await fleetServer?.stop();
+          if (maintenanceTimer) clearInterval(maintenanceTimer);
+          await reviewServer?.stop();
+          await preExecGate?.stop();
           await taskQueue.stop();
+          if (preExecGate) setActivePreExecGate(null);
         } finally {
           store.close();
         }

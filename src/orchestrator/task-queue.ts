@@ -28,6 +28,7 @@ import {
   buildKanbanBoardEmbed,
   buildLearnReviewCardPayload,
   buildModelSetupPanelPayload,
+  buildPreExecCardPayload,
   buildProjectConfigPanelPayload,
   buildProposalResolvedCardUpdate,
   buildRoutingSettingsEmbed,
@@ -130,6 +131,7 @@ import {
   type NaturalTaskOverrides,
   type NaturalWorkflow,
 } from './nl-intent.ts';
+import { buildTaskLock, locksConflict, type TaskLock } from './task-locks.ts';
 
 function applyWorkflowPrompt(rawPrompt: string, workflow?: NaturalWorkflow): string {
   if (!rawPrompt.trim()) return '';
@@ -225,6 +227,17 @@ export interface SingleFlightTaskQueueOptions {
   fetchImpl?: FetchLike;
   progressEditThrottleMs?: number;
   nowFn?: () => number;
+  /** Tasks allowed to run at once when their locks do not collide (default 1). */
+  maxConcurrentTasks?: number;
+  /** Run turbo tasks in a worktree whenever their workdir is a git repository. */
+  turboRequiresWorktree?: boolean;
+  /** Called after a successful worktree run that left changes (auto-review, review link). */
+  onWorktreeResult?: (input: {
+    worktreeId: string;
+    channelId: string;
+    runId: string;
+    workerName: string;
+  }) => Promise<void>;
   onLog?: (level: 'info' | 'warn' | 'error', eventType: string, message: string) => void;
 }
 
@@ -252,6 +265,8 @@ interface ActiveTaskState {
   modeLabel?: string;
   phaseTrace?: readonly string[];
   runUsage?: RunUsageItem[];
+  /** Highest number of tasks seen running together with this one; used to share quota deltas. */
+  peakConcurrency: number;
 }
 
 const DEFAULT_PROGRESS_EDIT_THROTTLE_MS = 1_500;
@@ -292,7 +307,12 @@ export class SingleFlightTaskQueue {
 
   private started = false;
   private draining: Promise<void> | null = null;
-  private activeTask: ActiveTaskState | null = null;
+  private readonly activeTasks = new Map<string, ActiveTaskState>();
+  private readonly taskLocks = new Map<string, TaskLock>();
+  private readonly maxConcurrentTasks: number;
+  private readonly turboRequiresWorktree: boolean;
+  private readonly onWorktreeResult?: SingleFlightTaskQueueOptions['onWorktreeResult'];
+  private wakeDispatcher: (() => void) | null = null;
   private preferredNextTaskId: string | null = null;
   private readonly abortReasons = new Map<string, string>();
   // Kept strictly in memory — never persist Discord interaction tokens in SQLite.
@@ -332,6 +352,10 @@ export class SingleFlightTaskQueue {
       : DEFAULT_PROGRESS_EDIT_THROTTLE_MS;
     this.nowFn = options.nowFn ?? (() => Date.now());
     this.onLog = options.onLog ?? (() => {});
+    const slots = options.maxConcurrentTasks ?? 1;
+    this.turboRequiresWorktree = options.turboRequiresWorktree === true;
+    this.onWorktreeResult = options.onWorktreeResult;
+    this.maxConcurrentTasks = Number.isInteger(slots) && slots >= 1 ? Math.min(slots, 8) : 1;
   }
 
   start(): void {
@@ -370,13 +394,13 @@ export class SingleFlightTaskQueue {
   async stop(): Promise<void> {
     this.started = false;
     this.pendingFollowups.clear();
-    if (this.activeTask) {
-      if (this.activeTask.editTimer) {
-        clearTimeout(this.activeTask.editTimer);
-        this.activeTask.editTimer = null;
+    for (const active of this.activeTasks.values()) {
+      if (active.editTimer) {
+        clearTimeout(active.editTimer);
+        active.editTimer = null;
       }
-      this.abortReasons.set(this.activeTask.taskId, 'Daemon shutting down.');
-      this.activeTask.controller.abort(new Error('DAEMON_STOP'));
+      this.abortReasons.set(active.taskId, 'Daemon shutting down.');
+      active.controller.abort(new Error('DAEMON_STOP'));
     }
     if (this.draining) {
       try {
@@ -502,7 +526,11 @@ export class SingleFlightTaskQueue {
   }
 
   kick(): void {
-    if (!this.started || this.draining) return;
+    if (!this.started) return;
+    if (this.draining) {
+      this.wakeDispatcher?.();
+      return;
+    }
     if (this.store.getDaemonPaused()) return;
     if (this.store.listPendingHitl().length > 0) return;
 
@@ -519,9 +547,56 @@ export class SingleFlightTaskQueue {
     });
   }
 
+  /** Run `fn` (merge/PR) only while no task holds this worktree's thread or main checkout. */
+  async withCheckoutLock<T>(
+    wt: { id: string; taskQueueId: string | null; threadId: string | null; repoWorkdir: string },
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    const lock = buildTaskLock({
+      threadId: wt.threadId,
+      workdir: wt.repoWorkdir,
+      isolation: 'none',
+      source: 'review',
+    });
+    if (
+      (wt.taskQueueId && this.taskLocks.has(wt.taskQueueId))
+      || [...this.taskLocks.values()].some((other) => locksConflict(lock, other))
+    ) {
+      throw new Error('A task is still using this thread or repository. Try again when it finishes.');
+    }
+    // Held like a task lock, so the dispatcher starts nothing on this checkout meanwhile.
+    const key = `publish:${wt.id}`;
+    this.taskLocks.set(key, lock);
+    try {
+      return await fn();
+    } finally {
+      this.taskLocks.delete(key);
+      this.kick();
+    }
+  }
+
+  /** Ask for approval in the channel of the task that owns this run. Throws so the gate denies. */
+  async postPreExecCard(request: {
+    id: string;
+    runId: string;
+    tool: string;
+    subject: string;
+    reasons: readonly string[];
+  }): Promise<void> {
+    const owner = [...this.activeTasks.values()].find((a) => a.runId === request.runId);
+    const channelId = owner?.threadId ?? owner?.channelId ?? this.defaultChannelId;
+    if (!channelId || !this.notifier?.sendMessageToChannel) {
+      throw new Error('No channel for approval card.');
+    }
+    await this.notifier.sendMessageToChannel(
+      channelId,
+      buildPreExecCardPayload({ ...request, requestId: request.id }),
+    );
+  }
+
   reportTaskProgress(taskId: string, detail: string): void {
-    const active = this.activeTask;
-    if (!active || active.taskId !== taskId || active.finalized) return;
+    const active = this.activeTasks.get(taskId);
+    if (!active || active.finalized) return;
     if (!active.progressMessageId || !this.notifier?.editChannelMessage) return;
     const targetChannelId = active.threadId ?? active.channelId;
     if (!targetChannelId) return;
@@ -1602,16 +1677,15 @@ export class SingleFlightTaskQueue {
       columnStatus: 'todo',
     });
 
-    const isActiveForSameThread =
-      this.activeTask !== null
-      && this.activeTask.threadId === thread.threadId
-      && !this.activeTask.finalized;
+    const activeInThread = [...this.activeTasks.values()]
+      .find((a) => a.threadId === thread.threadId && !a.finalized);
+    const isActiveForSameThread = activeInThread !== undefined;
 
     if (isActiveForSameThread && project.busyInputMode === 'steer') {
-      const runningTaskId = this.activeTask!.taskId;
+      const runningTaskId = activeInThread.taskId;
       this.abortReasons.set(runningTaskId, 'Steered by newer message in thread.');
       this.preferredNextTaskId = task.id;
-      this.activeTask!.controller.abort(new Error('STEER'));
+      activeInThread.controller.abort(new Error('STEER'));
       this.onLog(
         'info',
         'thread_task_steered',
@@ -1621,7 +1695,7 @@ export class SingleFlightTaskQueue {
       this.onLog(
         'info',
         'thread_task_queued_busy',
-        `Queued task ${task.id} behind active task ${this.activeTask!.taskId} in thread ${thread.threadId} (busy_input_mode=queue).`,
+        `Queued task ${task.id} behind active task ${activeInThread.taskId} in thread ${thread.threadId} (busy_input_mode=queue).`,
       );
     } else {
       this.onLog(
@@ -1694,9 +1768,10 @@ export class SingleFlightTaskQueue {
         actor: event.userId,
       });
 
-      if (this.activeTask && this.activeTask.taskId === task.id) {
+      const active = this.activeTasks.get(task.id);
+      if (active) {
         this.abortReasons.set(task.id, reason);
-        this.activeTask.controller.abort(new Error('STOP_BUTTON'));
+        active.controller.abort(new Error('STOP_BUTTON'));
         this.onLog('warn', 'task_stop_requested', `Stop requested for running task ${task.id} by ${event.userId}.`);
       } else {
         this.store.updateTaskStatus(task.id, 'cancelled', { lastError: reason });
@@ -1783,6 +1858,9 @@ export class SingleFlightTaskQueue {
     const lines = [
       `Daemon state: **${paused ? 'PAUSED' : 'RUNNING'}**`,
       `Running task: ${runningTask ? `\`${runningTask.id}\` (run=\`${runningTask.runId ?? 'starting'}\`)` : 'none'}`,
+      ...(this.activeTasks.size > 1
+        ? [`Running in parallel (${this.activeTasks.size}/${this.maxConcurrentTasks}): ${[...this.activeTasks.keys()].map((id) => `\`${id}\``).join(', ')}`]
+        : []),
       `Queued tasks: ${counts.queued} (waiting_hitl=${counts.waiting_hitl}, completed=${counts.completed}, failed=${counts.failed}, cancelled=${counts.cancelled})`,
       `Open HITL cards: ${pendingHitl.length}`,
       proposalLine,
@@ -3099,12 +3177,18 @@ export class SingleFlightTaskQueue {
 
     if (cmd === 'stop') {
       await this.resolveProjectForChannelAsync(event.channelId);
-      const targetTask =
-        (this.activeTask && this.activeTask.threadId === event.channelId
-          ? this.store.getTask(this.activeTask.taskId)
-          : null)
-        ?? (this.activeTask ? this.store.getTask(this.activeTask.taskId) : null)
-        ?? this.store.getRunningTask();
+      const actives = [...this.activeTasks.values()];
+      // Prefer this thread, then this channel; only fall back to another task when it is the only one.
+      const match = actives.find((a) => a.threadId === event.channelId)
+        ?? actives.find((a) => a.channelId === event.channelId)
+        ?? (actives.length === 1 ? actives[0] : undefined);
+      if (!match && actives.length > 1) {
+        return {
+          content: `${actives.length} tasks are running. Use the Stop button on the card, or /stop inside that task's thread.`,
+          ephemeral: true,
+        };
+      }
+      const targetTask = match ? this.store.getTask(match.taskId) : this.store.getRunningTask();
       if (!targetTask) {
         return { content: 'No task is currently running.', ephemeral: true };
       }
@@ -4379,14 +4463,83 @@ export class SingleFlightTaskQueue {
     };
   }
 
+  private lockForTask(task: TaskQueueRecord): TaskLock {
+    const thread = task.threadId ? this.store.getThread(task.threadId) : null;
+    const project = (thread
+      ? this.store.getProject(thread.projectId)
+      : (task.channelId ? this.store.getProjectByChannelId(task.channelId) : null))
+      ?? this.findProjectByWorkdir(task.workdir);
+    return buildTaskLock({
+      threadId: task.threadId,
+      workdir: task.workdir,
+      isolation: task.isolationMode ?? project?.isolationMode ?? this.defaultIsolation,
+      source: task.source,
+    });
+  }
+
+  private claimRunnableTask(): TaskQueueRecord | null {
+    // A queued task that has to wait also holds back later tasks that collide with it.
+    const waiting: TaskLock[] = [];
+    const held = [...this.taskLocks.values()];
+    let claimedLock: TaskLock | null = null;
+    const preferredId = this.preferredNextTaskId ?? undefined;
+    const task = this.store.claimNextQueuedTask(preferredId, {
+      maxRunning: this.maxConcurrentTasks,
+      canClaim: (candidate) => {
+        // A re-queued task stays put until its previous run has fully unwound.
+        if (this.taskLocks.has(candidate.id)) return false;
+        const lock = this.lockForTask(candidate);
+        if ([...held, ...waiting].some((other) => locksConflict(lock, other))) {
+          waiting.push(lock);
+          return false;
+        }
+        claimedLock = lock;
+        return true;
+      },
+    });
+    if (task && claimedLock) {
+      this.taskLocks.set(task.id, claimedLock);
+      if (task.id === this.preferredNextTaskId) this.preferredNextTaskId = null;
+    }
+    return task;
+  }
+
   private async drainLoop(): Promise<void> {
-    while (this.started && !this.store.getDaemonPaused() && this.store.listPendingHitl().length === 0) {
-      const preferredId = this.preferredNextTaskId ?? undefined;
-      this.preferredNextTaskId = null;
+    const running = new Set<Promise<void>>();
+    for (;;) {
+      while (
+        this.started
+        && !this.store.getDaemonPaused()
+        && this.store.listPendingHitl().length === 0
+        && running.size < this.maxConcurrentTasks
+      ) {
+        const task = this.claimRunnableTask();
+        if (!task) break;
+        const job: Promise<void> = this.runClaimedTask(task)
+          .catch((err) => {
+            const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+            this.onLog('error', 'task_runner_error', `Task ${task.id} runner error: ${safeMsg}`);
+            if (this.store.getTask(task.id)?.status === 'running') {
+              this.store.updateTaskStatus(task.id, 'failed', { lastError: safeMsg });
+            }
+          })
+          .finally(() => {
+            running.delete(job);
+            this.taskLocks.delete(task.id);
+            this.activeTasks.delete(task.id);
+          });
+        running.add(job);
+      }
+      if (running.size === 0) break;
+      const woken = new Promise<void>((resolve) => {
+        this.wakeDispatcher = resolve;
+      });
+      await Promise.race([...running, woken]);
+      this.wakeDispatcher = null;
+    }
+  }
 
-      const task = this.store.claimNextQueuedTask(preferredId);
-      if (!task) break;
-
+  private async runClaimedTask(task: TaskQueueRecord): Promise<void> {
       const followup = this.pendingFollowups.get(task.id);
       this.pendingFollowups.delete(task.id);
 
@@ -4426,10 +4579,6 @@ export class SingleFlightTaskQueue {
       }
       const isThreadChat = task.source === 'discord:thread' || task.source === 'hot_repo_chat';
       const shouldPostReply = isThreadChat || task.source === 'discord' || task.source === 'discord:fanout';
-      const contextBlock = !effectiveConversationId
-        ? await this.buildAssistantContext({ task, project: projectRecord, tier: effectiveTier })
-        : undefined;
-
       this.store.updateKanbanTaskStatusByQueueId(task.id, 'in_progress');
 
       const taskTitle = deriveTaskTitle(task.prompt);
@@ -4450,13 +4599,20 @@ export class SingleFlightTaskQueue {
         editTimer: null,
         editInFlight: null,
         finalized: false,
+        peakConcurrency: 1,
         tierLabel: effectiveTier.toUpperCase(),
         modelLabel: effectivePreferredModel
           ? `${effectiveHarness} • ${effectivePreferredModel}`
           : effectiveHarness.toUpperCase(),
         modeLabel: initialModeLabel,
       };
-      this.activeTask = active;
+      this.activeTasks.set(task.id, active);
+      for (const other of this.activeTasks.values()) {
+        other.peakConcurrency = Math.max(other.peakConcurrency, this.activeTasks.size);
+      }
+      const contextBlock = !effectiveConversationId
+        ? await this.buildAssistantContext({ task, project: projectRecord, tier: effectiveTier })
+        : undefined;
 
       const targetChannelId = task.threadId ?? task.channelId;
       let canPostDirectProgressCard = Boolean(targetChannelId && this.notifier?.sendMessageToChannel);
@@ -4500,11 +4656,15 @@ export class SingleFlightTaskQueue {
       let requeuedInLoop = false;
       try {
         const attachmentDir = this.taskAttachmentDirs.get(task.id);
-        const effectiveIsolation: IsolationMode =
+        let effectiveIsolation: IsolationMode =
           task.isolationMode
           ?? projectRecord?.isolationMode
           ?? this.defaultIsolation
           ?? 'none';
+        if (this.turboRequiresWorktree && task.mode === 'turbo' && effectiveIsolation === 'none' && this.worktreeManager) {
+          const isRepo = await this.worktreeManager.validateRepo(task.workdir).then(() => true, () => false);
+          if (isRepo) effectiveIsolation = 'worktree';
+        }
         const isHotRepoTask =
           task.source === 'hot-repo-radar'
           || task.source === 'hot_repo_compare'
@@ -4773,7 +4933,8 @@ export class SingleFlightTaskQueue {
                 for (const afterBucket of usageAfter.buckets) {
                   const beforeBucket = usageBefore.buckets.find((b) => b.bucket === afterBucket.bucket);
                   if (beforeBucket) {
-                    const delta = Math.max(0, beforeBucket.remainingPercent - afterBucket.remainingPercent);
+                    const delta = Math.max(0, beforeBucket.remainingPercent - afterBucket.remainingPercent)
+                      / active.peakConcurrency;
                     deltas.push({
                       bucket: afterBucket.bucket,
                       delta,
@@ -4843,7 +5004,7 @@ export class SingleFlightTaskQueue {
           this.store.updateKanbanTaskStatusByQueueId(task.id, 'blocked');
           await this.finalizeProgressCard(active, 'failed', errMsg, undefined, worktreeCard);
           await this.notifyResult(followup, task.threadId, `Task \`${task.id}\` failed: no execution outcome.`);
-          continue;
+          return;
         }
 
         if (
@@ -4907,7 +5068,7 @@ export class SingleFlightTaskQueue {
                 { applicationId: followup.applicationId },
               ).catch(() => {});
             }
-            continue;
+            return;
           }
 
           if (task.source === 'discord:learn') {
@@ -4966,7 +5127,7 @@ export class SingleFlightTaskQueue {
                 { applicationId: followup.applicationId },
               ).catch(() => {});
             }
-            continue;
+            return;
           }
 
           if (outcome.habitProposals && outcome.habitProposals.length > 0) {
@@ -5165,7 +5326,7 @@ export class SingleFlightTaskQueue {
                   targets.primaryWorkdir,
                 );
                 await this.notifyResult(followup, task.threadId, `Task \`${task.id}\` **completed**: ${summary}`);
-                continue;
+                return;
               }
               this.store.updateTaskStatus(compareTask.id, 'cancelled', {
                 lastError: 'Proposal state changed before Phase 1B could be attached.',
@@ -5384,6 +5545,18 @@ export class SingleFlightTaskQueue {
               }
             }
           }
+          const changed = result.worktree && (result.worktree.dirty || result.worktree.aheadCommits > 0);
+          if (this.onWorktreeResult && result.preparedWorktree && changed && targetChannelId) {
+            await this.onWorktreeResult({
+              worktreeId: result.preparedWorktree.worktreeId,
+              channelId: targetChannelId,
+              runId: result.runId,
+              workerName: result.workerName,
+            }).catch((err) => {
+              const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+              this.onLog('warn', 'worktree_followup_failed', `Review follow-up failed for ${task.id}: ${safeMsg}`);
+            });
+          }
           await this.notifyResult(followup, task.threadId, `Task \`${task.id}\` **completed**: ${summary}`);
         } else if (outcome.outcome === 'hitl_required') {
           const currentHitl = this.store.getHitlItem(outcome.hitlId);
@@ -5409,9 +5582,8 @@ export class SingleFlightTaskQueue {
             }
             if (currentHitl.status === 'paused') {
               this.pause('hitl:pause');
-              break;
             }
-            continue;
+            return;
           }
           const modelLabel = result.routeDecision.resolvedModel ?? result.routeDecision.modelId ?? result.routeDecision.groupId;
           const summary = `Waiting HITL ${outcome.hitlId} (model=${modelLabel}, run=${result.runId}, reasons=${outcome.reasons.join('; ')}).`;
@@ -5426,8 +5598,8 @@ export class SingleFlightTaskQueue {
             task.threadId,
             `Task \`${task.id}\` **paused for HITL** (\`${outcome.hitlId}\`). Approve/Reject/Pause on the card in this channel.`,
           );
-          // Do not claim further tasks while a HITL gate is open.
-          break;
+          // The dispatcher stops claiming while a HITL gate is open.
+          return;
         } else if (outcome.outcome === 'cancelled') {
           const reason = this.abortReasons.get(task.id) ?? outcome.reason;
           this.store.updateTaskStatus(task.id, 'cancelled', { lastError: reason });
@@ -5483,11 +5655,8 @@ export class SingleFlightTaskQueue {
           this.taskAttachmentDirs.delete(task.id);
           cleanupAttachmentDir(dirToClean, this.attachmentsDir);
         }
-        if (this.activeTask === active) {
-          this.activeTask = null;
-        }
+        this.activeTasks.delete(task.id);
       }
-    }
   }
 
   async handlePanelAction(event: PanelActionEvent): Promise<PanelActionOutcome> {

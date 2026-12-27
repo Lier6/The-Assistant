@@ -1,0 +1,81 @@
+/** Opt-in parallelism, safety, review and ecosystem settings, parsed once from the environment. */
+import fs from 'node:fs';
+import path from 'node:path';
+import { loadGenericCliSpecs, type GenericCliSpec } from '../adapters/generic-cli-adapter.ts';
+import { parsePreExecTargets, type PreExecTarget } from '../policy/preexec-gate.ts';
+
+export interface FeatureConfig {
+  maxConcurrentTasks: number;
+  preExecTargets: PreExecTarget[];
+  turboRequiresWorktree: boolean;
+  worktreeLinkPaths: string[];
+  autoReview: boolean;
+  review?: { host: string; port: number; baseUrl?: string; allowPublish: boolean };
+  github?: { secret: string; repos: Map<string, string>; label: string };
+  cliSpecs: GenericCliSpec[];
+  memoryMaintenanceHours: number;
+}
+
+type Env = Record<string, string | undefined>;
+
+function intEnv(env: Env, key: string, fallback: number, min: number, max: number): number {
+  const raw = env[key]?.trim();
+  if (!raw) return fallback;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < min || value > max) {
+    throw new Error(`${key} must be an integer between ${min} and ${max}.`);
+  }
+  return value;
+}
+
+const boolEnv = (env: Env, key: string) => ['true', '1', 'yes', 'on'].includes(env[key]?.trim().toLowerCase() ?? '');
+
+export function loadFeatureConfig(env: Env): FeatureConfig {
+  const port = intEnv(env, 'THE_ASSISTANT_REVIEW_PORT', 0, 0, 65535);
+  const secret = env.THE_ASSISTANT_GITHUB_SECRET?.trim();
+  const repos = new Map(
+    (env.THE_ASSISTANT_GITHUB_REPOS ?? '')
+      .split(',')
+      .map((pair) => pair.split('=').map((s) => s.trim()))
+      .filter(([repo, project]) => repo && project)
+      .map(([repo, project]) => [repo.toLowerCase(), project] as const),
+  );
+  if (secret && (!port || repos.size === 0)) {
+    throw new Error('GitHub webhook needs THE_ASSISTANT_REVIEW_PORT and THE_ASSISTANT_GITHUB_REPOS.');
+  }
+  const specFile = env.THE_ASSISTANT_CLI_ADAPTERS?.trim();
+  return {
+    maxConcurrentTasks: intEnv(env, 'THE_ASSISTANT_MAX_CONCURRENT_TASKS', 2, 1, 8),
+    preExecTargets: parsePreExecTargets(env.THE_ASSISTANT_PREEXEC_GATE),
+    turboRequiresWorktree: boolEnv(env, 'THE_ASSISTANT_TURBO_REQUIRE_WORKTREE'),
+    worktreeLinkPaths: (env.THE_ASSISTANT_WORKTREE_LINK ?? '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s && s !== '.git' && s !== '..' && !s.includes('/') && !s.includes('\\')),
+    autoReview: boolEnv(env, 'THE_ASSISTANT_AUTO_REVIEW'),
+    ...(port
+      ? {
+          review: {
+            host: env.THE_ASSISTANT_REVIEW_HOST?.trim() || '127.0.0.1',
+            port,
+            ...(env.THE_ASSISTANT_REVIEW_URL?.trim() ? { baseUrl: env.THE_ASSISTANT_REVIEW_URL.trim() } : {}),
+            allowPublish: boolEnv(env, 'THE_ASSISTANT_REVIEW_ALLOW_PUBLISH'),
+          },
+        }
+      : {}),
+    ...(secret ? { github: { secret, repos, label: env.THE_ASSISTANT_GITHUB_LABEL?.trim() || 'assistant' } } : {}),
+    cliSpecs: specFile ? loadGenericCliSpecs(path.resolve(specFile)) : [],
+    memoryMaintenanceHours: intEnv(env, 'THE_ASSISTANT_MEMORY_MAINTENANCE_HOURS', 0, 0, 720),
+  };
+}
+
+/** `<workdir>/.worktrees`, only when the workdir is not itself inside a git checkout. */
+export function defaultWorktreeRoot(workdir: string | undefined): string | undefined {
+  const base = workdir?.trim();
+  if (!base || !path.isAbsolute(base) || !fs.existsSync(base)) return undefined;
+  for (let dir = path.resolve(base); ; dir = path.dirname(dir)) {
+    if (fs.existsSync(path.join(dir, '.git'))) return undefined;
+    if (dir === path.dirname(dir)) break;
+  }
+  return path.join(base, '.worktrees');
+}

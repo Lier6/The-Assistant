@@ -99,6 +99,8 @@ export interface WorktreePruneResult {
 }
 
 export interface WorktreeManagerOptions {
+  /** Top-level names to symlink from the main checkout into new worktrees. */
+  linkPaths?: readonly string[];
   store: AssistantStore;
   workdirPolicy: WorkdirPolicy;
   worktreePolicy: WorktreePolicy;
@@ -229,7 +231,10 @@ export class WorktreeManager {
   private readonly nowFn: () => number;
   private readonly onLog: NonNullable<WorktreeManagerOptions['onLog']>;
 
+  private readonly linkPaths: readonly string[];
+
   constructor(options: WorktreeManagerOptions) {
+    this.linkPaths = options.linkPaths ?? [];
     this.store = options.store;
     this.workdirPolicy = options.workdirPolicy;
     this.policy = options.worktreePolicy;
@@ -491,7 +496,43 @@ export class WorktreeManager {
     return realExisting;
   }
 
-  async prepareWorktree(input: {
+  private prepareChain: Promise<unknown> = Promise.resolve();
+
+  /** Serialized so parallel tasks cannot race the quota check or `git worktree add`. */
+  prepareWorktree(input: Parameters<WorktreeManager['createOrReuseWorktree']>[0]): Promise<PreparedWorktree> {
+    const next = this.prepareChain.then(async () => {
+      const prepared = await this.createOrReuseWorktree(input);
+      if (!input.dryRun && !prepared.reused) await this.linkSharedPaths(prepared);
+      return prepared;
+    });
+    this.prepareChain = next.catch(() => {});
+    return next;
+  }
+
+  /** Symlink heavy untracked folders (node_modules, caches) from the main checkout. */
+  private async linkSharedPaths(prepared: PreparedWorktree): Promise<void> {
+    if (this.linkPaths.length === 0) return;
+    const common = await this.runGit(['-C', prepared.repoTopLevel, 'rev-parse', '--git-common-dir']);
+    const excludeFile = path.resolve(prepared.repoTopLevel, common.stdout.trim(), 'info', 'exclude');
+    for (const name of this.linkPaths) {
+      const source = path.join(prepared.repoTopLevel, name);
+      const target = path.join(prepared.worktreePath, name);
+      if (!fs.existsSync(source) || fs.existsSync(target)) continue;
+      try {
+        fs.symlinkSync(source, target, fs.statSync(source).isDirectory() ? 'junction' : 'file');
+        // `node_modules/` in .gitignore does not match a symlink, so exclude the exact name.
+        const current = fs.existsSync(excludeFile) ? fs.readFileSync(excludeFile, 'utf8') : '';
+        if (!current.split('\n').includes(`/${name}`)) {
+          fs.mkdirSync(path.dirname(excludeFile), { recursive: true });
+          fs.appendFileSync(excludeFile, `${current && !current.endsWith('\n') ? '\n' : ''}/${name}\n`);
+        }
+      } catch (err) {
+        this.onLog('warn', 'worktree_link_failed', redactSecrets(err instanceof Error ? err.message : String(err)));
+      }
+    }
+  }
+
+  async createOrReuseWorktree(input: {
     repoWorkdir: string;
     projectId?: string | null;
     projectName?: string | null;

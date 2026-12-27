@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { defaultWorktreeRoot, loadFeatureConfig } from '../src/orchestrator/features.ts';
 import {
   AdapterError,
   AdapterRegistry,
@@ -795,7 +796,13 @@ function cmdStart(): number {
   const maxConsecutiveErrors = parseMaxErrors(process.env);
   const hitlSchedulerConfig = parseHitlSchedulerConfig(process.env);
   const workdirPolicy = loadWorkdirPolicy(process.env);
-  const worktreePolicy = loadWorktreePolicy(process.env, workdirPolicy);
+  const autoRoot = process.env.THE_ASSISTANT_WORKTREE_ROOT?.trim()
+    ? undefined
+    : defaultWorktreeRoot(workdirPolicy.defaultWorkdir);
+  const worktreePolicy = loadWorktreePolicy(
+    autoRoot ? { ...process.env, THE_ASSISTANT_WORKTREE_ROOT: autoRoot } : process.env,
+    workdirPolicy,
+  );
   const agyCliBin = validateAgyCliBin(process.env.AGY_CLI_BIN, {
     required: false,
     checkExists: false,
@@ -826,6 +833,8 @@ function cmdStart(): number {
   const fleetOptions = parseFleetConfig(process.env);
   const defaultBoundMode = parseDefaultModeEnv(process.env);
 
+  const features = loadFeatureConfig(process.env);
+
   const runtime = createDaemonRuntime({
     // Exit 78 (EX_CONFIG) so systemd marks the unit failed instead of looping on a bad config.
     onFatal: () => {
@@ -840,6 +849,7 @@ function cmdStart(): number {
     hitlSchedulerConfig,
     workdirPolicy,
     worktreePolicy,
+    features,
     agyCliBin,
     agyOptions: {
       timeoutMs: agyTimeoutMs,

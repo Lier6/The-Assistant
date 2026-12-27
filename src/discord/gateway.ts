@@ -5,6 +5,7 @@ import {
   buildProposalResolvedCardUpdate,
   buildResolvedCardUpdate,
   parseHitlCustomId,
+  parsePreExecCustomId,
   parsePanelCustomId,
   parseProposalCustomId,
   parseTaskStopCustomId,
@@ -209,6 +210,8 @@ export interface DiscordGatewayClientOptions {
   onSlashCommand?: (event: SlashCommandEvent) => Promise<SlashCommandResponse> | SlashCommandResponse;
   onMessageCreate?: (event: DiscordMessageCreateEvent) => Promise<void> | void;
   onTaskStop?: (event: TaskStopEvent) => Promise<TaskStopOutcome> | TaskStopOutcome;
+  /** Returns false when the request is no longer waiting. */
+  onPreExecDecision?: (requestId: string, approved: boolean, userId: string) => boolean;
   isAllowedChannel?: (channelId: string) => boolean | Promise<boolean>;
   onReady?: () => void;
   onHitlResolved?: (event: HitlDecisionEvent, outcome: HitlDecisionOutcome) => void;
@@ -360,6 +363,7 @@ export class DiscordGatewayClient implements HitlNotifier {
   private readonly onSlashCommand?: DiscordGatewayClientOptions['onSlashCommand'];
   private readonly onMessageCreate?: DiscordGatewayClientOptions['onMessageCreate'];
   private readonly onTaskStop?: DiscordGatewayClientOptions['onTaskStop'];
+  private readonly onPreExecDecision?: DiscordGatewayClientOptions['onPreExecDecision'];
   private readonly isAllowedChannel?: DiscordGatewayClientOptions['isAllowedChannel'];
   private readonly onReady?: () => void;
   private readonly onHitlResolved?: DiscordGatewayClientOptions['onHitlResolved'];
@@ -407,6 +411,7 @@ export class DiscordGatewayClient implements HitlNotifier {
     this.onSlashCommand = options.onSlashCommand;
     this.onMessageCreate = options.onMessageCreate;
     this.onTaskStop = options.onTaskStop;
+    this.onPreExecDecision = options.onPreExecDecision;
     this.isAllowedChannel = options.isAllowedChannel;
     this.onReady = options.onReady;
     this.onHitlResolved = options.onHitlResolved;
@@ -1878,8 +1883,9 @@ export class DiscordGatewayClient implements HitlNotifier {
       return;
     }
 
-    const parsed = parseHitlCustomId(customId);
-    if (!parsed) {
+    const preExec = parsePreExecCustomId(customId);
+    const parsed = preExec ? null : parseHitlCustomId(customId);
+    if (!parsed && !preExec) {
       return;
     }
 
@@ -1937,6 +1943,21 @@ export class DiscordGatewayClient implements HitlNotifier {
       });
       return;
     }
+
+    if (preExec) {
+      const accepted = this.onPreExecDecision?.(preExec.requestId, preExec.approved, actorId) === true;
+      await this.respondInteraction(interactionId, interactionToken, accepted
+        ? {
+            type: 7,
+            data: {
+              content: `${preExec.approved ? '✅ Đã cho chạy' : '🚫 Đã từ chối'} bởi <@${actorId}>.`,
+              components: [],
+            },
+          }
+        : { type: 4, data: { flags: 64, content: 'Yêu cầu này đã hết hạn hoặc đã được xử lý.' } });
+      return;
+    }
+    if (!parsed) return;
 
     const decisionEvent: HitlDecisionEvent = {
       hitlId: parsed.hitlId,
