@@ -23,11 +23,11 @@ Hai quyết định định tuyến quan trọng có thể chọn **lúc cài đ
 
 Thay vì chỉ là công cụ chạy lệnh không trạng thái, bộ đôi **the Core + the Assistant** tạo thành vòng lặp học tập khép kín có người kiểm duyệt:
 
-- **Tách riêng Dual-Memory:** **the Assistant** giữ hồ sơ cá nhân (`USER.md`), ghi chú cá nhân/vận hành (`MEMORY.md`, `/memory`, trần 2200 ký tự) và tìm kiếm hội thoại cũ (`session_recall_fts`, `/recall`) cục bộ ở `~/.the-assistant/` và SQLite. **the Core** chỉ giữ bài học kỹ thuật/code đã kiểm chứng kèm `scope` theo project, temporal decay và reinforcement.
+- **Tách riêng Dual-Memory:** **the Assistant** giữ hồ sơ cá nhân (`USER.md`), ghi chú cá nhân/vận hành (`MEMORY.md`, trần 2200 ký tự) và tìm kiếm hội thoại cũ (`session_recall_fts`, `/recall`) cục bộ ở `~/.the-assistant/` và SQLite. **the Core** chỉ giữ bài học kỹ thuật/code đã kiểm chứng kèm `scope` theo project, temporal decay và reinforcement. `/memory` hỗ trợ đầy đủ bảo trì (`audit`, `compact` tự nén khi chạm trần 2200 ký tự, `archive`, `supersede`, `promote` và `sync`).
 - **Dynamic Skills Hub:** Các bài học lặp lại đã xác thực được đề xuất thành skill nháp (`/skills propose`), hiển thị xem trước trong Discord Forum riêng và chỉ cài thành `SKILL.md` tái sử dụng sau khi người dùng duyệt thủ công.
 - **Dual-Sandbox Hot-Repo Radar:** Chế độ quét opt-in định kỳ phát hiện repo mã nguồn mở hữu ích, khảo sát chỉ-đọc trong bản clone cô lập trước, rồi mới thử nghiệm ý tưởng được duyệt trên git worktree riêng.
 - **Thực thi đa CLI trên worktree cô lập:** Mặc định chạy `agy`, hỗ trợ bật thêm `claude` và `codex` (dùng gói đăng ký hoặc API key sẵn có của bạn). Mỗi CLI tách riêng session ID trong `threads.conversations_json` và có thể chạy chung worktree hoặc tách song song (`/run harness:all isolation:worktree`).
-- **Quy trình 3 bước Phân bậc tải, Chọn model & Chia bậc tải:** Kết hợp bộ phân loại tải 16 chiều EN/VI (`NHE` / `VUA` / `NANG`) của **the Core** với chuẩn hóa danh mục model CLI không phụ thuộc tên thế hệ, dự phòng chéo họ quota, và tự tách 2 pha `Architect -> Worker` (`high/plan` khảo sát chỉ-đọc bàn giao cho `low`/`medium` thi công, tự leo thang 1 bậc khi gặp lỗi).
+- **Quy trình 3 bước Phân bậc tải, Chọn model & Chia bậc tải:** Kết hợp bộ phân loại tải 16 chiều EN/VI (`NHE` / `VUA` / `NANG`) của **the Core** với chuẩn hóa Unicode NFC, lớp bảo vệ cấu trúc (stack trace, nhiều file, prompt mơ hồ, lượt sau khi lỗi, cảnh báo mơ hồ ở `/model action:test`), chuẩn hóa danh mục model CLI không phụ thuộc tên thế hệ, dự phòng chéo họ quota, và tự tách 2 pha `Architect -> Worker` (`high/plan` khảo sát chỉ-đọc bàn giao cho `low`/`medium` thi công, tự leo thang 1 bậc khi gặp lỗi).
 
 ## Ưu điểm & Khuyết điểm của combo `the Core` + `the Assistant`
 
@@ -43,9 +43,9 @@ Thay vì chỉ là công cụ chạy lệnh không trạng thái, bộ đôi **t
 - **Tự cài Node 24 & các CLI đại lý:** Cần Node.js `>=24`, CLI (`agy`, tùy chọn `claude`/`codex`) và tài khoản/API key riêng; khi CLI upstream đổi flag cần chạy smoke check định kỳ.
 - **Tốn công thiết lập ban đầu cho chế độ từ xa:** Cần tạo bot/guild Discord, cấu hình allowlist user ID, harden systemd + file env (và cài thêm agent/token trên từng máy nếu bật Fleet).
 - **Tối ưu cho 1 người / nhóm nhỏ tự vận hành:** Dựa trên SQLite cục bộ và hàng đợi single-flight theo dự án (hỗ trợ giám sát cụm máy cá nhân chỉ-đọc qua `/fleet`) — không hướng tới SaaS đa người thuê hay workflow no-code kéo thả.
-- **Bộ nhớ vẫn cần kỷ luật bảo trì:** Dù `scope` theo project, Dual-Memory và temporal decay đã giảm đáng kể nhiễu xuyên dự án, vẫn nên định kỳ rà soát — nay có sẵn `/memory action:audit`, `compact` (tự nén khi chạm trần 2200 ký tự), `archive`, `supersede`, `promote` và `sync`.
-- **Usage Claude được ghi riêng:** token, cache hit % và chi phí ước tính lấy theo số Claude CLI báo về, không tính vào % quota `agy`. `/usage` bổ sung tổng hợp 24h ở `scope:limit`, tỷ trọng theo project ở `target:all`, đếm ngược reset (`<t:unix:R>`) và cache TTL 60s.
-- **Chọn bậc tải tự động là heuristic:** **the Core** phân loại bằng regex EN/VI (đã xử lý tiếng Việt dạng NFD và các yêu cầu gỡ lỗi ngắn), còn **the Assistant** bổ sung chuẩn hóa NFC, lớp bảo vệ cấu trúc (stack trace, nhiều file, prompt mơ hồ, lượt sau khi lỗi) và cảnh báo mơ hồ ở `/model action:test`; cách diễn đạt lạ vẫn có thể chọn sai, nên khi quan trọng hãy ép bằng `/tier` hoặc tùy chọn `tier` của `/run`.
+- **Bộ nhớ vẫn cần kỷ luật bảo trì:** Dù `scope` theo project, Dual-Memory và temporal decay đã giảm đáng kể nhiễu xuyên dự án, vẫn cần định kỳ bảo trì qua `/memory` và giữ `MEMORY.md` dưới 2200 ký tự.
+- **Usage Claude được ghi riêng:** Token và chi phí ước tính lấy theo số Claude CLI báo về, không tính vào % quota `agy`.
+- **Chọn bậc tải tự động là heuristic:** Định tuyến dựa trên heuristic EN/VI (chuẩn hóa Unicode NFC ở cả **the Core** và **the Assistant**, kèm lớp bảo vệ cấu trúc); cách diễn đạt lạ vẫn có thể chọn sai, nên khi quan trọng hãy ép bằng `/tier` hoặc tùy chọn `tier` của `/run`.
 
 ## Kiến trúc 3 lớp
 
@@ -79,6 +79,7 @@ flowchart LR
 
 - Khi được phép sửa, route Opus chỉ lập blueprint ở chế độ plan rồi giao Sonnet hoặc Haiku thi công (không áp dụng khi ghim `strict` hoặc `split:single`). Haiku chỉ chạy khi Opus giao việc, không dùng cho chat trực tiếp.
 - Khi `agy` hết quota và Claude đang bật, failover chuyển sang Claude CLI.
+- Usage Claude (token, cache hit % và chi phí ước tính từ CLI) được ghi riêng, không tính vào % quota `agy`; `/usage` bổ sung tổng hợp 24h ở `scope:limit`, tỷ trọng theo project ở `target:all`, đếm ngược reset (`<t:unix:R>`) và cache TTL 60s.
 - Task trong thread Discord được kèm các lượt trước (tối đa 8 lượt / 8000 ký tự) dưới dạng dữ liệu không tin cậy, nên đổi CLI hay phiên mới không mất ngữ cảnh. Mỗi lượt tốn thêm token.
 - Các khối lệnh shell (và code block 1 dòng không ghi ngôn ngữ) được tách thành tin nhắn raw riêng để dễ copy trên Discord điện thoại.
 

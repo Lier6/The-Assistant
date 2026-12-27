@@ -23,11 +23,11 @@ Both routing policies can be chosen **at install time in `.env`** or **changed l
 
 Rather than acting as a stateless command runner, **the Assistant + the Core** forms a closed, human-reviewed learning loop that compounds over time:
 
-- **Dual-Memory Separation:** **the Assistant** keeps personal preferences (`USER.md`), operational/personal notes (`MEMORY.md`, `/memory`, max 2200 chars), and past conversation search (`session_recall_fts`, `/recall`) strictly local inside `~/.the-assistant/` and SQLite. **the Core** keeps only verified technical/code lessons with `project:<slug>` scoping, temporal decay, and reinforcement scoring.
+- **Dual-Memory Separation:** **the Assistant** keeps personal preferences (`USER.md`), operational/personal notes (`MEMORY.md`, max 2200 chars), and past conversation search (`session_recall_fts`, `/recall`) strictly local inside `~/.the-assistant/` and SQLite. **the Core** keeps only verified technical/code lessons with `project:<slug>` scoping, temporal decay, and reinforcement scoring. `/memory` provides full curation (`audit`, `compact` with auto-compact retry at the 2200-char cap, `archive`, `supersede`, `promote`, and `sync`).
 - **Dynamic Skills Hub:** Recurring verified lessons can be proposed as draft skills (`/skills propose`), previewed inside a dedicated Discord Forum channel, and manually approved or rejected before installing reusable `SKILL.md` guides.
 - **Dual-Sandbox Hot-Repo Radar:** Opt-in weekly scanning surfaces relevant open-source repositories, inspects them inside an isolated read-only clone first, and only evaluates approved ideas in a separate git worktree.
 - **Multi-CLI Worktree Execution:** Runs `agy` by default and supports opt-in `claude` and `codex` CLI adapters using your own subscriptions or API keys. Each CLI maintains isolated session IDs in `threads.conversations_json` and can run in shared or per-CLI git worktrees (`/run harness:all isolation:worktree`).
-- **3-Stage Load Tiering, Model Selection & Phased Splitting:** Pairs **the Core**'s 16-dimension EN/VI load classifier (`NHE` / `VUA` / `NANG`) with generation-agnostic CLI catalog normalization, quota-family failover, and automatic 2-phase `Architect -> Worker` execution (`high/plan` read-only blueprint handed off to a `low`/`medium` implementation worker with 1-step failure tier escalation).
+- **3-Stage Load Tiering, Model Selection & Phased Splitting:** Pairs **the Core**'s 16-dimension EN/VI load classifier (`NHE` / `VUA` / `NANG`) with Unicode NFC normalization, structural guardrails (stack traces, multi-file refs, ambiguous turns, post-failure bumps, and ambiguity hints in `/model action:test`), generation-agnostic CLI catalog normalization, quota-family failover, and automatic 2-phase `Architect -> Worker` execution (`high/plan` read-only blueprint handed off to a `low`/`medium` implementation worker with 1-step failure tier escalation).
 
 ## Pros & Cons of the `the Core` + `the Assistant` Combo
 
@@ -43,9 +43,9 @@ Rather than acting as a stateless command runner, **the Assistant + the Core** f
 - **Bring-your-own Node 24 & CLIs:** Requires Node.js `>=24` plus installed agent CLIs (`agy`, optional `claude`/`codex`) and user subscriptions/API keys; upstream CLI flag changes need periodic smoke checks.
 - **Initial remote setup overhead:** Full remote operation requires creating a Discord bot/guild, setting allowlisted user IDs, hardening a systemd service + env file (and deploying node agents/tokens if enabling Fleet).
 - **Single-operator / small-team focus:** Built around local SQLite and a single-flight queue per project (with read-only `/fleet` health monitoring for personal nodes) — not multi-tenant SaaS or visual no-code workflows.
-- **Memory still benefits from periodic curation:** While `project:<slug>` scoping, Dual-Memory separation, and temporal decay curb cross-project noise, keeping recall sharp still relies on periodic maintenance — now assisted by `/memory action:audit`, `compact` (with auto-compact retry at the 2200-char cap), `archive`, `supersede`, `promote`, and `sync`.
-- **Claude usage is reported separately:** tokens, cache hit %, and estimated cost come from what the Claude CLI reports and are not part of the `agy` quota percentage. `/usage` adds a 24h digest on `scope:limit`, per-project share on `target:all`, live plan reset countdowns (`<t:unix:R>`), and a 60s cache TTL.
-- **Automatic tier selection is heuristic:** **the Core** classifies with EN/VI regexes (decomposed NFD Vietnamese and short debugging requests are handled), and **the Assistant** adds NFC normalization, structural guardrails (stack traces, multi-file refs, ambiguous turns, post-failure bumps), and ambiguity hints in `/model action:test`; unusual phrasing can still pick the wrong tier, so force it with `/tier` or the `tier` option of `/run` when it matters.
+- **Memory still benefits from periodic curation:** Despite `project:<slug>` scoping, Dual-Memory separation, and temporal decay, keeping recall sharp still relies on periodic `/memory` curation and keeping `MEMORY.md` under 2200 chars.
+- **Claude usage is reported separately:** Tokens and estimated cost come from Claude CLI reports and are not counted in the `agy` quota percentage.
+- **Automatic tier selection is heuristic:** Routing uses EN/VI heuristics (Unicode NFC normalized in both **the Core** and **the Assistant**, backed by structural guardrails); unusual phrasing can still pick the wrong tier, so force it with `/tier` or the `tier` option of `/run` when it matters.
 
 ## 3-Layer Architecture
 
@@ -79,6 +79,7 @@ flowchart LR
 
 - With edits allowed, an Opus route only writes the blueprint in plan mode and delegates implementation to Sonnet or Haiku (not when `strict` or `split:single` is pinned). Haiku only serves as a delegated worker, never for direct chat turns.
 - When `agy` runs out of quota and Claude is enabled, failover goes to the Claude CLI.
+- Claude usage (tokens, cache hit %, and CLI-reported estimated cost) is tracked separately from `agy` quota; `/usage` adds a 24h digest on `scope:limit`, per-project share on `target:all`, live plan reset countdowns (`<t:unix:R>`), and a 60s cache TTL.
 - Tasks in a Discord thread receive earlier turns (up to 8 turns / 8000 characters) as untrusted data, so context survives a CLI or session switch. This adds tokens to each turn.
 - Shell command blocks (and single-line unlabelled code fences) are sent as separate raw messages so they are easy to copy on Discord mobile.
 
