@@ -38,7 +38,7 @@ A bad token or missing intent stops the service (exit `78`).
 
 ## What It Helps You Do
 
-- **Control projects from your phone:** send tasks in Discord threads, watch live progress cards, and stop or adjust anytime.
+- **Control projects from your phone:** send tasks in Discord threads, watch live progress cards, get `@mention` push alerts whenever the agent waits on you, and stop or adjust anytime.
 - **Flag risky actions:** when a run involves deleting files, pushing code, `.env` files, or admin commands, the follow-up waits for **Approve**, **Reject**, or **Pause**. Only your Discord User ID can control the bot.
 - **Save AI quota:** with **the Core**, easy questions go to light models, hard tasks to strong ones (or *plan first -> build second*), with automatic failover when a model hits its limit.
 - **Remember what worked:** personal notes stay separate from per-project lessons, and new skill guides wait for your approval.
@@ -62,13 +62,20 @@ A bad token or missing intent stops the service (exit `78`).
 | Bring your own CLI | off | `THE_ASSISTANT_CLI_ADAPTERS=<JSON file>` |
 | Scheduled memory maintenance | off | `THE_ASSISTANT_MEMORY_MAINTENANCE_HOURS` (needs an up-to-date `the-core`) |
 
-- Worktrees live in `<THE_ASSISTANT_WORKDIR>/.worktrees` by default. If the workdir is inside a git checkout and `WORKTREE_ROOT` is unset, or the repo has no commit yet, `turbo` runs in the main checkout. A full worktree quota fails the task; clean up with `/worktree cleanup`.
-- Tasks sharing a thread, or the same or a nested directory, still run one at a time; isolated worktree runs from `harness:all` (`discord:fanout`) and `workflow:decompose` (`discord:subtask`) run truly in parallel up to `THE_ASSISTANT_MAX_CONCURRENT_TASKS`.
-- Merge/PR is refused while a task uses the same thread or repository (including a pending auto-review); try again afterwards.
-- The pre-run gate is ON by default for all 3 CLIs: `claude` uses a `PreToolUse` hook, `agy` uses a native `PreToolUse` plugin hook (created/removed dynamically) plus shims, and `codex` uses `PATH`/`SHELL` (`bash`/`sh`/`zsh`) plus fast-filtered `node`/`python`/`python3`/`perl`/`ruby` shims to catch absolute paths (`/bin/rm`, `/usr/bin/git push`) and script deletions (`os.remove`, `shutil.rmtree`, `fs.rmSync`, `find -delete`, `shred`). Duplicate prompts from an approved wrapper command are suppressed for 15s, and timeouts or cancelled tasks clear stale buttons automatically.
-- Whenever the agent waits for you (HITL, pre-run approval, `decompose` plan, or `grill` question), the bot `@mention`s your allowlisted Discord User ID so your phone receives a push notification.
-- Anyone holding a review link can read and comment. The webhook shares the review port: expose it only if you need it.
-- Creating a PR needs `git push` access and a `gh` login for the user running the service.
+- **Worktrees & parallelism:** worktrees live in `<THE_ASSISTANT_WORKDIR>/.worktrees` (skipped if the workdir is inside a git checkout without `WORKTREE_ROOT` or has no commits). Shared threads/directories stay sequential; isolated worktree runs from `harness:all` (`discord:fanout`) and `workflow:decompose` (`discord:subtask`) run truly in parallel up to `THE_ASSISTANT_MAX_CONCURRENT_TASKS`.
+- **Notifications & review:** the bot `@mention`s your allowlisted User ID when waiting (HITL, pre-run approval, `decompose`, or `grill`) and clears stale buttons on timeout/cancel. Merge/PR is refused while a task uses the same thread or repo; anyone holding a review link can read/comment; creating a PR needs `git push` + `gh`.
+
+<details>
+<summary><b>How the pre-run approval gate works (`THE_ASSISTANT_PREEXEC_GATE`)</b></summary>
+
+**On by default (`all`)** for all 3 CLIs:
+- `claude`: `PreToolUse` hook.
+- `agy`: native `PreToolUse` plugin hook (created/removed dynamically) plus shims.
+- `codex`: `PATH`/`SHELL` (`bash`/`sh`/`zsh`) + fast-filtered shims for `node`/`python`/`python3`/`perl`/`ruby`.
+- Catches absolute paths (`/bin/rm`, `/usr/bin/git push`) and script deletions (`os.remove`, `shutil.rmtree`, `fs.rmSync`, `find -delete`, `shred`).
+- Suppresses duplicate prompts for 15s when an approved wrapper command runs inner tools.
+
+</details>
 
 ---
 
@@ -131,7 +138,7 @@ Inside any project-bound channel or thread, you can type plain English or Vietna
   - `use opus for this prompt, ...` / `xài opus đọc 4 repo` → `claude • opus` (`high`)
   - `xài claude ...` / `use claude review this file` → `claude` harness (`auto` tier, clears project's pinned model for that turn; **Haiku only runs work delegated by Opus**, so direct `xài haiku` bumps to Sonnet `low` with a note)
   - `xài orchestrator neon ...` / `xài orchestrator carbon ...` / `neon high` / `carbon` / `helium` / `agy` / `codex`
-  - Chain modifiers: `xài opus + worktree + chỉ đọc + bậc medium, ...`, `grill`, `goal`, `phased`, `single`.
+  - Chain modifiers: `xài opus + worktree + chỉ đọc + bậc medium, ...`, `grill`, `goal`, `decompose` / `chia nhỏ` / `song song`, `phased`, `single`.
 - **Standalone slash shortcuts** (single-line, no attachments): `compact` / `nén thread` (supports `focus ...` / `tập trung vào ...`), `learn` / `lưu bài học`, `new session` / `phiên mới`, `stop` / `dừng lại`, `status` / `xem trạng thái`, `usage` / `xem quota`, `model panel` / `mở bảng model`, `help` / `hướng dẫn`.
 - **Persistent project settings:** `đổi mặc định sang claude|agy|codex|auto`, `ghim <model>` (`ghim haiku` is rejected), `gỡ ghim` / `clear model`, `quay về auto` / `reset model`, `đổi bậc mặc định sang ...`, `đổi chia pha sang ...`.
 - **False-positive guards:** A directive at the end of a prompt must follow punctuation, sit in parentheses, or say `for this prompt`; negated ones (`review repo, don't use claude`) are ignored. Questions and comparisons (e.g., `tại sao opus tốn nhiều tiền?`, `xài claude hay neon tốt hơn?`) do not trigger overrides.

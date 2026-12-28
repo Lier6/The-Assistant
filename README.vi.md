@@ -38,7 +38,7 @@ Token sai hoặc thiếu intent thì service dừng (mã `78`).
 
 ## Nó giúp bạn làm được gì?
 
-- **Giao việc từ điện thoại:** nhắn trong thread Discord, xem thẻ tiến độ trực tiếp, dừng hoặc đổi hướng bất cứ lúc nào.
+- **Giao việc từ điện thoại:** nhắn trong thread Discord, xem thẻ tiến độ trực tiếp, nhận `@mention` đẩy khi agent chờ duyệt hoặc hỏi lại, dừng/đổi hướng bất cứ lúc nào.
 - **Cảnh báo việc nguy hiểm:** khi lượt chạy dính tới xóa file, đẩy code, file `.env` hay lệnh quản trị, bước tiếp theo phải chờ **Approve**, **Reject**, hoặc **Pause**. Chỉ User ID Discord của bạn điều khiển được bot.
 - **Tiết kiệm quota AI:** đi cùng **the Core**, câu dễ sang model nhẹ, việc khó sang model mạnh (hoặc *lập kế hoạch trước -> thi công sau*), hết quota thì tự chuyển model.
 - **Càng dùng càng hiểu việc:** ghi chú cá nhân tách riêng với bài học từng dự án, skill mới phải chờ bạn duyệt.
@@ -62,13 +62,20 @@ Token sai hoặc thiếu intent thì service dừng (mã `78`).
 | CLI tự khai báo | tắt | `THE_ASSISTANT_CLI_ADAPTERS=<file JSON>` |
 | Dọn memory định kỳ | tắt | `THE_ASSISTANT_MEMORY_MAINTENANCE_HOURS` (cần triển khai core trước) |
 
-- Worktree mặc định đặt ở `<THE_ASSISTANT_WORKDIR>/.worktrees`. Nếu workdir nằm trong một repo git và chưa đặt `WORKTREE_ROOT`, hoặc repo chưa có commit, `turbo` chạy thẳng trong checkout chính. Hết quota worktree thì task báo lỗi; dọn bằng `/worktree cleanup`.
-- Cùng thread hoặc thư mục trùng/lồng nhau vẫn chạy tuần tự; riêng các tác vụ `harness:all` (`discord:fanout`) và subtask từ `workflow:decompose` (`discord:subtask`) dùng worktree riêng sẽ chạy song song thật sự tối đa `THE_ASSISTANT_MAX_CONCURRENT_TASKS`.
-- Merge/PR bị từ chối khi còn task dùng cùng thread hoặc repo (kể cả lúc auto-review chưa xong); thử lại sau.
-- Cổng duyệt mặc định bật cho cả 3 CLI: `claude` dùng hook `PreToolUse`, `agy` dùng hook `PreToolUse` native (tự tạo/gỡ plugin tạm) kèm shim, `codex` dùng shim `PATH`/`SHELL` (`bash`/`sh`/`zsh`) + shim nhanh cho `node`/`python`/`python3`/`perl`/`ruby` để bắt cả lệnh đường dẫn tuyệt đối (`/bin/rm`, `/usr/bin/git push`) và xóa file bằng script (`os.remove`, `shutil.rmtree`, `fs.rmSync`, `find -delete`, `shred`). Gộp cảnh báo trùng trong 15s khi lệnh bọc đã được duyệt. Hết giờ hoặc hủy task sẽ tự đóng nút duyệt cũ.
-- Khi agent chờ bạn duyệt (HITL, duyệt lệnh trước khi chạy, kế hoạch `decompose`, hoặc câu hỏi `grill`), bot tự `@mention` đúng User ID được phép để điện thoại nhận thông báo đẩy.
-- Ai có link review đều xem và comment được. Webhook dùng chung cổng review: chỉ mở ra ngoài khi cần.
-- Tạo PR cần user chạy service đã có quyền `git push` và đăng nhập `gh`.
+- **Worktree & song song:** worktree mặc định ở `<THE_ASSISTANT_WORKDIR>/.worktrees` (bỏ qua nếu workdir nằm trong repo git chưa đặt `WORKTREE_ROOT` hoặc repo chưa có commit). Cùng thread/thư mục chạy tuần tự; riêng `harness:all` (`discord:fanout`) và subtask `workflow:decompose` (`discord:subtask`) dùng worktree riêng chạy song song tối đa `THE_ASSISTANT_MAX_CONCURRENT_TASKS`.
+- **Thông báo & review:** bot `@mention` User ID khi chờ duyệt (HITL, pre-exec, `decompose`, hoặc `grill`) và tự đóng nút duyệt cũ khi hết giờ/hủy. Merge/PR bị từ chối khi còn task dùng cùng thread hoặc repo; ai có link review đều xem/comment được; tạo PR cần `git push` + `gh`.
+
+<details>
+<summary><b>Chi tiết bảo vệ cổng duyệt lệnh (`THE_ASSISTANT_PREEXEC_GATE`)</b></summary>
+
+Mặc định **bật (`all`)** cho cả 3 CLI:
+- `claude`: hook `PreToolUse`.
+- `agy`: hook `PreToolUse` native (tự tạo/gỡ plugin tạm) kèm shim.
+- `codex`: shim `PATH`/`SHELL` (`bash`/`sh`/`zsh`) + fast-filtered shim cho `node`/`python`/`python3`/`perl`/`ruby`.
+- Chặn cả lệnh gọi bằng đường dẫn tuyệt đối (`/bin/rm`, `/usr/bin/git push`) và xóa file qua script (`os.remove`, `shutil.rmtree`, `fs.rmSync`, `find -delete`, `shred`).
+- Gộp cảnh báo trùng trong 15 giây khi lệnh bọc đã được duyệt.
+
+</details>
 
 ---
 
@@ -131,7 +138,7 @@ Trong kênh hoặc thread đã gắn project, bạn có thể nhắn tiếng Vi�
   - `xài opus cho prompt này, ...` / `xài opus đọc 4 repo` → `claude • opus` (`high`)
   - `xài claude ...` / `xài claude review code này` → CLI `claude` (`auto`, không rò model ghim cũ của project; **Haiku chỉ chạy việc Opus giao**, gọi trực tiếp `xài haiku` sẽ tự nâng lên Sonnet bậc `low` kèm ghi chú)
   - `xài orchestrator neon ...` / `xài orchestrator carbon ...` / `neon high` / `carbon` / `helium` / `agy` / `codex`
-  - Kết hợp modifier: `xài opus + worktree + chỉ đọc + bậc medium, ...`, `grill`, `goal`, `chia 2 pha`, `1 lượt`.
+  - Kết hợp modifier: `xài opus + worktree + chỉ đọc + bậc medium, ...`, `grill`, `goal`, `decompose` / `chia nhỏ` / `song song`, `chia 2 pha`, `1 lượt`.
 - **Gọi nhanh lệnh slash bằng lời** (tin đơn, không kèm ảnh): `nén thread` (hỗ trợ `tập trung vào ...`), `lưu bài học`, `phiên mới`, `dừng lại`, `xem trạng thái`, `xem quota`, `mở bảng model`, `hướng dẫn`.
 - **Đổi cấu hình project lâu dài:** `đổi mặc định sang claude|agy|codex|auto`, `ghim <model>` (`ghim haiku` bị từ chối), `gỡ ghim`, `quay về auto`, `đổi bậc mặc định sang ...`, `đổi chia pha sang ...`.
 - **Chống hiểu nhầm:** Chỉ thị ở cuối câu phải đứng sau dấu câu, trong ngoặc, hoặc có `cho prompt này`; câu phủ định (`review repo, không dùng claude`) bị bỏ qua. Các câu hỏi/so sánh (`tại sao opus tốn nhiều tiền?`, `xài claude hay neon tốt hơn?`) không tự kích hoạt override.
