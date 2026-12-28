@@ -37,7 +37,14 @@ export interface CoreRouteOptions {
   provider?: string;
   preferredModel?: string;
   profile?: string;
+  /** Quota left per provider, in percent. */
+  providerHeadroom?: Readonly<Record<string, number>>;
   nowMs?: number;
+}
+
+function headroomArgs(opts: CoreRouteOptions): string[] {
+  const pairs = Object.entries(opts.providerHeadroom ?? {}).map(([p, v]) => `${p}=${Math.round(v)}`);
+  return pairs.length > 0 ? ['--provider-headroom', pairs.join(',')] : [];
 }
 
 export interface CoreMemorySearchEntry {
@@ -367,6 +374,7 @@ export class CoreCliAdapter implements WorkerAdapter {
     const args = [this.coreEntryPath, 'route', tier];
     if (opts.configPath) args.push('--config', opts.configPath);
     if (opts.breakerDbPath) args.push('--breaker-db', opts.breakerDbPath);
+    args.push(...headroomArgs(opts));
     if (opts.provider?.trim()) args.push('--provider', opts.provider.trim());
     if (opts.preferredModel?.trim()) args.push('--model', opts.preferredModel.trim());
     if (opts.profile?.trim()) args.push('--profile', opts.profile.trim());
@@ -412,6 +420,7 @@ export class CoreCliAdapter implements WorkerAdapter {
     const baseArgs = [this.coreEntryPath, 'route', 'auto', '--stdin'];
     if (opts.configPath) baseArgs.push('--config', opts.configPath);
     if (opts.breakerDbPath) baseArgs.push('--breaker-db', opts.breakerDbPath);
+    baseArgs.push(...headroomArgs(opts));
     if (opts.provider?.trim()) baseArgs.push('--provider', opts.provider.trim());
     if (opts.preferredModel?.trim()) baseArgs.push('--model', opts.preferredModel.trim());
     if (opts.profile?.trim()) baseArgs.push('--profile', opts.profile.trim());

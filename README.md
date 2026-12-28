@@ -176,6 +176,8 @@ Inside any project-bound channel or thread, you can type plain English or Vietna
 
 Copy `the-core/config/routing.preset.agy-claude.example.json` to `the-core/config/routing.local.json` (`claude-*` groups start `disabled: true`; set `false` when `CLAUDE_CLI_ENABLED=true`). The tier table lives in [the Core README](https://github.com/Lier6/The-Core#curated-routing-preset-configroutingpresetagy-claudeexamplejson).
 
+> **Balancing by quota left:** with both `agy` and `claude` enabled, the bot reads the quota left on each (refreshed in the background every 5 minutes, never delaying a task) and passes it to the core. Projects on `auto` lean toward the CLI that fits the task and has more left; a CLI below 20% goes last. A CLI you fix for a project still wins.
+
 > **Auto version matching:** Once family names are in `config/routing.local.json`, **the Assistant** (`src/adapters/agy-model-resolver.ts`) automatically matches future version bumps from `agy models`, and Claude short aliases (`opus`/`sonnet`/`haiku`) track the latest release.
 
 ---

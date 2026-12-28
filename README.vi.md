@@ -176,6 +176,8 @@ Trong kênh hoặc thread đã gắn project, bạn có thể nhắn tiếng Vi�
 
 Copy `the-core/config/routing.preset.agy-claude.example.json` sang `the-core/config/routing.local.json` (các nhóm `claude-*` mặc định `disabled: true`, đổi sang `false` khi bật `CLAUDE_CLI_ENABLED=true`). Bảng bậc tải nằm ở [README của the Core](https://github.com/Lier6/The-Core/blob/main/README.vi.md#preset-phân-loại-sẵn-configroutingpresetagy-claudeexamplejson).
 
+> **Tự chia việc theo quota:** khi bật cả `agy` và `claude`, bot đọc quota còn lại của hai bên (làm mới ngầm mỗi 5 phút, không làm chậm task) và gửi cho core. Project để `auto` sẽ nghiêng về CLI hợp việc và còn dư quota hơn; CLI còn dưới 20% bị xếp cuối. Chọn CLI cố định cho project thì lựa chọn đó vẫn được ưu tiên.
+
 > **Tự khớp version mới:** Khi đã có tên họ model trong `config/routing.local.json`, **the Assistant** (`src/adapters/agy-model-resolver.ts`) tự khớp version mới từ `agy models`; alias `opus`/`sonnet`/`haiku` cũng tự bám bản mới nhất.
 
 ---

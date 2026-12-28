@@ -198,6 +198,8 @@ export interface TaskExecutionEngineOptions {
   claudeCliBin?: string;
   codexCliBin?: string;
   coreAdapter?: CoreCliAdapter;
+  /** Quota left per provider, so the core can balance work between CLIs. */
+  quotaHeadroom?: () => Record<string, number> | undefined;
   defaultPinnedModelPolicy?: PinnedModelPolicy;
   defaultCapabilityMode?: RoutingCapabilityMode;
   skipBinaryExistsCheck?: boolean;
@@ -425,6 +427,7 @@ export class TaskExecutionEngine {
   private readonly worktreeManager?: WorktreeManager;
   private readonly defaultIsolation: IsolationMode;
   private readonly agyCliBin?: string;
+  private readonly quotaHeadroom?: () => Record<string, number> | undefined;
   private readonly claudeCliBin?: string;
   private readonly codexCliBin?: string;
   private readonly coreAdapter?: CoreCliAdapter;
@@ -443,6 +446,7 @@ export class TaskExecutionEngine {
     this.worktreeManager = options.worktreeManager;
     this.defaultIsolation = options.defaultIsolation ?? 'none';
     this.agyCliBin = options.agyCliBin;
+    this.quotaHeadroom = options.quotaHeadroom;
     this.claudeCliBin = options.claudeCliBin;
     this.codexCliBin = options.codexCliBin;
     this.coreAdapter = options.coreAdapter;
@@ -695,8 +699,10 @@ export class TaskExecutionEngine {
   ): Promise<Record<string, unknown>> {
     const effectiveCapabilityMode =
       routeOpts?.capabilityMode ?? this.getEffectiveRoutingSettings().capabilityMode;
+    const providerHeadroom = this.quotaHeadroom?.();
     const coreOpts = {
       nowMs,
+      ...(providerHeadroom ? { providerHeadroom } : {}),
       capabilityMode: effectiveCapabilityMode,
       ...(routeOpts?.dryRun === true ? { dryRun: true } : {}),
       ...(targetTier === 'auto' && routeOpts?.minTierFloor ? { minTier: routeOpts.minTierFloor } : {}),

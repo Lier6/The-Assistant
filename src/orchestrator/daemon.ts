@@ -1,3 +1,4 @@
+import { QuotaHeadroom, isAgyNativeBucket, isClaudeSharedBucket } from './quota-headroom.ts';
 import path from 'node:path';
 import { ClaudeCodeCliAdapter } from '../adapters/claude-code-cli-adapter.ts';
 import {
@@ -273,6 +274,25 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
         })
       : undefined);
 
+  const usageInspectorAdapter = options.agyOptions?.enabled === false
+    ? undefined
+    : new AgyCliAdapter({
+        ...options.agyOptions,
+        bin: options.agyCliBin || 'agy',
+        cooldownStore: store,
+      });
+
+  const claudeLimitAdapter = options.claudeOptions?.enabled
+    ? new ClaudeCodeCliAdapter({ ...options.claudeOptions, bin: options.claudeCliBin || 'claude' })
+    : undefined;
+
+  const quotaHeadroom = usageInspectorAdapter && claudeLimitAdapter
+    ? new QuotaHeadroom({
+        'agy-cli': async () => (await usageInspectorAdapter.inspectUsage({ timeoutMs: 30_000 })).buckets.filter((b) => isAgyNativeBucket(b.bucket)),
+        'claude-cli': async () => (await claudeLimitAdapter.inspectPlanLimits()).filter((b) => isClaudeSharedBucket(b.bucket)),
+      })
+    : undefined;
+
   const engine = new TaskExecutionEngine({
     store,
     orchestrator,
@@ -285,6 +305,7 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
     claudeCliBin: options.claudeCliBin,
     codexCliBin: options.codexCliBin,
     coreAdapter,
+    ...(quotaHeadroom ? { quotaHeadroom: () => quotaHeadroom.snapshot() } : {}),
     ...(options.defaultPinnedModelPolicy
       ? { defaultPinnedModelPolicy: options.defaultPinnedModelPolicy }
       : {}),
@@ -294,18 +315,6 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
     skipBinaryExistsCheck: options.skipBinaryExistsCheck,
     onLog: emitLog,
   });
-
-  const usageInspectorAdapter = options.agyOptions?.enabled === false
-    ? undefined
-    : new AgyCliAdapter({
-        ...options.agyOptions,
-        bin: options.agyCliBin || 'agy',
-        cooldownStore: store,
-      });
-
-  const claudeLimitAdapter = options.claudeOptions?.enabled
-    ? new ClaudeCodeCliAdapter({ ...options.claudeOptions, bin: options.claudeCliBin || 'claude' })
-    : undefined;
 
   const sendPlain = async (channelId: string, content: string): Promise<void> => {
     await gateway.sendMessageToChannel(channelId, { content, allowed_mentions: { parse: [] } });
