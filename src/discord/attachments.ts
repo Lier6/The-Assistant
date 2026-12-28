@@ -16,6 +16,8 @@ export const MAX_DISCORD_FILES_PER_MESSAGE = 10;
 export const MAX_DISCORD_FILES_PER_REPLY = 30;
 /** Memory guard only: Discord decides the real limit (20 MiB by default, more on boosted servers). */
 export const MAX_DISCORD_FILE_BYTES = 100 * 1024 * 1024;
+export const MAX_DRIVE_FILE_BYTES = 20 * 1024 * 1024 * 1024;
+const ZIP_TAIL_BYTES = 16 * 1024 * 1024;
 const DISCORD_FILE_BATCH_BYTES = 20 * 1024 * 1024;
 export const DEFAULT_IMAGE_DOWNLOAD_TIMEOUT_MS = 15_000;
 
@@ -684,12 +686,16 @@ export function stripFileMarkers(text: string): string {
   return text.replace(FILE_MARKER_RE, (_full, raw: string) => `\`${path.basename(raw.trim()).replace(/`/g, "'")}\``);
 }
 
-/** Entry names of a zip archive, or null when its directory cannot be read. */
-function listZipEntryNames(buf: Buffer): string[] | null {
+/**
+ * Entry names of a zip archive, or null when its directory cannot be read.
+ * `buf` may be just the end of the file, starting at `start`.
+ */
+function listZipEntryNames(buf: Buffer, start = 0): string[] | null {
   const end = buf.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
   if (end < 0 || end + 22 > buf.length) return null;
   const count = buf.readUInt16LE(end + 10);
-  let offset = buf.readUInt32LE(end + 16);
+  let offset = buf.readUInt32LE(end + 16) - start;
+  if (offset < 0) return null;
   const names: string[] = [];
   for (let i = 0; i < count; i += 1) {
     if (offset + 46 > buf.length || buf.readUInt32LE(offset) !== 0x02014b50) return null;
@@ -700,6 +706,31 @@ function listZipEntryNames(buf: Buffer): string[] | null {
   return names;
 }
 
+function findZipProblem(names: string[] | null): string | null {
+  if (!names) return 'file nén hỏng hoặc không đọc được danh sách bên trong';
+  const secret = names.find((name) => SENSITIVE_FILE_RE.test(name));
+  return secret ? `bên trong có file nhạy cảm ${path.basename(secret)}` : null;
+}
+
+/** Same check for files too large to load: reads only the start and, for archives, the end. */
+function findLargeFileProblem(filePath: string, size: number): string | null {
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const read = (length: number, position: number): Buffer => {
+      const buf = Buffer.alloc(length);
+      return buf.subarray(0, fs.readSync(fd, buf, 0, length, position));
+    };
+    const head = read(8192, 0);
+    if (head.length >= 4 && head.readUInt32LE(0) === 0x04034b50) {
+      const start = Math.max(0, size - ZIP_TAIL_BYTES);
+      return findZipProblem(listZipEntryNames(read(size - start, start), start));
+    }
+    return head.includes(0) ? null : 'file văn bản quá lớn để kiểm tra khóa và mật khẩu, hãy nén .zip';
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /** Why a file must not be sent, judged by its content; null when it is fine. */
 function findContentProblem(buf: Buffer, ext: string): string | null {
   if ((ext === '.stl' || ext === '.3mf') && detectPrintFileFormat(buf)?.ext !== ext) {
@@ -707,10 +738,7 @@ function findContentProblem(buf: Buffer, ext: string): string | null {
   }
   if (buf.length >= 4 && buf.readUInt32LE(0) === 0x04034b50) {
     // A 3MF was already recognised above by its own parts.
-    const names = ext === '.3mf' ? [] : listZipEntryNames(buf);
-    if (!names) return 'file nén hỏng hoặc không đọc được danh sách bên trong';
-    const secret = names.find((name) => SENSITIVE_FILE_RE.test(name));
-    return secret ? `bên trong có file nhạy cảm ${path.basename(secret)}` : null;
+    return ext === '.3mf' ? null : findZipProblem(listZipEntryNames(buf));
   }
   const isText = !buf.subarray(0, 8192).includes(0);
   return isText && containsCredential(buf.toString('utf8')) ? 'có vẻ chứa khóa, token hoặc mật khẩu' : null;
@@ -781,7 +809,9 @@ export function collectOutboundFiles(options: CollectOutboundFilesOptions): Coll
         continue;
       }
       const ext = path.extname(realTarget).toLowerCase();
-      const problem = findContentProblem(fs.readFileSync(realTarget), ext);
+      const problem = lst.size > MAX_DISCORD_FILE_BYTES
+        ? findLargeFileProblem(realTarget, lst.size)
+        : findContentProblem(fs.readFileSync(realTarget), ext);
       if (problem) {
         skip(problem);
         continue;

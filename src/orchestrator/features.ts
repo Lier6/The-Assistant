@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadGenericCliSpecs, type GenericCliSpec } from '../adapters/generic-cli-adapter.ts';
+import { parseDriveRemote } from '../discord/drive-upload.ts';
 import { parsePreExecTargets, type PreExecTarget } from '../policy/preexec-gate.ts';
 import { vscodeUri } from '../review/editor-link.ts';
 
@@ -23,6 +24,8 @@ export interface FeatureConfig {
   memoryMaintenanceHours: number;
   /** Longest wait for a quota reset before a task fails instead of resuming by itself (0 = off). */
   quotaResumeMaxHours: number;
+  /** rclone `remote:folder` for files Discord cannot take; unset = off. */
+  driveRemote?: string;
 }
 
 type Env = Record<string, string | undefined>;
@@ -62,6 +65,7 @@ export function loadFeatureConfig(env: Env): FeatureConfig {
   }
   const vscodeHost = env.THE_ASSISTANT_VSCODE_SSH_HOST?.trim();
   vscodeUri('/', vscodeHost); // fail at startup on a malformed host
+  const driveRemote = parseDriveRemote(env.THE_ASSISTANT_DRIVE_REMOTE);
   const specFile = env.THE_ASSISTANT_CLI_ADAPTERS?.trim();
   return {
     maxConcurrentTasks: intEnv(env, 'THE_ASSISTANT_MAX_CONCURRENT_TASKS', 2, 1, 8),
@@ -98,6 +102,7 @@ export function loadFeatureConfig(env: Env): FeatureConfig {
     cliSpecs: specFile ? loadGenericCliSpecs(path.resolve(specFile)) : [],
     memoryMaintenanceHours: intEnv(env, 'THE_ASSISTANT_MEMORY_MAINTENANCE_HOURS', 0, 0, 720),
     quotaResumeMaxHours: intEnv(env, 'THE_ASSISTANT_QUOTA_RESUME_MAX_HOURS', 6, 0, 168),
+    ...(driveRemote ? { driveRemote } : {}),
   };
 }
 

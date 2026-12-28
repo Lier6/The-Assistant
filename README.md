@@ -63,6 +63,7 @@ A bad token or missing intent stops the service (exit `78`).
 | Run review page and GitHub feedback at once, without asking | off | `THE_ASSISTANT_FEEDBACK_AUTORUN=true` |
 | Bring your own CLI | off | `THE_ASSISTANT_CLI_ADAPTERS=<JSON file>` |
 | Resume after a quota reset | **on**, waits up to 6 hours | `THE_ASSISTANT_QUOTA_RESUME_MAX_HOURS=0..168` (`0` = off) |
+| Send oversized files through Google Drive | off | `THE_ASSISTANT_DRIVE_REMOTE=gdrive:Folder` (needs a logged-in `rclone`; only your account can open the link) |
 | Scheduled memory maintenance | off | `THE_ASSISTANT_MEMORY_MAINTENANCE_HOURS` (needs an up-to-date `the-core`); revert with `/memory maintain action:undo` |
 
 - **Worktrees & parallelism:** worktrees live in `<THE_ASSISTANT_WORKDIR>/.worktrees` (skipped if the workdir is inside a git checkout without `WORKTREE_ROOT` or has no commits). Shared threads/directories stay sequential; isolated worktree runs from `harness:all` (`discord:fanout`) and `workflow:decompose` (`discord:subtask`) run truly in parallel up to `THE_ASSISTANT_MAX_CONCURRENT_TASKS`.

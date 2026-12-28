@@ -63,6 +63,7 @@ Token sai hoặc thiếu intent thì service dừng (mã `78`).
 | Chạy ngay phản hồi từ trang review và GitHub, không hỏi trước | tắt | `THE_ASSISTANT_FEEDBACK_AUTORUN=true` |
 | CLI tự khai báo | tắt | `THE_ASSISTANT_CLI_ADAPTERS=<file JSON>` |
 | Tự chạy lại khi quota reset | **bật**, chờ tối đa 6 giờ | `THE_ASSISTANT_QUOTA_RESUME_MAX_HOURS=0..168` (`0` = tắt) |
+| Gửi file quá lớn qua Google Drive | tắt | `THE_ASSISTANT_DRIVE_REMOTE=gdrive:Thư-mục` (cần `rclone` đã đăng nhập; link chỉ tài khoản của bạn mở được) |
 | Dọn memory định kỳ | tắt | `THE_ASSISTANT_MEMORY_MAINTENANCE_HOURS` (cần triển khai core trước); hoàn tác bằng `/memory maintain action:undo` |
 
 - **Worktree & song song:** worktree mặc định ở `<THE_ASSISTANT_WORKDIR>/.worktrees` (bỏ qua nếu workdir nằm trong repo git chưa đặt `WORKTREE_ROOT` hoặc repo chưa có commit). Cùng thread/thư mục chạy tuần tự; riêng `harness:all` (`discord:fanout`) và subtask `workflow:decompose` (`discord:subtask`) dùng worktree riêng chạy song song tối đa `THE_ASSISTANT_MAX_CONCURRENT_TASKS`.

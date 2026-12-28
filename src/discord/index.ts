@@ -6,6 +6,7 @@ export {
   MAX_DISCORD_FILES_PER_MESSAGE,
   MAX_DISCORD_FILES_PER_REPLY,
   MAX_DISCORD_FILE_BYTES,
+  MAX_DRIVE_FILE_BYTES,
   batchOutboundFiles,
   cleanupAttachmentDir,
   collectOutboundDiscordImages,
@@ -31,6 +32,12 @@ export {
   type OutboundFileRef,
   type SkippedDiscordAttachment,
 } from './attachments.ts';
+export {
+  DriveUploadError,
+  parseDriveRemote,
+  uploadToDrive,
+  type RcloneRunner,
+} from './drive-upload.ts';
 export {
   DISCORD_CUSTOM_ID_MAX_LEN,
   DISCORD_EMBED_FOOTER_MAX_LEN,

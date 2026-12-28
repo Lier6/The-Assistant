@@ -15,6 +15,8 @@ import {
   batchOutboundFiles,
   collectOutboundDiscordImages,
   collectOutboundFiles,
+  MAX_DISCORD_FILE_BYTES,
+  MAX_DRIVE_FILE_BYTES,
   downloadDiscordImageAttachments,
   formatImageAttachmentsPromptBlock,
   pruneStaleAttachmentDirs,
@@ -23,6 +25,7 @@ import {
   type OutboundDiscordAttachment,
   type OutboundFileRef,
 } from '../discord/attachments.ts';
+import { DriveUploadError, uploadToDrive, type RcloneRunner } from '../discord/drive-upload.ts';
 import {
   buildDecomposePlanCardPayload,
   buildHelpEmbed,
@@ -217,6 +220,10 @@ export interface QueueNotifier {
   getChannelInfo?(channelId: string): Promise<DiscordChannelInfo | null>;
 }
 
+function formatSizeMiB(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
 export interface SingleFlightTaskQueueOptions {
   store: AssistantStore;
   engine: TaskExecutionEngine;
@@ -243,6 +250,9 @@ export interface SingleFlightTaskQueueOptions {
   maxConcurrentTasks?: number;
   /** Longest wait for a quota reset before a task fails instead of resuming by itself (0 = off, default). */
   quotaResumeMaxWaitMs?: number;
+  /** rclone `remote:folder` for files too large for Discord (off by default). */
+  driveRemote?: string;
+  rcloneRunner?: RcloneRunner;
   /** Run turbo tasks in a worktree whenever their workdir is a git repository. */
   turboRequiresWorktree?: boolean | 'auto';
   /** Called after a successful worktree run that left changes (auto-review, review link). */
@@ -347,6 +357,9 @@ export class SingleFlightTaskQueue {
   private readonly pendingFollowups = new Map<string, PendingFollowupTarget>();
   private readonly taskAttachmentDirs = new Map<string, string>();
   private readonly backgroundLearningTasks = new Set<Promise<void>>();
+  private readonly driveUploads = new Set<Promise<void>>();
+  private readonly driveRemote?: string;
+  private readonly rcloneRunner?: RcloneRunner;
   private radarForumResolveInFlight: Promise<string | null> | null = null;
   private resolvedRadarForumId: string | null = null;
 
@@ -381,6 +394,8 @@ export class SingleFlightTaskQueue {
     this.turboRequiresWorktree = options.turboRequiresWorktree ?? false;
     this.quotaResumeMaxWaitMs = Math.max(0, options.quotaResumeMaxWaitMs ?? 0);
     this.onWorktreeResult = options.onWorktreeResult;
+    this.driveRemote = options.driveRemote;
+    this.rcloneRunner = options.rcloneRunner;
     this.maxConcurrentTasks = Number.isInteger(slots) && slots >= 1 ? Math.min(slots, 8) : 1;
     this.skillProposals = new SkillProposals({
       store: this.store,
@@ -2181,7 +2196,10 @@ export class SingleFlightTaskQueue {
     await this.sendFilesToChannel(channelId, rawText, allowedRoots, sentPaths);
   }
 
-  /** Send files named in a reply as separate messages, and say which ones could not be sent. */
+  /**
+   * Send files named in a reply as separate messages, and say which ones could not be sent.
+   * Files too large for Discord go to Google Drive when it is configured.
+   */
   private async sendFilesToChannel(
     channelId: string,
     rawText: string,
@@ -2190,8 +2208,14 @@ export class SingleFlightTaskQueue {
   ): Promise<void> {
     const send = this.notifier?.sendMessageToChannel?.bind(this.notifier);
     if (!send) return;
-    const { files, skipped } = collectOutboundFiles({ text: rawText, allowedRoots, excludePaths });
+    const { files, skipped } = collectOutboundFiles({
+      text: rawText,
+      allowedRoots,
+      excludePaths,
+      ...(this.driveRemote ? { maxBytes: MAX_DRIVE_FILE_BYTES } : {}),
+    });
     const problems = skipped.map((s) => `\`${s.filename}\` (${s.reason})`);
+    const tooLarge: OutboundFileRef[] = files.filter((f) => f.size > MAX_DISCORD_FILE_BYTES);
     const upload = async (batch: readonly OutboundFileRef[]): Promise<void> => {
       try {
         const names = batch.map((f) => `\`${f.filename}\``).join(', ');
@@ -2205,16 +2229,58 @@ export class SingleFlightTaskQueue {
           return;
         }
         const file = batch[0]!;
-        const reason = /HTTP 413|40005/.test(safeMsg)
-          ? `${(file.size / (1024 * 1024)).toFixed(1)} MiB, vượt giới hạn của server Discord này`
-          : 'Discord từ chối hoặc lỗi mạng';
-        problems.push(`\`${file.filename}\` (${reason})`);
+        if (!/HTTP 413|40005/.test(safeMsg)) {
+          problems.push(`\`${file.filename}\` (Discord từ chối hoặc lỗi mạng)`);
+        } else if (this.driveRemote) {
+          tooLarge.push(file);
+        } else {
+          problems.push(`\`${file.filename}\` (${formatSizeMiB(file.size)}, vượt giới hạn của server Discord này)`);
+        }
       }
     };
-    for (const batch of batchOutboundFiles(files)) await upload(batch);
+    for (const batch of batchOutboundFiles(files.filter((f) => f.size <= MAX_DISCORD_FILE_BYTES))) await upload(batch);
+    await this.reportUnsentFiles(channelId, problems);
+    if (this.driveRemote && tooLarge.length > 0) {
+      // Large uploads can take minutes; do not hold the task slot for them.
+      const job = this.sendFilesViaDrive(channelId, tooLarge, this.driveRemote)
+        .catch((err) => this.onLog('warn', 'drive_upload_failed', redactSecrets(err instanceof Error ? err.message : String(err))))
+        .finally(() => this.driveUploads.delete(job));
+      this.driveUploads.add(job);
+    }
+  }
+
+  private async sendFilesViaDrive(channelId: string, files: readonly OutboundFileRef[], remote: string): Promise<void> {
+    const send = this.notifier!.sendMessageToChannel!.bind(this.notifier);
+    const problems: string[] = [];
+    await send(
+      channelId,
+      `☁️ Quá lớn cho Discord, đang tải lên Google Drive: ${files.map((f) => `\`${f.filename}\` (${formatSizeMiB(f.size)})`).join(', ')}`.slice(0, 1900),
+    );
+    for (const file of files) {
+      try {
+        const url = await uploadToDrive({
+          remote,
+          file,
+          nowMs: this.nowFn(),
+          ...(this.rcloneRunner ? { runner: this.rcloneRunner } : {}),
+        });
+        await send(channelId, `☁️ \`${file.filename}\`: ${url}`);
+      } catch (err) {
+        const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+        this.onLog('warn', 'drive_upload_failed', `Drive upload failed for ${file.filename}: ${safeMsg}`);
+        problems.push(`\`${file.filename}\` (${err instanceof DriveUploadError ? err.reason : 'lỗi mạng'})`);
+      }
+    }
+    await this.reportUnsentFiles(channelId, problems);
+  }
+
+  private async reportUnsentFiles(channelId: string, problems: readonly string[]): Promise<void> {
     if (problems.length === 0) return;
     try {
-      await send(channelId, `⚠️ Không gửi được file: ${problems.join('; ')}`.slice(0, 1900));
+      await this.notifier?.sendMessageToChannel?.(
+        channelId,
+        `⚠️ Không gửi được file: ${problems.join('; ')}`.slice(0, 1900),
+      );
     } catch (err) {
       const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
       this.onLog('warn', 'discord_files_failed', `Failed to report unsent files to ${channelId}: ${safeMsg}`);
