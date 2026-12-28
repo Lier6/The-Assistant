@@ -43,7 +43,7 @@ Token sai hoặc thiếu intent thì service dừng (mã `78`).
 - **Tiết kiệm quota AI:** đi cùng **the Core**, câu dễ sang model nhẹ, việc khó sang model mạnh (hoặc *lập kế hoạch trước -> thi công sau*), hết quota thì tự chuyển model.
 - **Càng dùng càng hiểu việc:** ghi chú cá nhân tách riêng với bài học từng dự án, skill mới phải chờ bạn duyệt.
 - **Nhẹ và riêng tư:** Node.js 24 với **0 gói npm**, chỉ kết nối *ra ngoài* tới Discord (không mở port, trừ khi bạn tự bật webhook GitHub), dùng tài khoản `agy` / `claude` / `codex` của bạn.
-- **Rule Discord tiện cho điện thoại (`config/SOUL.example.md`):** tách khối lệnh bằng `---------`, đính kèm ảnh theo đường dẫn tuyệt đối, 1 dòng Context & Quota Guard cuối mỗi câu trả lời.
+- **Rule Discord tiện cho điện thoại (`config/SOUL.example.md`):** tách khối lệnh bằng `---------`, đính kèm ảnh và file in 3D (`.stl`, `.3mf`, tối đa 10 MiB mỗi file) theo đường dẫn tuyệt đối, 1 dòng Context & Quota Guard cuối mỗi câu trả lời.
 
 ---
 

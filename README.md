@@ -43,7 +43,7 @@ A bad token or missing intent stops the service (exit `78`).
 - **Save AI quota:** with **the Core**, easy questions go to light models, hard tasks to strong ones (or *plan first -> build second*), with automatic failover when a model hits its limit.
 - **Remember what worked:** personal notes stay separate from per-project lessons, and new skill guides wait for your approval.
 - **Light and private:** Node.js 24 with **0 npm packages**, outbound-only connection to Discord (no open ports unless you opt in to the GitHub webhook), and your own `agy` / `claude` / `codex` accounts.
-- **Mobile-friendly Discord rules (`config/SOUL.example.md`):** command blocks split with `---------`, images attached by absolute path, and a 1-line Context & Quota Guard after each reply.
+- **Mobile-friendly Discord rules (`config/SOUL.example.md`):** command blocks split with `---------`, images and 3D print files (`.stl`, `.3mf`, up to 10 MiB each) attached by absolute path, and a 1-line Context & Quota Guard after each reply.
 
 ---
 

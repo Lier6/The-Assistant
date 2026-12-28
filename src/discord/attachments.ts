@@ -12,6 +12,8 @@ export const ALLOWED_DISCORD_ATTACHMENT_HOSTS: ReadonlySet<string> = new Set([
 
 export const MAX_DISCORD_IMAGES_PER_MESSAGE = 4;
 export const MAX_DISCORD_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MiB
+export const MAX_DISCORD_PRINT_FILES_PER_REPLY = 10;
+export const MAX_DISCORD_PRINT_FILE_BYTES = 10 * 1024 * 1024; // 10 MiB
 export const DEFAULT_IMAGE_DOWNLOAD_TIMEOUT_MS = 15_000;
 
 const ALLOWED_IMAGE_MIME_TO_EXT: Readonly<Record<string, string>> = Object.freeze({
@@ -68,6 +70,20 @@ export interface CollectOutboundImagesOptions {
   homeDir?: string;
   maxImages?: number;
   maxBytes?: number;
+}
+
+export interface CollectOutboundPrintFilesOptions {
+  text: string;
+  allowedRoots: readonly string[];
+  homeDir?: string;
+  maxFiles?: number;
+  maxBytes?: number;
+}
+
+export interface CollectOutboundPrintFilesResult {
+  attachments: OutboundDiscordAttachment[];
+  /** Files inside an allowed root that could not be attached. */
+  skipped: SkippedDiscordAttachment[];
 }
 
 export interface DownloadDiscordImagesOptions {
@@ -446,14 +462,21 @@ export function pruneStaleAttachmentDirs(
 }
 
 const IMAGE_EXT_PATTERN = '\\.(?:png|jpe?g|webp|gif)';
-const MARKDOWN_FILE_LINK_RE = new RegExp(`!?\\[[^\\]]*\\]\\((file:/+[^)\\s]+${IMAGE_EXT_PATTERN})\\)`, 'gi');
-const BARE_FILE_URI_RE = new RegExp(`file:/+[^\\s'"\`()<>,;]+${IMAGE_EXT_PATTERN}`, 'gi');
-const BARE_LOCAL_PATH_RE = new RegExp(
-  `(?:${USER_HOME_TOKEN}|/(?:[A-Za-z0-9._-]+/)+)[A-Za-z0-9._-]+${IMAGE_EXT_PATTERN}`,
-  'gi',
-);
+const PRINT_FILE_EXT_PATTERN = '\\.(?:stl|3mf)(?![A-Za-z0-9])';
 
-function normalizeLocalImageCandidate(raw: string, homeDir: string): string | null {
+/** Markdown `file:` links, bare `file:` URIs, then bare absolute paths. */
+function buildLocalPathPatterns(extPattern: string): readonly RegExp[] {
+  return [
+    new RegExp(`!?\\[[^\\]]*\\]\\((file:/+[^)\\s]+${extPattern})\\)`, 'gi'),
+    new RegExp(`file:/+[^\\s'"\`()<>,;]+${extPattern}`, 'gi'),
+    new RegExp(`(?:${USER_HOME_TOKEN}|/(?:[A-Za-z0-9._-]+/)+)[A-Za-z0-9._-]+${extPattern}`, 'gi'),
+  ];
+}
+
+const IMAGE_PATH_PATTERNS = buildLocalPathPatterns(IMAGE_EXT_PATTERN);
+const PRINT_FILE_PATH_PATTERNS = buildLocalPathPatterns(PRINT_FILE_EXT_PATTERN);
+
+function normalizeLocalPathCandidate(raw: string, homeDir: string): string | null {
   let cleaned = raw.trim().replace(/[.,;:!?)\]>]+$/, '');
   if (!cleaned) return null;
 
@@ -487,6 +510,29 @@ function normalizeLocalImageCandidate(raw: string, homeDir: string): string | nu
   return path.resolve(cleaned);
 }
 
+function extractCandidateLocalPaths(
+  text: string,
+  homeDir: string,
+  patterns: readonly RegExp[],
+): string[] {
+  if (!text) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+
+  const push = (raw: string): void => {
+    const normalized = normalizeLocalPathCandidate(raw, homeDir);
+    if (!normalized || seen.has(normalized)) return;
+    seen.add(normalized);
+    out.push(normalized);
+  };
+
+  for (const pattern of patterns) {
+    for (const m of text.matchAll(pattern)) push(m[1] ?? m[0]);
+  }
+
+  return out;
+}
+
 /**
  * Extracts candidate local image paths from agent markdown output, including
  * `file:` URIs (both `file:///` and redacted `file:/<USER_HOME>/...`) and bare paths.
@@ -495,32 +541,36 @@ export function extractCandidateLocalImagePaths(
   text: string,
   homeDir: string = os.homedir(),
 ): string[] {
-  if (!text) return [];
-  const seen = new Set<string>();
-  const out: string[] = [];
+  return extractCandidateLocalPaths(text, homeDir, IMAGE_PATH_PATTERNS);
+}
 
-  const push = (raw: string): void => {
-    const normalized = normalizeLocalImageCandidate(raw, homeDir);
-    if (!normalized || seen.has(normalized)) return;
-    seen.add(normalized);
-    out.push(normalized);
-  };
+/** Same as {@link extractCandidateLocalImagePaths}, for `.stl` and `.3mf` files. */
+export function extractCandidateLocalPrintFilePaths(
+  text: string,
+  homeDir: string = os.homedir(),
+): string[] {
+  return extractCandidateLocalPaths(text, homeDir, PRINT_FILE_PATH_PATTERNS);
+}
 
-  let m: RegExpExecArray | null;
-  MARKDOWN_FILE_LINK_RE.lastIndex = 0;
-  while ((m = MARKDOWN_FILE_LINK_RE.exec(text)) !== null) {
-    if (m[1]) push(m[1]);
+function resolveExistingRoots(roots: readonly string[]): string[] {
+  const resolved: string[] = [];
+  for (const rawRoot of roots) {
+    const trimmed = rawRoot?.trim();
+    if (!trimmed) continue;
+    try {
+      resolved.push(fs.realpathSync(path.resolve(trimmed)));
+    } catch {
+      // Skip nonexistent or unreadable roots.
+    }
   }
-  BARE_FILE_URI_RE.lastIndex = 0;
-  while ((m = BARE_FILE_URI_RE.exec(text)) !== null) {
-    if (m[0]) push(m[0]);
-  }
-  BARE_LOCAL_PATH_RE.lastIndex = 0;
-  while ((m = BARE_LOCAL_PATH_RE.exec(text)) !== null) {
-    if (m[0]) push(m[0]);
-  }
+  return resolved;
+}
 
-  return out;
+function claimUniqueFilename(base: string, ext: string, used: Set<string>): string {
+  let filename = `${base}${ext}`;
+  for (let suffix = 2; used.has(filename); suffix += 1) filename = `${base}_${suffix}${ext}`;
+  used.add(filename);
+  return filename;
 }
 
 function isStrictlyContainedInAnyRoot(resolvedTarget: string, resolvedRoots: readonly string[]): boolean {
@@ -545,16 +595,7 @@ export function collectOutboundDiscordImages(
   const maxBytes = Math.max(1024, options.maxBytes ?? MAX_DISCORD_IMAGE_BYTES);
   const homeDir = options.homeDir ?? os.homedir();
 
-  const resolvedRoots: string[] = [];
-  for (const rawRoot of options.allowedRoots) {
-    const trimmed = rawRoot?.trim();
-    if (!trimmed) continue;
-    try {
-      resolvedRoots.push(fs.realpathSync(path.resolve(trimmed)));
-    } catch {
-      // Skip nonexistent or unreadable roots.
-    }
-  }
+  const resolvedRoots = resolveExistingRoots(options.allowedRoots);
   if (resolvedRoots.length === 0) return [];
 
   const candidates = extractCandidateLocalImagePaths(options.text, homeDir);
@@ -581,14 +622,7 @@ export function collectOutboundDiscordImages(
       const magic = detectImageMagic(buf);
       if (!magic) continue;
 
-      const base = sanitizeFilenameBase(candidate);
-      let filename = `${base}${magic.ext}`;
-      let suffix = 2;
-      while (usedFilenames.has(filename)) {
-        filename = `${base}_${suffix}${magic.ext}`;
-        suffix += 1;
-      }
-      usedFilenames.add(filename);
+      const filename = claimUniqueFilename(sanitizeFilenameBase(candidate), magic.ext, usedFilenames);
       seenRealPaths.add(realTarget);
 
       attachments.push({
@@ -602,4 +636,99 @@ export function collectOutboundDiscordImages(
   }
 
   return attachments;
+}
+
+/** Detects a real STL (binary or ASCII) or 3MF model by content, not by extension. */
+export function detectPrintFileFormat(data: Uint8Array): { mime: string; ext: '.stl' | '.3mf' } | null {
+  const buf = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+  if (buf.length >= 4 && buf.readUInt32LE(0) === 0x04034b50) {
+    // Zip entry names are stored uncompressed.
+    return buf.includes('[Content_Types].xml') && buf.includes('3D/') && buf.includes('.model')
+      ? { mime: 'model/3mf', ext: '.3mf' }
+      : null;
+  }
+  const isBinaryStl = buf.length > 84 && buf.length === 84 + buf.readUInt32LE(80) * 50;
+  const isAsciiStl = /^\s*solid\b[^\n]*\n\s*facet\s+normal\s/.test(buf.toString('latin1', 0, 1024))
+    && /endsolid\b[^\n]*\s*$/.test(buf.toString('latin1', Math.max(0, buf.length - 1024)));
+  return isBinaryStl || isAsciiStl ? { mime: 'model/stl', ext: '.stl' } : null;
+}
+
+/**
+ * Collects validated 3D print files (`.stl`, `.3mf`) referenced in agent markdown output.
+ * Fail-closed like {@link collectOutboundDiscordImages}. Problems with files inside an
+ * allowed root are reported in `skipped`; paths outside are ignored without a trace.
+ */
+export function collectOutboundPrintFiles(
+  options: CollectOutboundPrintFilesOptions,
+): CollectOutboundPrintFilesResult {
+  const maxFiles = Math.max(1, options.maxFiles ?? MAX_DISCORD_PRINT_FILES_PER_REPLY);
+  const maxBytes = Math.max(1024, options.maxBytes ?? MAX_DISCORD_PRINT_FILE_BYTES);
+  const result: CollectOutboundPrintFilesResult = { attachments: [], skipped: [] };
+  const resolvedRoots = resolveExistingRoots(options.allowedRoots);
+  if (resolvedRoots.length === 0) return result;
+
+  const usedFilenames = new Set<string>();
+  const seenRealPaths = new Set<string>();
+  for (const candidate of extractCandidateLocalPrintFilePaths(options.text, options.homeDir)) {
+    try {
+      const lst = fs.lstatSync(candidate);
+      if (lst.isSymbolicLink() || !lst.isFile()) continue;
+      const realTarget = fs.realpathSync(candidate);
+      if (seenRealPaths.has(realTarget)) continue;
+      if (!isStrictlyContainedInAnyRoot(realTarget, resolvedRoots)) continue;
+      seenRealPaths.add(realTarget);
+
+      const ext = path.extname(realTarget).toLowerCase();
+      const base = sanitizeFilenameBase(candidate);
+      const skip = (reason: string): void => {
+        result.skipped.push({ filename: `${base}${ext}`, reason });
+      };
+      if (result.attachments.length >= maxFiles) {
+        skip(`quá ${maxFiles} file trong một câu trả lời`);
+        continue;
+      }
+      if (lst.size > maxBytes) {
+        skip(`${formatMiB(lst.size)}, vượt giới hạn ${formatMiB(maxBytes)} của Discord`);
+        continue;
+      }
+      const data = fs.readFileSync(realTarget);
+      const format = data.length <= maxBytes ? detectPrintFileFormat(data) : null;
+      if (!format || format.ext !== ext) {
+        skip(`nội dung không phải file ${ext} hợp lệ`);
+        continue;
+      }
+      result.attachments.push({
+        filename: claimUniqueFilename(base, ext, usedFilenames),
+        contentType: format.mime,
+        data,
+      });
+    } catch {
+      // Ignore missing, unreadable, or disallowed paths.
+    }
+  }
+  return result;
+}
+
+function formatMiB(bytes: number): string {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
+/** Groups files so that each Discord message stays within `maxBytes` in total. */
+export function batchOutboundAttachments(
+  files: readonly OutboundDiscordAttachment[],
+  maxBytes: number = MAX_DISCORD_PRINT_FILE_BYTES,
+): OutboundDiscordAttachment[][] {
+  const batches: OutboundDiscordAttachment[][] = [];
+  let batchBytes = 0;
+  for (const file of files) {
+    const current = batches.at(-1);
+    if (current && batchBytes + file.data.length <= maxBytes) {
+      current.push(file);
+      batchBytes += file.data.length;
+    } else {
+      batches.push([file]);
+      batchBytes = file.data.length;
+    }
+  }
+  return batches;
 }

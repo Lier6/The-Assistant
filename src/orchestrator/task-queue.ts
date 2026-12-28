@@ -12,7 +12,9 @@ import { resolveRelevantUsageBuckets, type AgyUsageEvaluation } from '../adapter
 import type { CoreCliAdapter, CoreMemorySearchHit, CoreRadarItem } from '../adapters/core-cli-adapter.ts';
 import {
   cleanupAttachmentDir,
+  batchOutboundAttachments,
   collectOutboundDiscordImages,
+  collectOutboundPrintFiles,
   downloadDiscordImageAttachments,
   formatImageAttachmentsPromptBlock,
   pruneStaleAttachmentDirs,
@@ -2170,6 +2172,38 @@ export class SingleFlightTaskQueue {
         this.onLog('warn', 'discord_reply_chunk_failed', `Failed to send reply chunk to ${channelId}: ${safeMsg}`);
         break;
       }
+    }
+    await this.sendPrintFilesToChannel(channelId, rawText, allowedRoots);
+  }
+
+  /** Send `.stl`/`.3mf` files named in a reply as separate messages, and say which ones could not be sent. */
+  private async sendPrintFilesToChannel(
+    channelId: string,
+    rawText: string,
+    allowedRoots: readonly string[],
+  ): Promise<void> {
+    if (!this.notifier?.sendMessageToChannel) return;
+    const { attachments, skipped } = collectOutboundPrintFiles({ text: rawText, allowedRoots });
+    const problems = skipped.map((s) => `\`${s.filename}\` (${s.reason})`);
+    for (const batch of batchOutboundAttachments(attachments)) {
+      const names = batch.map((f) => `\`${f.filename}\``).join(', ');
+      try {
+        await this.notifier.sendMessageToChannel(channelId, `📎 File in 3D: ${names}`, batch);
+      } catch (err) {
+        const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+        this.onLog('warn', 'discord_print_files_failed', `Failed to upload ${batch.length} print file(s) to ${channelId}: ${safeMsg}`);
+        problems.push(`${names} (Discord từ chối hoặc lỗi mạng)`);
+      }
+    }
+    if (problems.length === 0) return;
+    try {
+      await this.notifier.sendMessageToChannel(
+        channelId,
+        `⚠️ Không gửi được file in 3D: ${problems.join('; ')}`.slice(0, 1900),
+      );
+    } catch (err) {
+      const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+      this.onLog('warn', 'discord_print_files_failed', `Failed to report unsent print files to ${channelId}: ${safeMsg}`);
     }
   }
 
