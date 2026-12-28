@@ -1,7 +1,8 @@
 /** Sends failed CI runs and PR comments back to the Discord thread whose worktree produced the branch. */
 import crypto from 'node:crypto';
 import { redactSecrets } from '../policy/redact.ts';
-import type { AssistantStore, TaskQueueRecord, WorktreeRecord } from '../store/sqlite-store.ts';
+import type { AssistantStore, WorktreeRecord } from '../store/sqlite-store.ts';
+import type { EditRequest } from './edit-requests.ts';
 import { run } from './worktree-diff.ts';
 
 export interface GithubFeedback {
@@ -98,11 +99,10 @@ export function buildFeedbackPrompt(wt: WorktreeRecord, items: ReadonlyArray<Git
 
 export interface GithubFeedbackRouterDeps {
   store: AssistantStore;
-  /** Queues the edit in the worktree's thread; null when the worktree has no thread to answer in. */
-  enqueue: (wt: WorktreeRecord, prompt: string) => TaskQueueRecord | null;
-  send: (channelId: string, content: string) => Promise<void>;
+  /** Asks the worktree's thread to run the edit; null when it has no thread to answer in. */
+  submit: (wt: WorktreeRecord, request: EditRequest) => Promise<string | null>;
   fetchLog?: typeof fetchFailedLog;
-  /** Feedback comes in bursts (one event per line comment); everything within this window is one task. */
+  /** Feedback comes in bursts (one event per line comment); everything within this window is one request. */
   windowMs?: number;
   onLog?: (level: 'info' | 'warn' | 'error', eventType: string, message: string) => void;
 }
@@ -143,7 +143,7 @@ export class GithubFeedbackRouter {
     return `Queued for ${wt.branchName}.`;
   }
 
-  /** Saves what is still waiting as queued tasks, so a restart loses nothing. */
+  /** Hands over what is still waiting, so a restart loses nothing. */
   async stop(): Promise<void> {
     for (const id of [...this.pending.keys()]) this.flush(id, false);
     await Promise.all(this.flushing);
@@ -176,16 +176,14 @@ export class GithubFeedbackRouter {
       ? await Promise.all(items.map(async (i) =>
           (i.ciRunId ? { ...i, log: await fetchLog(i.repo, i.ciRunId, wt.worktreePath).catch(() => '') } : i)))
       : items;
-    const task = this.deps.enqueue(wt, buildFeedbackPrompt(wt, detailed));
-    if (!task) {
+    const sent = await this.deps.submit(wt, {
+      source: '📬 GitHub',
+      prompt: buildFeedbackPrompt(wt, detailed),
+      lines: items.map((i) => `${i.headline}${i.body ? `: ${i.body.slice(0, 250)}` : ''}${i.url ? ` <${i.url}>` : ''}`),
+      requestedBy: 'github-webhook',
+    });
+    if (sent === null) {
       this.deps.onLog?.('info', 'github_feedback_ignored', `Worktree ${wt.id} has no Discord thread.`);
-      return;
     }
-    if (!online || !wt.threadId) return;
-    const list = items.slice(0, 5).map((i) => `• ${i.headline}${i.url ? ` <${i.url}>` : ''}`);
-    if (items.length > 5) list.push(`• … và ${items.length - 5} mục khác`);
-    await this.deps.send(wt.threadId, redactSecrets(
-      [`📬 GitHub báo về \`${wt.branchName}\`, đã xếp hàng sửa (\`${task.id}\`):`, ...list].join('\n').slice(0, 1900),
-    ));
   }
 }

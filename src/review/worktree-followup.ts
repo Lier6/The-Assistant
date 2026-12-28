@@ -4,6 +4,7 @@ import type { AdapterRegistry } from '../adapters/registry.ts';
 import type { SingleFlightTaskQueue } from '../orchestrator/task-queue.ts';
 import { redactSecrets } from '../policy/redact.ts';
 import type { AssistantStore, TaskQueueRecord, WorktreeRecord } from '../store/sqlite-store.ts';
+import type { EditRequests } from './edit-requests.ts';
 import type { GithubTaskRequest, ReviewComment } from './review-server.ts';
 import { readWorktreeDiff } from './worktree-diff.ts';
 
@@ -63,19 +64,21 @@ export function enqueueWorktreeEdit(
   });
 }
 
-export function enqueueReviewComments(
-  store: AssistantStore,
-  queue: SingleFlightTaskQueue,
+export async function submitReviewComments(
+  requests: EditRequests,
   wt: WorktreeRecord,
   comments: readonly ReviewComment[],
-): string {
-  const prompt = [
-    `Sửa theo nhận xét review trên branch ${wt.branchName}:`,
-    ...comments.map((c) => `- ${c.file}:${c.line} — ${c.text}`),
-  ].join('\n');
-  const task = enqueueWorktreeEdit(store, queue, wt, prompt, 'review-web');
-  if (!task) return 'Only worktrees created from a Discord thread accept comments.';
-  return `Đã xếp hàng ${task.id} với ${comments.length} comment.`;
+): Promise<string> {
+  const reply = await requests.submit(wt, {
+    source: '📝 Trang review',
+    prompt: [
+      `Sửa theo nhận xét review trên branch ${wt.branchName}:`,
+      ...comments.map((c) => `- ${c.file}:${c.line} — ${c.text}`),
+    ].join('\n'),
+    lines: comments.map((c) => `\`${c.file}:${c.line}\` — ${c.text}`),
+    requestedBy: 'review-web',
+  });
+  return reply ?? 'Only worktrees created from a Discord thread accept comments.';
 }
 
 export function enqueueGithubTask(

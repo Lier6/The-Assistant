@@ -17,6 +17,8 @@ export interface FeatureConfig {
   review?: { host: string; port: number; baseUrl?: string; allowPublish: boolean };
   /** `followup`: failed CI and PR comments come back to the thread as an edit task. */
   github?: { secret: string; repos: Map<string, string>; label: string; followup: boolean };
+  /** Run review page and GitHub feedback at once instead of asking in the thread first. */
+  feedbackAutorun: boolean;
   cliSpecs: GenericCliSpec[];
   memoryMaintenanceHours: number;
   /** Longest wait for a quota reset before a task fails instead of resuming by itself (0 = off). */
@@ -92,6 +94,7 @@ export function loadFeatureConfig(env: Env): FeatureConfig {
           },
         }
       : {}),
+    feedbackAutorun: boolEnv(env, 'THE_ASSISTANT_FEEDBACK_AUTORUN'),
     cliSpecs: specFile ? loadGenericCliSpecs(path.resolve(specFile)) : [],
     memoryMaintenanceHours: intEnv(env, 'THE_ASSISTANT_MEMORY_MAINTENANCE_HOURS', 0, 0, 720),
     quotaResumeMaxHours: intEnv(env, 'THE_ASSISTANT_QUOTA_RESUME_MAX_HOURS', 6, 0, 168),

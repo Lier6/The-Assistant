@@ -37,12 +37,13 @@ import { TheAssistantOrchestrator } from './orchestrator.ts';
 import { HotRepoRadarScheduler, type RadarSchedulerConfig } from './radar-scheduler.ts';
 import { SingleFlightTaskQueue } from './task-queue.ts';
 import type { FeatureConfig } from './features.ts';
+import { EditRequests } from '../review/edit-requests.ts';
 import { GithubFeedbackRouter } from '../review/github-feedback.ts';
 import {
   createWorktreeFollowup,
   enqueueGithubTask,
-  enqueueReviewComments,
   enqueueWorktreeEdit,
+  submitReviewComments,
 } from '../review/worktree-followup.ts';
 import { ReviewServer } from '../review/review-server.ts';
 import { PreExecGate, setActivePreExecGate } from '../policy/preexec-gate.ts';
@@ -211,7 +212,8 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
     config: options.discordConfig,
     onHitlDecision: async (event) => orchestrator.handleHitlDecision(event),
     onProposalDecision: async (event) => taskQueue.handleProposalDecision(event),
-    onPanelAction: async (event) => taskQueue.handlePanelAction(event),
+    onPanelAction: async (event) =>
+      event.scope === 'feedback' ? editRequests.decide(event) : taskQueue.handlePanelAction(event),
     ...(options.discordConfig.slashCommandsEnabled
       ? { onSlashCommand: async (event) => taskQueue.handleSlashCommand(event) }
       : {}),
@@ -307,11 +309,18 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
     await gateway.sendMessageToChannel(channelId, { content, allowed_mentions: { parse: [] } });
   };
 
+  const editRequests: EditRequests = new EditRequests({
+    store,
+    enqueue: (wt, prompt, requestedBy) => enqueueWorktreeEdit(store, taskQueue, wt, prompt, requestedBy),
+    send: (channelId, payload) => gateway.sendMessageToChannel(channelId, payload),
+    autorun: features?.feedbackAutorun ?? false,
+    mentionUserIds: [...options.discordConfig.allowedUserIds],
+  });
+
   const githubFeedback = features?.github?.followup
     ? new GithubFeedbackRouter({
         store,
-        enqueue: (wt, prompt) => enqueueWorktreeEdit(store, taskQueue, wt, prompt, 'github-webhook'),
-        send: sendPlain,
+        submit: (wt, request) => editRequests.submit(wt, request),
         onLog: emitLog,
       })
     : undefined;
@@ -323,7 +332,7 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
         listSiblings: (wt) => store.listWorktrees({ status: 'active', limit: 100 }).filter(
           (other) => other.id !== wt.id && wt.threadId !== null && other.threadId === wt.threadId,
         ),
-        onComments: (wt, comments) => enqueueReviewComments(store, taskQueue, wt, comments),
+        onComments: (wt, comments) => submitReviewComments(editRequests, wt, comments),
         onPullRequest: (wt, prNumber) => store.updateWorktree(wt.id, { prNumber }),
         withPublishLock: (wt, publish) => taskQueue.withCheckoutLock(wt, publish),
         ...(features.github
@@ -515,7 +524,7 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
           await reviewServer?.stop();
           await preExecGate?.stop();
           await taskQueue.stop();
-          await githubFeedback?.stop(); // after the queue, so its tasks wait for the next start
+          await githubFeedback?.stop(); // after the queue, so nothing it hands over starts now
           if (preExecGate) setActivePreExecGate(null);
         } finally {
           store.close();

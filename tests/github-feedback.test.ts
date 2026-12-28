@@ -7,13 +7,15 @@ import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 
 import { CoreCliAdapter } from '../src/adapters/core-cli-adapter.ts';
+import { parsePanelCustomId } from '../src/discord/cards.ts';
 import { loadFeatureConfig } from '../src/orchestrator/features.ts';
 import { SingleFlightTaskQueue } from '../src/orchestrator/task-queue.ts';
 import { loadWorkdirPolicy } from '../src/policy/workdir.ts';
 import { GithubFeedbackRouter, parseGithubFeedback } from '../src/review/github-feedback.ts';
 import { ReviewServer } from '../src/review/review-server.ts';
 import { createPullRequest } from '../src/review/worktree-diff.ts';
-import { enqueueWorktreeEdit } from '../src/review/worktree-followup.ts';
+import { EditRequests } from '../src/review/edit-requests.ts';
+import { enqueueWorktreeEdit, submitReviewComments } from '../src/review/worktree-followup.ts';
 import { AssistantStore } from '../src/store/sqlite-store.ts';
 
 const repository = { full_name: 'O/R' };
@@ -33,7 +35,7 @@ const ci = (id: number, extra: Record<string, unknown> = {}) => ({
   },
 });
 
-function setup() {
+function setup(autorun = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ca-gh-'));
   const store = new AssistantStore({ dbPath: ':memory:' });
   const queue = new SingleFlightTaskQueue({
@@ -49,21 +51,29 @@ function setup() {
     projectId: project.id, threadId: 't1', taskQueueId: origin.id, repoWorkdir: root,
     worktreePath: path.join(root, 'wt'), branchName: 'cloud/x', baseSha: 'abc',
   });
-  const sent: Array<[string, string]> = [];
+  const sent: Array<[string, any]> = [];
+  const requests = new EditRequests({
+    store, autorun, mentionUserIds: ['123456789012345678'],
+    enqueue: (w, prompt, by) => enqueueWorktreeEdit(store, queue, w, prompt, by),
+    send: async (channel, card) => void sent.push([channel, card]),
+  });
+  /** Presses a button of the n-th card the way the gateway reports it. */
+  const press = (action: string, n = 0) => {
+    const id = sent[n][1].components[0].components.find((b: any) => b.custom_id.includes(`:${action}:`)).custom_id;
+    return requests.decide({ ...parsePanelCustomId(id)!, userId: 'u9', username: 'ann' });
+  };
   const router = new GithubFeedbackRouter({
-    store, windowMs: 30,
-    enqueue: (w, prompt) => enqueueWorktreeEdit(store, queue, w, prompt, 'github-webhook'),
-    send: async (channel, content) => void sent.push([channel, content]),
+    store, windowMs: 30, submit: (w, request) => requests.submit(w, request),
     onLog: (level, _type, message) => assert.notEqual(level, 'warn', message),
     fetchLog: async (repo, id) => `log of ${repo} ${id}`,
   });
-  const edits = () => store.listTasks(50).filter((t) => t.requestedBy === 'github-webhook');
+  const edits = () => store.listTasks(50).filter((t) => ['github-webhook', 'review-web', 'u9'].includes(t.requestedBy));
   const close = async () => {
     await router.stop();
     store.close();
     fs.rmSync(root, { recursive: true, force: true });
   };
-  return { store, wt, router, sent, edits, close };
+  return { store, wt, router, requests, press, sent, edits, close };
 }
 
 test('only failed CI and comments from people with push rights on this repo count', () => {
@@ -79,7 +89,7 @@ test('only failed CI and comments from people with push rights on this repo coun
   assert.equal(parseGithubFeedback('issue_comment', { action: 'created', repository, issue: { number: 3 }, comment: comment(1) }), null);
 });
 
-test('a burst of feedback becomes one edit task in the original thread', async () => {
+test('a burst of feedback becomes one card, and Run queues one edit in the original thread', async () => {
   const t = setup();
   try {
     const { router } = t;
@@ -95,6 +105,10 @@ test('a burst of feedback becomes one edit task in the original thread', async (
 
     const deadline = Date.now() + 5000;
     while (t.sent.length === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
+    assert.equal(t.edits().length, 0, 'nothing runs before the click');
+    assert.match(JSON.stringify(t.sent[0][1]), /3 phản hồi[\s\S]*please fix 2/);
+    assert.match((t.press('run').updatedCard as any).embeds[0].title, /đã xếp hàng/);
+    t.press('run'); // a second click changes nothing
     const [task, ...rest] = t.edits();
     assert.equal(rest.length, 0);
     assert.deepEqual([task.threadId, task.mode, task.isolationMode], ['t1', 'accept-edits', 'worktree']);
@@ -110,13 +124,42 @@ test('feedback still waiting at shutdown is saved; a removed worktree gets nothi
   try {
     t.router.handle('proj', 'workflow_run', ci(1));
     await t.router.stop();
-    assert.equal(t.edits().length, 1);
+    assert.equal(t.sent.length, 1);
     t.router.handle('proj', 'workflow_run', ci(2));
     t.store.updateWorktree(t.wt.id, { status: 'cleaned' });
     await t.router.stop();
-    assert.equal(t.edits().length, 1);
+    assert.equal(t.sent.length, 1);
+    assert.match(t.press('run').message!, /đã bị dọn/);
+    assert.equal(t.edits().length, 0);
   } finally {
     await t.close();
+  }
+});
+
+test('review page comments wait for a click; Skip drops them and autorun skips the question', async () => {
+  const comments = Array.from({ length: 8 }, (_, i) => ({ file: 'a.ts', line: String(i), text: `note ${i}` }));
+  const t = setup();
+  const auto = setup(true);
+  try {
+    assert.match(await submitReviewComments(t.requests, t.wt, comments), /Bấm "Chạy sửa"/);
+    const card = t.sent[0][1];
+    assert.equal(t.sent[0][0], 't1');
+    assert.match(card.content, /<@123456789012345678>/);
+    assert.match(card.embeds[0].description, /`a\.ts:5` — note 5\n• … và 2/);
+    const skipped = t.press('skip').updatedCard as any;
+    assert.deepEqual([skipped.components, skipped.content], [[], '']);
+    assert.match((t.press('run').updatedCard as any).embeds[0].title, /đã bỏ qua/);
+    assert.equal(t.edits().length, 0);
+
+    assert.match(await submitReviewComments(auto.requests, auto.wt, comments), /Đã xếp hàng task_/);
+    assert.equal(auto.edits().length, 1);
+    assert.deepEqual(auto.sent[0][1].components, []);
+    const orphan = { ...t.wt, threadId: null };
+    assert.match(await submitReviewComments(t.requests, orphan, comments), /Only worktrees/);
+    assert.equal(t.requests.decide({ action: 'run', target: 'er_none', userId: 'u9' }).accepted, false);
+  } finally {
+    await t.close();
+    await auto.close();
   }
 });
 
@@ -178,6 +221,7 @@ test('follow-up is opt-in and old databases gain the PR column', () => {
     THE_ASSISTANT_REVIEW_PORT: '8790', THE_ASSISTANT_GITHUB_SECRET: 's', THE_ASSISTANT_GITHUB_REPOS: 'o/r=Proj',
   };
   assert.equal(loadFeatureConfig(env).github!.followup, false);
+  assert.equal(loadFeatureConfig(env).feedbackAutorun, false);
   assert.equal(loadFeatureConfig({ ...env, THE_ASSISTANT_GITHUB_FOLLOWUP: 'true' }).github!.followup, true);
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ca-mig-'));

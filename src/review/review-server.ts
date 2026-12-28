@@ -36,7 +36,7 @@ export interface ReviewServerOptions {
   withPublishLock?: (wt: WorktreeRecord, publish: () => Promise<string>) => Promise<string>;
   getWorktree: (id: string) => WorktreeRecord | null;
   listSiblings: (wt: WorktreeRecord) => WorktreeRecord[];
-  onComments: (wt: WorktreeRecord, comments: ReviewComment[]) => string;
+  onComments: (wt: WorktreeRecord, comments: ReviewComment[]) => string | Promise<string>;
   /** The PR button opened or updated this pull request. */
   onPullRequest?: (wt: WorktreeRecord, prNumber: number) => void;
   github?: {
@@ -209,7 +209,7 @@ export class ReviewServer {
         }))
         .filter((c) => c.text);
       if (comments.length === 0) throw new Error('No comments to send.');
-      this.send(res, 200, { message: this.options.onComments(wt, comments) });
+      this.send(res, 200, { message: await this.options.onComments(wt, comments) });
       return;
     }
     if (!this.options.allowPublish) {
