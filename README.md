@@ -60,9 +60,11 @@ A bad token or missing intent stops the service (exit `78`).
 | Second read-only model review of the diff | off | `THE_ASSISTANT_AUTO_REVIEW=true` |
 | GitHub issue/PR intake (analysis only) | off | `THE_ASSISTANT_GITHUB_SECRET`, `_GITHUB_REPOS`, `_GITHUB_LABEL` |
 | Bring your own CLI | off | `THE_ASSISTANT_CLI_ADAPTERS=<JSON file>` |
+| Resume after a quota reset | **on**, waits up to 6 hours | `THE_ASSISTANT_QUOTA_RESUME_MAX_HOURS=0..168` (`0` = off) |
 | Scheduled memory maintenance | off | `THE_ASSISTANT_MEMORY_MAINTENANCE_HOURS` (needs an up-to-date `the-core`) |
 
 - **Worktrees & parallelism:** worktrees live in `<THE_ASSISTANT_WORKDIR>/.worktrees` (skipped if the workdir is inside a git checkout without `WORKTREE_ROOT` or has no commits). Shared threads/directories stay sequential; isolated worktree runs from `harness:all` (`discord:fanout`) and `workflow:decompose` (`discord:subtask`) run truly in parallel up to `THE_ASSISTANT_MAX_CONCURRENT_TASKS`.
+- **Out of quota:** when every model is exhausted, the task goes back to the queue and runs by itself after the reset (up to 3 times, also across bot restarts; press Stop to cancel). A `turbo` task that already started is not rerun, so changes are never repeated.
 - **Notifications & review:** the bot `@mention`s your allowlisted User ID when waiting (HITL, pre-run approval, `decompose`, or `grill`) and clears stale buttons on timeout/cancel. Merge/PR is refused while a task uses the same thread or repo; anyone holding a review link can read/comment; creating a PR needs `git push` + `gh`.
 
 <details>

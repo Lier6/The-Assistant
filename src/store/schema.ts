@@ -81,6 +81,8 @@ CREATE TABLE IF NOT EXISTS task_queue (
   requested_tier TEXT,
   preferred_model TEXT,
   split_strategy TEXT,
+  resume_after_ms INTEGER,
+  quota_resumes INTEGER,
   created_at TEXT NOT NULL,
   started_at TEXT,
   finished_at TEXT,

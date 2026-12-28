@@ -330,6 +330,7 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
       ? {
           maxConcurrentTasks: features.maxConcurrentTasks,
           turboRequiresWorktree: features.turboRequiresWorktree,
+          quotaResumeMaxWaitMs: features.quotaResumeMaxHours * 3_600_000,
         }
       : {}),
     ...(worktreeFollowup ? { onWorktreeResult: worktreeFollowup } : {}),

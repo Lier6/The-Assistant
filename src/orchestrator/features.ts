@@ -18,6 +18,8 @@ export interface FeatureConfig {
   github?: { secret: string; repos: Map<string, string>; label: string };
   cliSpecs: GenericCliSpec[];
   memoryMaintenanceHours: number;
+  /** Longest wait for a quota reset before a task fails instead of resuming by itself (0 = off). */
+  quotaResumeMaxHours: number;
 }
 
 type Env = Record<string, string | undefined>;
@@ -82,6 +84,7 @@ export function loadFeatureConfig(env: Env): FeatureConfig {
     ...(secret ? { github: { secret, repos, label: env.THE_ASSISTANT_GITHUB_LABEL?.trim() || 'assistant' } } : {}),
     cliSpecs: specFile ? loadGenericCliSpecs(path.resolve(specFile)) : [],
     memoryMaintenanceHours: intEnv(env, 'THE_ASSISTANT_MEMORY_MAINTENANCE_HOURS', 0, 0, 720),
+    quotaResumeMaxHours: intEnv(env, 'THE_ASSISTANT_QUOTA_RESUME_MAX_HOURS', 6, 0, 168),
   };
 }
 

@@ -357,6 +357,10 @@ export interface TaskQueueRecord {
   requestedTier: ProjectDefaultTier | null;
   preferredModel: string | null;
   splitStrategy: ProjectSplitStrategy | null;
+  /** Queued, but not runnable before this time (every model was out of quota). */
+  resumeAfterMs: number | null;
+  /** Times this task was parked for quota. */
+  quotaResumes: number;
   createdAt: string;
   startedAt: string | null;
   finishedAt: string | null;
@@ -598,6 +602,8 @@ interface TaskQueueRow {
   requested_tier?: ProjectDefaultTier | null;
   preferred_model?: string | null;
   split_strategy?: ProjectSplitStrategy | null;
+  resume_after_ms?: number | null;
+  quota_resumes?: number | null;
   created_at: string;
   started_at: string | null;
   finished_at: string | null;
@@ -805,6 +811,8 @@ function mapTask(row: TaskQueueRow): TaskQueueRecord {
     requestedTier: row.requested_tier ?? null,
     preferredModel: row.preferred_model ?? null,
     splitStrategy: row.split_strategy ?? null,
+    resumeAfterMs: row.resume_after_ms ?? null,
+    quotaResumes: row.quota_resumes ?? 0,
     createdAt: row.created_at,
     startedAt: row.started_at,
     finishedAt: row.finished_at,
@@ -1149,6 +1157,11 @@ export class AssistantStore {
     }
     if (!existing.has('per_harness_worktree')) {
       this.db.exec('ALTER TABLE task_queue ADD COLUMN per_harness_worktree INTEGER;');
+    }
+    for (const columnName of ['resume_after_ms', 'quota_resumes'] as const) {
+      if (!existing.has(columnName)) {
+        this.db.exec(`ALTER TABLE task_queue ADD COLUMN ${columnName} INTEGER;`);
+      }
     }
   }
 
@@ -1723,10 +1736,13 @@ export class AssistantStore {
     opts: {
       /** Upper bound of tasks in `running` state (default 1). */
       maxRunning?: number;
+      /** Clock for tasks parked until a quota reset (default: now). */
+      nowMs?: number;
       /** Called in queue order; return false to leave the task queued for now. */
       canClaim?: (task: TaskQueueRecord) => boolean;
     } = {},
   ): TaskQueueRecord | null {
+    const nowMs = Math.floor(opts.nowMs ?? Date.now());
     this.db.exec('BEGIN IMMEDIATE;');
     try {
       const running = this.db
@@ -1740,16 +1756,16 @@ export class AssistantStore {
       let candidate: TaskQueueRow | undefined;
       if (preferredTaskId) {
         candidate = this.db
-          .prepare("SELECT * FROM task_queue WHERE id = ? AND status = 'queued' LIMIT 1")
-          .get(preferredTaskId) as unknown as TaskQueueRow | undefined;
+          .prepare("SELECT * FROM task_queue WHERE id = ? AND status = 'queued' AND COALESCE(resume_after_ms, 0) <= ? LIMIT 1")
+          .get(preferredTaskId, nowMs) as unknown as TaskQueueRow | undefined;
       }
       if (candidate && opts.canClaim && !opts.canClaim(mapTask(candidate))) {
         candidate = undefined;
       }
       if (!candidate) {
         const queued = this.db
-          .prepare("SELECT * FROM task_queue WHERE status = 'queued' ORDER BY created_at ASC, rowid ASC LIMIT 100")
-          .all() as unknown as TaskQueueRow[];
+          .prepare("SELECT * FROM task_queue WHERE status = 'queued' AND COALESCE(resume_after_ms, 0) <= ? ORDER BY created_at ASC, rowid ASC LIMIT 100")
+          .all(nowMs) as unknown as TaskQueueRow[];
         candidate = queued.find((row) => !opts.canClaim || opts.canClaim(mapTask(row)));
       }
       if (!candidate) {
@@ -1761,7 +1777,7 @@ export class AssistantStore {
       const updated = this.db
         .prepare(
           `UPDATE task_queue
-           SET status = 'running', started_at = ?, updated_at = ?
+           SET status = 'running', started_at = ?, updated_at = ?, resume_after_ms = NULL
            WHERE id = ? AND status = 'queued'`,
         )
         .run(ts, ts, candidate.id);
@@ -1783,6 +1799,28 @@ export class AssistantStore {
       }
       throw err;
     }
+  }
+
+  /** Puts a running task back in the queue until `resumeAfterMs`; its next attempt gets a fresh run. */
+  parkTaskForQuota(taskId: string, resumeAfterMs: number, lastError: string): TaskQueueRecord | null {
+    const res = this.db
+      .prepare(
+        `UPDATE task_queue
+         SET status = 'queued', run_id = NULL, started_at = NULL, finished_at = NULL,
+             resume_after_ms = ?, quota_resumes = COALESCE(quota_resumes, 0) + 1,
+             last_error = ?, updated_at = ?
+         WHERE id = ? AND status = 'running'`,
+      )
+      .run(Math.floor(resumeAfterMs), redactSecrets(lastError), nowIso(), taskId);
+    return Number(res.changes) === 0 ? null : this.getTask(taskId);
+  }
+
+  /** Queued tasks parked for quota, soonest first. */
+  listQuotaParkedTasks(): TaskQueueRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM task_queue WHERE status = 'queued' AND resume_after_ms IS NOT NULL ORDER BY resume_after_ms ASC, rowid ASC")
+      .all() as unknown as TaskQueueRow[];
+    return rows.map(mapTask);
   }
 
   attachTaskRun(taskId: string, runId: string): void {

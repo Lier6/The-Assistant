@@ -133,6 +133,8 @@ import {
   type NaturalTaskOverrides,
   type NaturalWorkflow,
 } from './nl-intent.ts';
+import { AdapterError } from '../adapters/types.ts';
+import { MAX_QUOTA_RESUMES, planQuotaResume } from './quota-resume.ts';
 import { buildTaskLock, locksConflict, type TaskLock } from './task-locks.ts';
 import {
   GRILL_PROMPT_PREFIX,
@@ -241,6 +243,8 @@ export interface SingleFlightTaskQueueOptions {
   nowFn?: () => number;
   /** Tasks allowed to run at once when their locks do not collide (default 1). */
   maxConcurrentTasks?: number;
+  /** Longest wait for a quota reset before a task fails instead of resuming by itself (0 = off, default). */
+  quotaResumeMaxWaitMs?: number;
   /** Run turbo tasks in a worktree whenever their workdir is a git repository. */
   turboRequiresWorktree?: boolean | 'auto';
   /** Called after a successful worktree run that left changes (auto-review, review link). */
@@ -285,6 +289,8 @@ interface ActiveTaskState {
 }
 
 const DEFAULT_PROGRESS_EDIT_THROTTLE_MS = 1_500;
+/** setTimeout fires at once above this. */
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 const RADAR_RESEARCH_TASK_SOURCES = new Set(['hot-repo-radar', 'hot_repo_compare', 'hot_repo_chat']);
 
 function deriveTaskTitle(rawText: string, maxLen = 80): string {
@@ -325,6 +331,9 @@ export class SingleFlightTaskQueue {
   private readonly activeTasks = new Map<string, ActiveTaskState>();
   private readonly taskLocks = new Map<string, TaskLock>();
   private readonly maxConcurrentTasks: number;
+  private readonly quotaResumeMaxWaitMs: number;
+  private quotaWakeTimer: ReturnType<typeof setTimeout> | null = null;
+  private kickPending = false;
   private readonly turboRequiresWorktree: boolean | 'auto';
   private readonly onWorktreeResult?: SingleFlightTaskQueueOptions['onWorktreeResult'];
   private readonly notifyUserIds: readonly string[];
@@ -372,6 +381,7 @@ export class SingleFlightTaskQueue {
     this.onLog = options.onLog ?? (() => {});
     const slots = options.maxConcurrentTasks ?? 1;
     this.turboRequiresWorktree = options.turboRequiresWorktree ?? false;
+    this.quotaResumeMaxWaitMs = Math.max(0, options.quotaResumeMaxWaitMs ?? 0);
     this.onWorktreeResult = options.onWorktreeResult;
     this.maxConcurrentTasks = Number.isInteger(slots) && slots >= 1 ? Math.min(slots, 8) : 1;
   }
@@ -411,6 +421,8 @@ export class SingleFlightTaskQueue {
 
   async stop(): Promise<void> {
     this.started = false;
+    if (this.quotaWakeTimer) clearTimeout(this.quotaWakeTimer);
+    this.quotaWakeTimer = null;
     this.pendingFollowups.clear();
     for (const active of this.activeTasks.values()) {
       if (active.editTimer) {
@@ -546,7 +558,8 @@ export class SingleFlightTaskQueue {
   kick(): void {
     if (!this.started) return;
     if (this.draining) {
-      this.wakeDispatcher?.();
+      if (this.wakeDispatcher) this.wakeDispatcher();
+      else this.kickPending = true;
       return;
     }
     if (this.store.getDaemonPaused()) return;
@@ -554,14 +567,13 @@ export class SingleFlightTaskQueue {
 
     this.draining = this.drainLoop().finally(() => {
       this.draining = null;
-      if (
-        this.started
-        && !this.store.getDaemonPaused()
-        && this.store.listPendingHitl().length === 0
-        && this.store.listQueuedTasks(1).length > 0
-      ) {
+      // Only a kick that arrived meanwhile warrants another pass: a task still queued here is
+      // waiting for a lock or a quota reset, and looping on it would starve the event loop.
+      if (this.kickPending) {
+        this.kickPending = false;
         this.kick();
       }
+      this.scheduleQuotaWake();
     });
   }
 
@@ -723,13 +735,72 @@ export class SingleFlightTaskQueue {
     active.editInFlight = editPromise;
   }
 
-  private async finalizeProgressCard(
+  /** Wakes the dispatcher when the next quota-parked task becomes runnable. */
+  private scheduleQuotaWake(): void {
+    if (this.quotaWakeTimer) clearTimeout(this.quotaWakeTimer);
+    this.quotaWakeTimer = null;
+    if (!this.started) return;
+    const now = this.nowFn();
+    // Tasks already due wait for a slot, a lock or a paused queue; those kick the dispatcher themselves.
+    const next = this.store.listQuotaParkedTasks().find((task) => task.resumeAfterMs! > now);
+    if (!next) return;
+    this.quotaWakeTimer = setTimeout(() => {
+      this.quotaWakeTimer = null;
+      this.kick();
+      this.scheduleQuotaWake();
+    }, Math.min(next.resumeAfterMs! - now, MAX_TIMER_DELAY_MS));
+    this.quotaWakeTimer.unref?.();
+  }
+
+  /** Re-queues a task that ran out of quota until the reset; false when it should fail as usual. */
+  private async parkForQuota(
+    task: TaskQueueRecord,
     active: ActiveTaskState,
-    status: 'completed' | 'waiting_hitl' | 'failed' | 'cancelled',
-    summary: string,
-    actor?: string,
-    worktree?: WorktreeCardSummary,
-  ): Promise<void> {
+    harness: ProjectHarness,
+    editsMayHaveRun: boolean,
+    error: string,
+    followup: PendingFollowupTarget | undefined,
+  ): Promise<boolean> {
+    const nowMs = this.nowFn();
+    const resumeAtMs = planQuotaResume({
+      maxWaitMs: this.quotaResumeMaxWaitMs,
+      nowMs,
+      previousResumes: task.quotaResumes,
+      harness,
+      editsMayHaveRun,
+      cooldowns: this.store.getActiveCooldownGroups(nowMs),
+    });
+    if (resumeAtMs === null) return false;
+    await this.settleProgressEdits(active);
+    if (active.controller.signal.aborted) return false; // Stop pressed meanwhile.
+    const parked = this.store.parkTaskForQuota(task.id, resumeAtMs, error);
+    if (!parked) return false;
+    this.store.updateKanbanTaskStatusByQueueId(task.id, 'todo');
+    const at = Math.floor(resumeAtMs / 1000);
+    const detail = `⏳ Hết quota. Tự chạy lại <t:${at}:R> (<t:${at}:t>), lần ${parked.quotaResumes}/${MAX_QUOTA_RESUMES}. Bấm Stop nếu không cần nữa.`;
+    this.onLog('warn', 'task_parked_quota', `Task ${task.id} waits for a quota reset until ${new Date(resumeAtMs).toISOString()}.`);
+    this.scheduleQuotaWake();
+    const targetChannelId = active.threadId ?? active.channelId;
+    try {
+      if (targetChannelId && active.progressMessageId && this.notifier?.editChannelMessage) {
+        await this.notifier.editChannelMessage(targetChannelId, active.progressMessageId, buildTaskProgressCardPayload({
+          taskId: active.taskId,
+          title: active.title,
+          status: 'queued',
+          detail,
+          threadId: active.threadId,
+          ...(active.modeLabel ? { modeLabel: active.modeLabel } : {}),
+        }));
+      }
+      await this.notifyResult(followup, task.threadId, `Task \`${task.id}\`: ${detail}`);
+    } catch (err) {
+      const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+      this.onLog('warn', 'task_parked_notify_failed', `Could not announce parked task ${task.id}: ${safeMsg}`);
+    }
+    return true;
+  }
+
+  private async settleProgressEdits(active: ActiveTaskState): Promise<void> {
     active.finalized = true;
     active.pendingDetail = null;
     if (active.editTimer) {
@@ -743,6 +814,16 @@ export class SingleFlightTaskQueue {
         // Ignore in-flight edit failures during finalization.
       }
     }
+  }
+
+  private async finalizeProgressCard(
+    active: ActiveTaskState,
+    status: 'completed' | 'waiting_hitl' | 'failed' | 'cancelled',
+    summary: string,
+    actor?: string,
+    worktree?: WorktreeCardSummary,
+  ): Promise<void> {
+    await this.settleProgressEdits(active);
     const targetChannelId = active.threadId ?? active.channelId;
     if (!targetChannelId || !active.progressMessageId || !this.notifier?.editChannelMessage) {
       return;
@@ -1896,6 +1977,7 @@ export class SingleFlightTaskQueue {
     const pendingHitl = this.store.listPendingHitl();
     const pendingProposals = this.store.listProposals({ status: 'pending', limit: 200 });
     const cooldowns = this.store.getActiveCooldownGroups();
+    const parked = this.store.listQuotaParkedTasks();
 
     const cooldownText = cooldowns.length === 0
       ? 'none'
@@ -1915,6 +1997,9 @@ export class SingleFlightTaskQueue {
         ? [`Running in parallel (${this.activeTasks.size}/${this.maxConcurrentTasks}): ${[...this.activeTasks.keys()].map((id) => `\`${id}\``).join(', ')}`]
         : []),
       `Queued tasks: ${counts.queued} (waiting_hitl=${counts.waiting_hitl}, completed=${counts.completed}, failed=${counts.failed}, cancelled=${counts.cancelled})`,
+      ...(parked.length > 0
+        ? [`Waiting for quota reset: ${parked.slice(0, 5).map((t) => `\`${t.id}\` <t:${Math.floor(t.resumeAfterMs! / 1000)}:R>`).join(', ')}${parked.length > 5 ? ` (+${parked.length - 5})` : ''}`]
+        : []),
       `Open HITL cards: ${pendingHitl.length}`,
       proposalLine,
       `Active cooldowns: ${cooldownText}`,
@@ -4538,6 +4623,7 @@ export class SingleFlightTaskQueue {
     const preferredId = this.preferredNextTaskId ?? undefined;
     const task = this.store.claimNextQueuedTask(preferredId, {
       maxRunning: this.maxConcurrentTasks,
+      nowMs: this.nowFn(),
       canClaim: (candidate) => {
         // A re-queued task stays put until its previous run has fully unwound.
         if (this.taskLocks.has(candidate.id)) return false;
@@ -4714,6 +4800,7 @@ export class SingleFlightTaskQueue {
       }
 
       let requeuedInLoop = false;
+      let editStepStarted = false;
       try {
         const attachmentDir = this.taskAttachmentDirs.get(task.id);
         let effectiveIsolation: IsolationMode =
@@ -4914,6 +5001,7 @@ export class SingleFlightTaskQueue {
           onRunCreated: (runId) => {
             this.store.attachTaskRun(task.id, runId);
             active.runId = runId;
+            editStepStarted = effectiveAllowEditsForTask;
             this.reportTaskProgress(task.id, `Executing run \`${runId}\` (${task.mode})...`);
           },
           onRouteResolved: ({ routeDecision, workerName }) => {
@@ -5716,6 +5804,11 @@ export class SingleFlightTaskQueue {
             await this.postHotRepoCompareFallback(task, targetChannelId, reason);
           }
           await this.notifyResult(followup, task.threadId, `Task \`${task.id}\` **cancelled**: ${reason}`);
+        } else if (
+          this.store.getActiveCooldownGroups(this.nowFn()).some((c) => c.groupId === result?.routeDecision.groupId)
+          && await this.parkForQuota(task, active, effectiveHarness, editStepStarted, outcome.error, followup)
+        ) {
+          requeuedInLoop = true;
         } else {
           this.store.updateTaskStatus(task.id, 'failed', { lastError: outcome.error });
           this.store.updateKanbanTaskStatusByQueueId(task.id, 'blocked');
@@ -5739,6 +5832,12 @@ export class SingleFlightTaskQueue {
             await this.postHotRepoCompareFallback(task, targetChannelId, reason);
           }
           await this.notifyResult(followup, task.threadId, `Task \`${task.id}\` **cancelled**: ${reason}`);
+        } else if (
+          err instanceof AdapterError
+          && err.code === 'QUOTA_EXHAUSTED'
+          && await this.parkForQuota(task, active, effectiveHarness, editStepStarted, err.message, followup)
+        ) {
+          requeuedInLoop = true;
         } else {
           const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
           this.store.updateTaskStatus(task.id, 'failed', { lastError: safeMsg });
