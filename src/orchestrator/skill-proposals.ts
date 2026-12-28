@@ -1,0 +1,906 @@
+/** Skill candidates proposed from lessons: staging, forum cards, AI review and the approve/merge/reject decisions. */
+import type { CoreCliAdapter } from '../adapters/core-cli-adapter.ts';
+import {
+  buildProposalResolvedCardUpdate,
+  buildSkillProposalCardPayload,
+  truncate,
+  type DiscordMessagePayload,
+} from '../discord/cards.ts';
+import type { ProposalDecisionOutcome } from '../discord/gateway.ts';
+import {
+  assessStaticSkillImpact,
+  buildProjectMergePlanPrompt,
+  buildSkillImpactReviewPrompt,
+  discoverDynamicSkills,
+  installApprovedSkill,
+  parseSkillImpactReviewOutput,
+  validateSkillCandidatePayload,
+  type AiSkillImpactReview,
+  type StaticSkillImpactReport,
+} from '../context/index.ts';
+import { redactSecrets } from '../policy/redact.ts';
+import { resolveContainedWorkdir, type WorkdirPolicy } from '../policy/workdir.ts';
+import type { AssistantStore, ProjectRecord, ProposalRecord } from '../store/sqlite-store.ts';
+import type { TaskExecutionEngine } from './execution-engine.ts';
+import type { QueueNotifier, SingleFlightTaskQueueOptions } from './task-queue.ts';
+
+export interface SkillProposalsDeps {
+  store: AssistantStore;
+  engine: TaskExecutionEngine;
+  workdirPolicy: WorkdirPolicy;
+  notifier?: QueueNotifier;
+  coreAdapter?: CoreCliAdapter;
+  contextOptions?: SingleFlightTaskQueueOptions['contextOptions'];
+  defaultChannelId?: string;
+  guildId?: string;
+  nowFn: () => number;
+  onLog: NonNullable<SingleFlightTaskQueueOptions['onLog']>;
+  kick: () => void;
+  trackBackgroundLearning: (fn: () => Promise<void>) => Promise<void>;
+}
+
+export class SkillProposals {
+  private readonly deps: SkillProposalsDeps;
+  readonly reviewInFlight = new Map<string, Promise<void>>();
+  private autoProposeInFlight: Promise<void> | null = null;
+  private skillForumResolveInFlight: Promise<string | null> | null = null;
+  private resolvedSkillForumId: string | null = null;
+
+  constructor(deps: SkillProposalsDeps) {
+    this.deps = deps;
+  }
+
+  buildSkillProposalCardFromRecord(prop: ProposalRecord): DiscordMessagePayload {
+    const payload = (prop.payload && typeof prop.payload === 'object' ? prop.payload : {}) as {
+      slug?: unknown;
+      description?: unknown;
+      topicTag?: unknown;
+      tags?: unknown;
+      sourceLessonIds?: unknown;
+      checklist?: { passed?: unknown; issues?: unknown };
+      skillMarkdown?: unknown;
+      staticImpact?: StaticSkillImpactReport | null;
+      aiReview?: AiSkillImpactReview | null;
+      reviewState?: 'idle' | 'running' | 'done' | 'error';
+      reviewError?: unknown;
+    };
+    const slug = typeof payload.slug === 'string' && payload.slug.trim() ? payload.slug.trim() : prop.title;
+    const description = typeof payload.description === 'string' ? payload.description : '';
+    const topicTag = typeof payload.topicTag === 'string' ? payload.topicTag : undefined;
+    const tags = Array.isArray(payload.tags) ? payload.tags.filter((t): t is string => typeof t === 'string') : [];
+    const sourceLessonIds = Array.isArray(payload.sourceLessonIds)
+      ? payload.sourceLessonIds.filter((id): id is string => typeof id === 'string')
+      : [];
+    const checklistPassed = Boolean(payload.checklist?.passed);
+    const checklistIssues = Array.isArray(payload.checklist?.issues)
+      ? payload.checklist.issues.filter((i): i is string => typeof i === 'string')
+      : [];
+    const previewMarkdown = typeof payload.skillMarkdown === 'string' ? payload.skillMarkdown : '';
+    const reviewError = typeof payload.reviewError === 'string' ? payload.reviewError : undefined;
+
+    return buildSkillProposalCardPayload({
+      proposalId: prop.id,
+      slug,
+      description,
+      topicTag,
+      tags,
+      sourceLessonIds,
+      checklistPassed,
+      checklistIssues,
+      previewMarkdown,
+      staticImpact: payload.staticImpact ?? null,
+      aiReview: payload.aiReview ?? null,
+      reviewState: payload.reviewState ?? (payload.aiReview ? 'done' : 'idle'),
+      ...(reviewError ? { reviewError } : {}),
+    });
+  }
+
+  triggerSkillProposalReview(
+    prop: ProposalRecord,
+    channelId: string,
+    messageId?: string,
+  ): ProposalDecisionOutcome {
+    const payload = (prop.payload && typeof prop.payload === 'object' ? prop.payload : {}) as Record<string, unknown>;
+    const slug = typeof payload.slug === 'string' && payload.slug.trim() ? payload.slug.trim() : prop.title;
+    if (this.reviewInFlight.has(prop.id)) {
+      return {
+        accepted: false,
+        title: slug,
+        reason: 'Đề xuất này đang được Antigravity thẩm định, vui lòng chờ trong giây lát.',
+      };
+    }
+
+    const updatedPayload = {
+      ...payload,
+      reviewState: 'running',
+      reviewError: undefined,
+    };
+    const updatedProp = this.deps.store.updateProposalPayload(prop.id, updatedPayload);
+    if (!updatedProp) {
+      return {
+        accepted: false,
+        title: slug,
+        reason: `Đề xuất "${prop.id}" không còn ở trạng thái chờ duyệt.`,
+      };
+    }
+
+    const promise = this.runSkillProposalAiReview(prop.id, channelId, messageId)
+      .then(() => undefined)
+      .finally(() => {
+        this.reviewInFlight.delete(prop.id);
+      });
+    this.reviewInFlight.set(prop.id, promise);
+
+    return {
+      accepted: true,
+      decision: 'reviewing',
+      title: slug,
+      reason: 'Đang nhờ Antigravity thẩm định ảnh hưởng bằng tiếng Việt...',
+      updatedCard: this.buildSkillProposalCardFromRecord(updatedProp),
+    };
+  }
+
+  async runSkillProposalAiReview(
+    proposalId: string,
+    channelId?: string,
+    messageId?: string,
+  ): Promise<{ ok: true; slug: string; aiReview: AiSkillImpactReview } | { ok: false; error: string }> {
+    const prop = this.deps.store.getProposal(proposalId);
+    if (!prop || prop.status !== 'pending') {
+      return { ok: false, error: 'Đề xuất không còn ở trạng thái chờ duyệt.' };
+    }
+    const payload = (prop.payload && typeof prop.payload === 'object' ? prop.payload : {}) as Record<string, unknown>;
+    const slug = typeof payload.slug === 'string' && payload.slug.trim() ? payload.slug.trim() : prop.title;
+    const description = typeof payload.description === 'string' ? payload.description : '';
+    const tags = Array.isArray(payload.tags) ? payload.tags.filter((t): t is string => typeof t === 'string') : [];
+    const sourceLessonIds = Array.isArray(payload.sourceLessonIds)
+      ? payload.sourceLessonIds.filter((id): id is string => typeof id === 'string')
+      : [];
+    const skillMarkdown = typeof payload.skillMarkdown === 'string' ? payload.skillMarkdown : '';
+    const boundProjects = this.deps.store.listProjects(50).map((p) => ({
+      id: p.id,
+      name: p.name,
+      workdir: p.workdir,
+      discordChannelId: p.discordChannelId,
+    }));
+    const existingSkills = discoverDynamicSkills({
+      extraRoots: this.deps.contextOptions?.extraSkillRoots,
+      dynamicSkillsDir: this.deps.contextOptions?.dynamicSkillsDir,
+      geminiConfigDir: this.deps.contextOptions?.geminiConfigDir,
+    });
+    const staticImpact = (payload.staticImpact as StaticSkillImpactReport | undefined)
+      ?? assessStaticSkillImpact({
+        slug,
+        description,
+        topicTag: typeof payload.topicTag === 'string' ? payload.topicTag : undefined,
+        tags,
+        skillMarkdown,
+        existingSkills,
+        projects: boundProjects,
+      });
+
+    const editTargetChannel = channelId ?? prop.discordChannelId ?? undefined;
+    const editTargetMessage = messageId ?? prop.discordMessageId ?? undefined;
+
+    try {
+      const prompt = buildSkillImpactReviewPrompt({
+        slug,
+        description,
+        tags,
+        sourceLessonIds,
+        skillMarkdown,
+        staticImpact,
+        projects: boundProjects,
+      });
+
+      const execRes = await this.deps.engine.executeTask({
+        prompt,
+        workdir: this.deps.workdirPolicy.defaultWorkdir ?? undefined,
+        mode: 'plan',
+        allowEdits: false,
+        isolation: 'none',
+        tier: 'low',
+        disableSlashCommands: true,
+        conversational: true,
+        allowPlainTextChatFallback: true,
+      });
+
+      const step = execRes.stepOutcome;
+      if (!step || step.outcome === 'step_failed' || step.outcome === 'cancelled') {
+        const errText = step?.outcome === 'step_failed'
+          ? step.error
+          : step?.outcome === 'cancelled'
+            ? step.reason
+            : 'Không có kết quả từ engine thẩm định.';
+        throw new Error(errText);
+      }
+
+      const rawOutput = (step.reply ?? step.summary ?? '').trim();
+      if (!rawOutput) {
+        throw new Error('Antigravity trả về nội dung thẩm định trống.');
+      }
+
+      const aiReview = parseSkillImpactReviewOutput(rawOutput, slug, staticImpact.recommendation);
+      const latest = this.deps.store.getProposal(proposalId);
+      if (latest && latest.status === 'pending') {
+        const latestPayload = (latest.payload && typeof latest.payload === 'object' ? latest.payload : {}) as Record<string, unknown>;
+        const saved = this.deps.store.updateProposalPayload(proposalId, {
+          ...latestPayload,
+          staticImpact,
+          aiReview,
+          reviewState: 'done',
+          reviewError: undefined,
+        });
+        if (saved && editTargetChannel && editTargetMessage && this.deps.notifier?.editChannelMessage) {
+          await this.deps.notifier.editChannelMessage(
+            editTargetChannel,
+            editTargetMessage,
+            this.buildSkillProposalCardFromRecord(saved),
+          );
+        }
+      }
+
+      this.deps.onLog('info', 'skill_proposal_reviewed', `Reviewed ${slug} (${proposalId}) -> ${aiReview.recommendation}.`);
+      return { ok: true, slug, aiReview };
+    } catch (err) {
+      const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+      this.deps.onLog('warn', 'skill_proposal_review_failed', `Failed reviewing ${slug} (${proposalId}): ${safeMsg}`);
+      const latest = this.deps.store.getProposal(proposalId);
+      if (latest && latest.status === 'pending') {
+        const latestPayload = (latest.payload && typeof latest.payload === 'object' ? latest.payload : {}) as Record<string, unknown>;
+        const saved = this.deps.store.updateProposalPayload(proposalId, {
+          ...latestPayload,
+          staticImpact,
+          reviewState: 'error',
+          reviewError: safeMsg,
+        });
+        if (saved && editTargetChannel && editTargetMessage && this.deps.notifier?.editChannelMessage) {
+          try {
+            await this.deps.notifier.editChannelMessage(
+              editTargetChannel,
+              editTargetMessage,
+              this.buildSkillProposalCardFromRecord(saved),
+            );
+          } catch {
+            // Best-effort card update on error.
+          }
+        }
+      }
+      return { ok: false, error: safeMsg };
+    }
+  }
+
+  findSkillProposalByIdOrSlug(idOrSlug: string): ProposalRecord | null {
+    const trimmed = idOrSlug.trim();
+    if (!trimmed) return null;
+    const direct = this.deps.store.getProposal(trimmed);
+    if (direct && direct.kind === 'skill_candidate') {
+      return direct;
+    }
+    return this.deps.store.findPendingProposalBySlug('skill_candidate', trimmed);
+  }
+
+  async approveSkillProposal(
+    prop: ProposalRecord,
+    userId: string,
+  ): Promise<ProposalDecisionOutcome> {
+    if (prop.status !== 'pending') {
+      return { accepted: false, reason: `Đề xuất "${prop.id}" đã được xử lý ("${prop.status}").` };
+    }
+    const payload = prop.payload as {
+      slug?: unknown;
+      skillMarkdown?: unknown;
+    } | null;
+    const slug = typeof payload?.slug === 'string' && payload.slug.trim() ? payload.slug.trim() : prop.title;
+    const skillMarkdown = typeof payload?.skillMarkdown === 'string' ? payload.skillMarkdown : '';
+
+    // Fail-closed: validate and install to skills directory BEFORE marking proposal approved.
+    let installed: { filePath: string; overwritten: boolean; charCount: number };
+    try {
+      validateSkillCandidatePayload(slug, skillMarkdown);
+      installed = installApprovedSkill({
+        slug,
+        content: skillMarkdown,
+        skillsDir: this.deps.contextOptions?.dynamicSkillsDir,
+      });
+    } catch (err) {
+      const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+      this.deps.onLog('warn', 'skill_proposal_install_failed', `Failed installing skill ${slug} (${prop.id}): ${safeMsg}`);
+      return {
+        accepted: false,
+        title: slug,
+        reason: safeMsg,
+      };
+    }
+
+    let coreSyncNote = '';
+    if (this.deps.coreAdapter) {
+      try {
+        const res = await this.deps.coreAdapter.approveSkillCandidate({
+          slug,
+          by: `discord:${userId}`,
+          installedPath: installed.filePath,
+        });
+        const promotedCount = res.promotedLessonIds?.length ?? 0;
+        coreSyncNote = `Đã nâng cấp ${promotedCount} bài học trong core.`;
+      } catch (err) {
+        const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+        this.deps.onLog('warn', 'skill_proposal_core_sync_failed', `Installed ${slug} but core approve failed: ${safeMsg}`);
+        coreSyncNote = `Đã cài local; cảnh báo đồng bộ core: ${safeMsg}`;
+      }
+    }
+
+    const resolvedNote = [
+      `Đã cài vào \`${installed.filePath}\` (${installed.charCount} ký tự${installed.overwritten ? ', cập nhật' : ''}).`,
+      coreSyncNote,
+    ]
+      .filter(Boolean)
+      .join(' ');
+
+    this.deps.store.resolveProposal(prop.id, 'approved', `discord:${userId}`, resolvedNote);
+    this.deps.onLog('info', 'skill_proposal_approved', `Approved & installed skill ${slug} (${prop.id}) by ${userId}.`);
+
+    return {
+      accepted: true,
+      decision: 'approved',
+      title: slug,
+      reason: resolvedNote,
+      updatedCard: buildProposalResolvedCardUpdate({
+        proposalId: prop.id,
+        title: slug,
+        decision: 'approved',
+        decidedBy: userId,
+        note: resolvedNote,
+      }),
+    };
+  }
+
+  async approvePartialSkillProposal(
+    prop: ProposalRecord,
+    userId: string,
+  ): Promise<ProposalDecisionOutcome> {
+    if (prop.status !== 'pending') {
+      return { accepted: false, reason: `Đề xuất "${prop.id}" đã được xử lý ("${prop.status}").` };
+    }
+    const payload = prop.payload as {
+      slug?: unknown;
+      aiReview?: AiSkillImpactReview | null;
+    } | null;
+    const slug = typeof payload?.slug === 'string' && payload.slug.trim() ? payload.slug.trim() : prop.title;
+    const partialMarkdown = payload?.aiReview?.partialSkillMarkdown ?? '';
+    if (!partialMarkdown.trim()) {
+      return {
+        accepted: false,
+        title: slug,
+        reason: 'Chưa có bản rút gọn — hãy bấm "Thẩm định" trước để Antigravity lọc bỏ chi tiết đặc thù.',
+      };
+    }
+
+    let installed: { filePath: string; overwritten: boolean; charCount: number };
+    try {
+      validateSkillCandidatePayload(slug, partialMarkdown);
+      installed = installApprovedSkill({
+        slug,
+        content: partialMarkdown,
+        skillsDir: this.deps.contextOptions?.dynamicSkillsDir,
+      });
+    } catch (err) {
+      const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+      this.deps.onLog('warn', 'skill_proposal_partial_install_failed', `Failed installing partial skill ${slug} (${prop.id}): ${safeMsg}`);
+      return {
+        accepted: false,
+        title: slug,
+        reason: safeMsg,
+      };
+    }
+
+    let coreSyncNote = '';
+    if (this.deps.coreAdapter) {
+      try {
+        const res = await this.deps.coreAdapter.approveSkillCandidate({
+          slug,
+          by: `discord:${userId}`,
+          installedPath: installed.filePath,
+          note: 'Cài 1 phần (bản rút gọn tiếng Việt) sau thẩm định.',
+        });
+        const promotedCount = res.promotedLessonIds?.length ?? 0;
+        coreSyncNote = `Đã nâng cấp ${promotedCount} bài học trong core.`;
+      } catch (err) {
+        const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+        this.deps.onLog('warn', 'skill_proposal_core_sync_failed', `Installed partial ${slug} but core approve failed: ${safeMsg}`);
+        coreSyncNote = `Đã cài local; cảnh báo đồng bộ core: ${safeMsg}`;
+      }
+    }
+
+    const resolvedNote = [
+      `Đã cài bản rút gọn (1 phần) vào \`${installed.filePath}\` (${installed.charCount} ký tự${installed.overwritten ? ', cập nhật' : ''}).`,
+      coreSyncNote,
+    ]
+      .filter(Boolean)
+      .join(' ');
+
+    this.deps.store.resolveProposal(prop.id, 'approved', `discord:${userId}`, resolvedNote);
+    this.deps.onLog('info', 'skill_proposal_partial_approved', `Approved & installed partial skill ${slug} (${prop.id}) by ${userId}.`);
+
+    return {
+      accepted: true,
+      decision: 'partial_approved',
+      title: slug,
+      reason: resolvedNote,
+      updatedCard: buildProposalResolvedCardUpdate({
+        proposalId: prop.id,
+        title: slug,
+        decision: 'partial_approved',
+        decidedBy: userId,
+        note: resolvedNote,
+      }),
+    };
+  }
+
+  async mergeSkillProposalIntoProject(
+    prop: ProposalRecord,
+    userId: string,
+    channelId: string,
+  ): Promise<ProposalDecisionOutcome> {
+    if (prop.status !== 'pending') {
+      return { accepted: false, reason: `Đề xuất "${prop.id}" đã được xử lý ("${prop.status}").` };
+    }
+    const payload = prop.payload as {
+      slug?: unknown;
+      skillMarkdown?: unknown;
+      staticImpact?: StaticSkillImpactReport | null;
+      aiReview?: AiSkillImpactReview | null;
+    } | null;
+    const slug = typeof payload?.slug === 'string' && payload.slug.trim() ? payload.slug.trim() : prop.title;
+    const skillMarkdown = typeof payload?.skillMarkdown === 'string' ? payload.skillMarkdown : '';
+    const projects = this.deps.store.listProjects(50);
+
+    let targetProject: ProjectRecord | null = null;
+    const aiTargetName = payload?.aiReview?.targetProject?.trim().toLowerCase() ?? '';
+    if (aiTargetName) {
+      targetProject = projects.find(
+        (p) => p.name.trim().toLowerCase() === aiTargetName || p.id.toLowerCase() === aiTargetName,
+      ) ?? projects.find((p) => p.name.toLowerCase().includes(aiTargetName)) ?? null;
+    }
+    if (!targetProject && payload?.staticImpact?.matchedProjects?.length) {
+      const firstId = payload.staticImpact.matchedProjects[0].id;
+      targetProject = projects.find((p) => p.id === firstId) ?? null;
+    }
+    if (!targetProject) {
+      targetProject = this.deps.store.getProjectByChannelId(channelId);
+    }
+
+    const projectName = targetProject?.name ?? 'workspace mặc định';
+    let safeWorkdir: string;
+    try {
+      safeWorkdir = resolveContainedWorkdir(
+        targetProject?.workdir ?? this.deps.workdirPolicy.defaultWorkdir ?? undefined,
+        this.deps.workdirPolicy,
+      );
+    } catch (err) {
+      const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+      return {
+        accepted: false,
+        title: slug,
+        reason: `Không thể xác định thư mục project đích: ${safeMsg}`,
+      };
+    }
+
+    const mergePrompt = buildProjectMergePlanPrompt({
+      slug,
+      projectName,
+      skillMarkdown,
+      aiReview: payload?.aiReview ?? null,
+    });
+
+    const task = this.deps.store.enqueueTask({
+      prompt: mergePrompt,
+      workdir: safeWorkdir,
+      mode: 'plan',
+      isolationMode: 'none',
+      source: 'skill_proposal_merge',
+      requestedBy: `discord:${userId}`,
+      channelId: targetProject?.discordChannelId ?? channelId,
+      threadId: null,
+      conversationId: null,
+    });
+
+    let coreSyncNote = '';
+    if (this.deps.coreAdapter) {
+      try {
+        await this.deps.coreAdapter.rejectSkillCandidate({
+          slug,
+          by: `discord:${userId}`,
+          note: `Gộp ý tưởng vào project (${projectName}, task ${task.id}); không cài global skill.`,
+        });
+      } catch (err) {
+        const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+        this.deps.onLog('warn', 'skill_proposal_core_merge_sync_failed', `Merged ${slug} into task ${task.id} but core sync failed: ${safeMsg}`);
+        coreSyncNote = `Cảnh báo đồng bộ core: ${safeMsg}`;
+      }
+    }
+
+    const resolvedNote = [
+      `Không cài global skill. Đã tạo tác vụ chỉ đọc (\`--mode plan\`) **\`${task.id}\`** cho project **${projectName}**.`,
+      coreSyncNote || 'Các bài học nguồn được giữ ở trạng thái `active`.',
+    ]
+      .filter(Boolean)
+      .join(' ');
+
+    this.deps.store.resolveProposal(prop.id, 'approved', `discord:${userId}`, resolvedNote);
+    this.deps.onLog('info', 'skill_proposal_merged', `Queued merge plan task ${task.id} for skill ${slug} (${prop.id}) -> ${projectName}.`);
+    this.deps.kick();
+
+    return {
+      accepted: true,
+      decision: 'merged',
+      title: slug,
+      reason: resolvedNote,
+      updatedCard: buildProposalResolvedCardUpdate({
+        proposalId: prop.id,
+        title: slug,
+        decision: 'merged',
+        decidedBy: userId,
+        note: resolvedNote,
+      }),
+    };
+  }
+
+  async rejectSkillProposal(
+    prop: ProposalRecord,
+    userId: string,
+  ): Promise<ProposalDecisionOutcome> {
+    if (prop.status !== 'pending') {
+      return { accepted: false, reason: `Đề xuất "${prop.id}" đã được xử lý ("${prop.status}").` };
+    }
+    const payload = prop.payload as { slug?: unknown } | null;
+    const slug = typeof payload?.slug === 'string' && payload.slug.trim() ? payload.slug.trim() : prop.title;
+
+    const resolved = this.deps.store.resolveProposal(prop.id, 'rejected', `discord:${userId}`, 'Đã bỏ qua bởi người dùng.');
+    if (!resolved) {
+      return { accepted: false, reason: `Đề xuất "${prop.id}" đã được xử lý trước đó.` };
+    }
+
+    let coreSyncNote = '';
+    if (this.deps.coreAdapter) {
+      try {
+        await this.deps.coreAdapter.rejectSkillCandidate({
+          slug,
+          by: `discord:${userId}`,
+          note: 'Đã bỏ qua qua the-assistant.',
+        });
+      } catch (err) {
+        const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+        this.deps.onLog('warn', 'skill_proposal_core_reject_failed', `Rejected ${slug} but core sync failed: ${safeMsg}`);
+        coreSyncNote = `Cảnh báo đồng bộ core: ${safeMsg}`;
+      }
+    }
+
+    const note = coreSyncNote || 'Các bài học nguồn được giữ nguyên ở trạng thái `active`.';
+    this.deps.onLog('info', 'skill_proposal_rejected', `Rejected skill proposal ${slug} (${prop.id}) by ${userId}.`);
+
+    return {
+      accepted: true,
+      decision: 'rejected',
+      title: slug,
+      reason: note,
+      updatedCard: buildProposalResolvedCardUpdate({
+        proposalId: prop.id,
+        title: slug,
+        decision: 'rejected',
+        decidedBy: userId,
+        note,
+      }),
+    };
+  }
+
+  private async resolveSkillForumChannelId(guildId?: string): Promise<string | null> {
+    const autoCfg = this.deps.contextOptions?.autoLearning;
+    const explicitId = autoCfg?.skillForumChannelId?.trim();
+    if (explicitId) {
+      this.resolvedSkillForumId = explicitId;
+      this.deps.store.setSkillForumChannelId(explicitId);
+      return explicitId;
+    }
+
+    const cached = this.resolvedSkillForumId ?? this.deps.store.getSkillForumChannelId();
+    if (cached) {
+      this.resolvedSkillForumId = cached;
+      return cached;
+    }
+
+    if (this.skillForumResolveInFlight) {
+      return this.skillForumResolveInFlight;
+    }
+
+    const targetName = autoCfg?.skillForumName?.trim() || 'skill';
+    const normalizedSlug = targetName
+      .toLowerCase()
+      .replace(/[\s_]+/g, '-')
+      .replace(/[^a-z0-9-]/g, '')
+      .replace(/-+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'skill';
+    const effectiveGuildId = guildId?.trim() || autoCfg?.guildId?.trim() || this.deps.guildId?.trim();
+
+    const task = (async (): Promise<string | null> => {
+      try {
+        if (this.deps.notifier?.listGuildChannels && effectiveGuildId) {
+          const channels = await this.deps.notifier.listGuildChannels(effectiveGuildId);
+          const found = channels.find(
+            (ch) =>
+              ch.type === 15
+              && typeof ch.name === 'string'
+              && (ch.name.trim().toLowerCase() === targetName.toLowerCase()
+                || ch.name.trim().toLowerCase() === normalizedSlug),
+          );
+          if (found) {
+            this.resolvedSkillForumId = found.id;
+            this.deps.store.setSkillForumChannelId(found.id);
+            this.deps.onLog('info', 'skill_forum_ready', `Using existing skill Forum channel ${found.id} (${found.name ?? targetName}).`);
+            return found.id;
+          }
+        }
+
+        if (this.deps.notifier?.createForumChannel && effectiveGuildId) {
+          const created = await this.deps.notifier.createForumChannel({
+            guildId: effectiveGuildId,
+            name: normalizedSlug,
+            topic: 'Đề xuất skill từ vòng tự học có kiểm soát (duyệt thủ công).',
+          });
+          this.resolvedSkillForumId = created.channelId;
+          this.deps.store.setSkillForumChannelId(created.channelId);
+          this.deps.onLog('info', 'skill_forum_ready', `Created skill Forum channel ${created.channelId} (${created.name}).`);
+          return created.channelId;
+        }
+
+        return null;
+      } catch (err) {
+        const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+        this.deps.onLog('warn', 'skill_forum_unavailable', `Failed resolving skill Forum "${targetName}": ${safeMsg}`);
+        return null;
+      } finally {
+        if (this.skillForumResolveInFlight === task) {
+          this.skillForumResolveInFlight = null;
+        }
+      }
+    })();
+
+    this.skillForumResolveInFlight = task;
+    return task;
+  }
+
+  async stageAndNotifySkillCandidates(opts: {
+    fallbackChannelId?: string;
+    guildId?: string;
+    tag?: string;
+    lessonIds?: readonly string[];
+    slug?: string;
+    minLessons?: number;
+    source: string;
+    useSkillForum: boolean;
+  }): Promise<{
+    evaluatedLessons: number;
+    skippedCount: number;
+    stagedCount: number;
+    dedupedCount: number;
+    cardErrors: number;
+    stagedSlugs: string[];
+    postedForumId: string | null;
+  }> {
+    if (!this.deps.coreAdapter) {
+      return {
+        evaluatedLessons: 0,
+        skippedCount: 0,
+        stagedCount: 0,
+        dedupedCount: 0,
+        cardErrors: 0,
+        stagedSlugs: [],
+        postedForumId: null,
+      };
+    }
+
+    const res = await this.deps.coreAdapter.proposeSkillCandidates({
+      ...(opts.tag ? { tag: opts.tag } : {}),
+      ...(opts.lessonIds && opts.lessonIds.length > 0 ? { lessonIds: opts.lessonIds } : {}),
+      ...(opts.slug ? { slug: opts.slug } : {}),
+      ...(opts.minLessons !== undefined ? { minLessons: opts.minLessons } : {}),
+      includeContent: true,
+      lang: 'vi',
+    });
+    const candidatePool = Array.isArray(res.candidates) ? res.candidates : [];
+    const existingSkills = discoverDynamicSkills({
+      extraRoots: this.deps.contextOptions?.extraSkillRoots,
+      dynamicSkillsDir: this.deps.contextOptions?.dynamicSkillsDir,
+      geminiConfigDir: this.deps.contextOptions?.geminiConfigDir,
+    });
+    const boundProjects = this.deps.store.listProjects(50).map((p) => ({
+      id: p.id,
+      name: p.name,
+      workdir: p.workdir,
+      discordChannelId: p.discordChannelId,
+    }));
+
+    const pendingToStage = candidatePool.filter((c) => c.status === 'pending');
+    let forumId: string | null = null;
+    if (opts.useSkillForum && pendingToStage.length > 0 && this.deps.notifier?.createForumPost) {
+      forumId = await this.resolveSkillForumChannelId(opts.guildId);
+    }
+
+    let stagedCount = 0;
+    let dedupedCount = 0;
+    let cardErrors = 0;
+    let postedForumId: string | null = null;
+    const stagedSlugs: string[] = [];
+
+    for (const candidate of pendingToStage) {
+      const existingPending = this.deps.store.findPendingProposalBySlug('skill_candidate', candidate.slug);
+      const existingPayload = existingPending?.payload as { fingerprint?: unknown } | null;
+      if (
+        existingPending
+        && typeof existingPayload?.fingerprint === 'string'
+        && existingPayload.fingerprint === candidate.fingerprint
+      ) {
+        dedupedCount += 1;
+        continue;
+      }
+
+      const skillMarkdown = typeof candidate.skillMarkdown === 'string' ? candidate.skillMarkdown : '';
+      if (!skillMarkdown.trim()) {
+        cardErrors += 1;
+        this.deps.onLog('warn', 'skill_proposal_missing_markdown', `Candidate ${candidate.slug} omitted skillMarkdown.`);
+        continue;
+      }
+
+      const staticImpact = assessStaticSkillImpact({
+        slug: candidate.slug,
+        description: candidate.description,
+        topicTag: candidate.topicTag,
+        tags: candidate.tags ?? [],
+        skillMarkdown,
+        existingSkills,
+        projects: boundProjects,
+        coreImpactSignals: candidate.impactSignals,
+      });
+
+      const prop = this.deps.store.createProposal({
+        kind: 'skill_candidate',
+        title: candidate.slug,
+        payload: {
+          slug: candidate.slug,
+          title: candidate.title,
+          topicTag: candidate.topicTag,
+          tags: candidate.tags ?? [],
+          description: candidate.description,
+          fingerprint: candidate.fingerprint,
+          sourceLessonIds: candidate.sourceLessonIds ?? [],
+          lessonCount: candidate.lessonCount ?? (candidate.sourceLessonIds?.length ?? 0),
+          checklist: candidate.checklist,
+          skillMarkdown,
+          staticImpact,
+          reviewState: 'idle',
+        },
+        source: opts.source,
+        reason: `Đề xuất từ ${candidate.lessonCount ?? (candidate.sourceLessonIds?.length ?? 0)} bài học đã xác minh.`,
+      });
+      stagedCount += 1;
+      stagedSlugs.push(`${candidate.slug} (\`${prop.id}\`)`);
+
+      const card = this.buildSkillProposalCardFromRecord(prop);
+      let posted = false;
+
+      if (forumId && this.deps.notifier?.createForumPost) {
+        try {
+          const postTitle = truncate(`${candidate.slug} — ${candidate.title || 'Đề xuất skill'}`, 100);
+          const post = await this.deps.notifier.createForumPost(forumId, postTitle, card);
+          this.deps.store.attachProposalDiscordMessage(prop.id, post.threadId, post.messageId);
+          postedForumId = forumId;
+          posted = true;
+        } catch (err) {
+          const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+          this.deps.onLog('warn', 'skill_forum_post_failed', `Failed posting ${prop.id} to Forum ${forumId}: ${safeMsg}`);
+          this.resolvedSkillForumId = null;
+          this.deps.store.setSkillForumChannelId(null);
+          forumId = null;
+        }
+      }
+
+      if (!posted && opts.fallbackChannelId && this.deps.notifier?.sendMessageToChannel) {
+        try {
+          const sent = await this.deps.notifier.sendMessageToChannel(opts.fallbackChannelId, card);
+          this.deps.store.attachProposalDiscordMessage(prop.id, sent.channelId, sent.messageId);
+        } catch (err) {
+          cardErrors += 1;
+          const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+          this.deps.onLog('warn', 'skill_proposal_card_failed', `Failed to post card for ${prop.id}: ${safeMsg}`);
+        }
+      }
+    }
+
+    return {
+      evaluatedLessons: res.evaluatedLessons ?? 0,
+      skippedCount: res.skipped?.length ?? 0,
+      stagedCount,
+      dedupedCount,
+      cardErrors,
+      stagedSlugs,
+      postedForumId,
+    };
+  }
+
+  scheduleAutoSkillProposeIfEligible(input: {
+    verifiedSavedCount: number;
+    fallbackChannelId?: string | null;
+  }): void {
+    const autoCfg = this.deps.contextOptions?.autoLearning;
+    if (!autoCfg?.enabled || !this.deps.coreAdapter) return;
+    if (input.verifiedSavedCount <= 0) return;
+
+    const pendingCount = this.deps.store.incrementAutoLearningPendingCount(input.verifiedSavedCount);
+    const minNewLessons = Number.isInteger(autoCfg.minNewLessons) && (autoCfg.minNewLessons ?? 0) >= 1
+      ? autoCfg.minNewLessons!
+      : 2;
+    const cooldownMs = Number.isFinite(autoCfg.cooldownMs) && (autoCfg.cooldownMs ?? 0) >= 0
+      ? autoCfg.cooldownMs!
+      : 3_600_000;
+
+    if (pendingCount < minNewLessons) {
+      this.deps.onLog(
+        'info',
+        'auto_skill_propose_waiting',
+        `Auto-propose waiting: ${pendingCount}/${minNewLessons} verified lesson(s).`,
+      );
+      return;
+    }
+
+    const state = this.deps.store.getAutoLearningState();
+    const nowMs = this.deps.nowFn();
+    if (state.lastProposeAtMs > 0 && nowMs - state.lastProposeAtMs < cooldownMs) {
+      const remainingSec = Math.ceil((cooldownMs - (nowMs - state.lastProposeAtMs)) / 1000);
+      this.deps.onLog(
+        'info',
+        'auto_skill_propose_cooldown',
+        `Auto-propose deferred by cooldown (${remainingSec}s remaining, pending=${pendingCount}).`,
+      );
+      return;
+    }
+
+    if (this.autoProposeInFlight) {
+      return;
+    }
+
+    const fallbackChannelId = autoCfg.fallbackChannelId?.trim()
+      || input.fallbackChannelId?.trim()
+      || this.deps.defaultChannelId?.trim()
+      || undefined;
+
+    const runPromise = this.deps.trackBackgroundLearning(async () => {
+      try {
+        const res = await this.stageAndNotifySkillCandidates({
+          fallbackChannelId,
+          guildId: autoCfg.guildId ?? this.deps.guildId,
+          source: 'auto-learning:skills-propose',
+          useSkillForum: true,
+        });
+        this.deps.store.setAutoLearningLastProposeAtMs(this.deps.nowFn());
+        this.deps.store.setAutoLearningPendingCount(0);
+        this.deps.onLog(
+          'info',
+          'auto_skill_propose_completed',
+          `Auto-propose completed: staged=${res.stagedCount}, deduped=${res.dedupedCount}, skipped=${res.skippedCount}, errors=${res.cardErrors}${res.postedForumId ? `, forum=${res.postedForumId}` : ''}.`,
+        );
+      } catch (err) {
+        const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+        this.deps.onLog(
+          'warn',
+          'auto_skill_propose_failed',
+          `Auto-propose failed (non-blocking): ${safeMsg}`,
+        );
+      } finally {
+        if (this.autoProposeInFlight === runPromise) {
+          this.autoProposeInFlight = null;
+        }
+      }
+    });
+    this.autoProposeInFlight = runPromise;
+  }
+}
