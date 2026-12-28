@@ -22,6 +22,18 @@ function hasSecretKvAssignment(input: string): boolean {
   return false;
 }
 
+const ENV_SECRET_LINE_RE =
+  /^\s*(?:export\s+)?[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|PRIVATE_KEY)[A-Z0-9_]*=["']?(?![<$"'\s])[^\s"']{8,}/m;
+
+/**
+ * Stricter than {@link containsSecretMaterial}: matches real credential formats and
+ * `NAME_TOKEN=value` lines, so ordinary source code that mentions tokens passes.
+ */
+export function containsCredential(input: string): boolean {
+  return [PRIVATE_KEY_BLOCK_RE, DISCORD_TOKEN_RE, KNOWN_PREFIX_RE, EXTRA_SECRET_PREFIX_RE]
+    .some((re) => input.search(re) >= 0) || ENV_SECRET_LINE_RE.test(input);
+}
+
 export function containsSecretMaterial(input: string): boolean {
   if (!input) return false;
   const patterns: readonly RegExp[] = [

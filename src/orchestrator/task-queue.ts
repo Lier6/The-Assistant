@@ -12,13 +12,16 @@ import { resolveRelevantUsageBuckets, type AgyUsageEvaluation } from '../adapter
 import type { CoreCliAdapter, CoreMemorySearchHit, CoreRadarItem } from '../adapters/core-cli-adapter.ts';
 import {
   cleanupAttachmentDir,
-  batchOutboundAttachments,
+  batchOutboundFiles,
   collectOutboundDiscordImages,
-  collectOutboundPrintFiles,
+  collectOutboundFiles,
   downloadDiscordImageAttachments,
   formatImageAttachmentsPromptBlock,
   pruneStaleAttachmentDirs,
+  loadOutboundFile,
+  stripFileMarkers,
   type OutboundDiscordAttachment,
+  type OutboundFileRef,
 } from '../discord/attachments.ts';
 import {
   buildDecomposePlanCardPayload,
@@ -2129,7 +2132,8 @@ export class SingleFlightTaskQueue {
       text: rawText,
       allowedRoots,
     });
-    const sanitizedText = sanitizeDiscordMarkdownLinks(rawText);
+    const sentPaths = new Set<string>();
+    const sanitizedText = sanitizeDiscordMarkdownLinks(stripFileMarkers(rawText));
     const chunks = splitDiscordReply(sanitizedText, 1900);
     for (let i = 0; i < chunks.length; i += 1) {
       const { content, copyOnly } = chunks[i]!;
@@ -2143,6 +2147,7 @@ export class SingleFlightTaskQueue {
       try {
         if (filesForChunk) {
           await this.notifier.sendMessageToChannel(channelId, chunk, filesForChunk);
+          for (const image of filesForChunk) if (image.sourcePath) sentPaths.add(image.sourcePath);
         } else {
           await this.notifier.sendMessageToChannel(channelId, chunk);
         }
@@ -2173,37 +2178,46 @@ export class SingleFlightTaskQueue {
         break;
       }
     }
-    await this.sendPrintFilesToChannel(channelId, rawText, allowedRoots);
+    await this.sendFilesToChannel(channelId, rawText, allowedRoots, sentPaths);
   }
 
-  /** Send `.stl`/`.3mf` files named in a reply as separate messages, and say which ones could not be sent. */
-  private async sendPrintFilesToChannel(
+  /** Send files named in a reply as separate messages, and say which ones could not be sent. */
+  private async sendFilesToChannel(
     channelId: string,
     rawText: string,
     allowedRoots: readonly string[],
+    excludePaths: ReadonlySet<string>,
   ): Promise<void> {
-    if (!this.notifier?.sendMessageToChannel) return;
-    const { attachments, skipped } = collectOutboundPrintFiles({ text: rawText, allowedRoots });
+    const send = this.notifier?.sendMessageToChannel?.bind(this.notifier);
+    if (!send) return;
+    const { files, skipped } = collectOutboundFiles({ text: rawText, allowedRoots, excludePaths });
     const problems = skipped.map((s) => `\`${s.filename}\` (${s.reason})`);
-    for (const batch of batchOutboundAttachments(attachments)) {
-      const names = batch.map((f) => `\`${f.filename}\``).join(', ');
+    const upload = async (batch: readonly OutboundFileRef[]): Promise<void> => {
       try {
-        await this.notifier.sendMessageToChannel(channelId, `📎 File in 3D: ${names}`, batch);
+        const names = batch.map((f) => `\`${f.filename}\``).join(', ');
+        await send(channelId, `📎 ${names}`.slice(0, 1900), batch.map(loadOutboundFile));
       } catch (err) {
         const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
-        this.onLog('warn', 'discord_print_files_failed', `Failed to upload ${batch.length} print file(s) to ${channelId}: ${safeMsg}`);
-        problems.push(`${names} (Discord từ chối hoặc lỗi mạng)`);
+        this.onLog('warn', 'discord_files_failed', `Failed to upload ${batch.length} file(s) to ${channelId}: ${safeMsg}`);
+        if (batch.length > 1) {
+          // One bad file must not block the others.
+          for (const file of batch) await upload([file]);
+          return;
+        }
+        const file = batch[0]!;
+        const reason = /HTTP 413|40005/.test(safeMsg)
+          ? `${(file.size / (1024 * 1024)).toFixed(1)} MiB, vượt giới hạn của server Discord này`
+          : 'Discord từ chối hoặc lỗi mạng';
+        problems.push(`\`${file.filename}\` (${reason})`);
       }
-    }
+    };
+    for (const batch of batchOutboundFiles(files)) await upload(batch);
     if (problems.length === 0) return;
     try {
-      await this.notifier.sendMessageToChannel(
-        channelId,
-        `⚠️ Không gửi được file in 3D: ${problems.join('; ')}`.slice(0, 1900),
-      );
+      await send(channelId, `⚠️ Không gửi được file: ${problems.join('; ')}`.slice(0, 1900));
     } catch (err) {
       const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
-      this.onLog('warn', 'discord_print_files_failed', `Failed to report unsent print files to ${channelId}: ${safeMsg}`);
+      this.onLog('warn', 'discord_files_failed', `Failed to report unsent files to ${channelId}: ${safeMsg}`);
     }
   }
 

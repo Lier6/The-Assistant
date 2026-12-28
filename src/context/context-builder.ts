@@ -48,6 +48,10 @@ const MAX_SKILL_FILE_BYTES = 128 * 1024;
 const MAX_SKILLS_IN_PROMPT = 40;
 const MAX_SKILLS_SECTION_CHARS = 2800;
 const MAX_CORE_HANDOFF_CHARS = 1800;
+const DISCORD_FILES_RULE =
+  'Sending files on Discord: write [[file:/absolute/path]] in the reply to send a file of any type from the workspace. '
+  + 'Images, video, audio, PDF, Office, .zip and 3D files are also sent when their absolute path is mentioned. '
+  + 'Only do this for files the user should receive; credential files are refused.';
 const DEFAULT_MAX_CONTEXT_CHARS = 9600;
 
 function expandHome(raw: string, homeDir: string): string {
@@ -342,7 +346,7 @@ export function formatAssistantContextBlock(input: FormatAssistantContextInput):
     if (input.projectName) meta.push(`Project: ${redactSecrets(input.projectName)}`);
     if (input.mode) meta.push(`Mode: ${input.mode}`);
     if (input.tier) meta.push(`Tier: ${input.tier}`);
-    sections.push(`Active Workspace Context: ${meta.join(' | ')}`);
+    sections.push(`Active Workspace Context: ${meta.join(' | ')}`, DISCORD_FILES_RULE);
   }
 
   if (input.soul?.trim()) {
