@@ -4993,6 +4993,36 @@ export class SingleFlightTaskQueue {
           }
         }
 
+        if (
+          effectiveIsolationForTask === 'worktree'
+          && task.isolationMode !== 'worktree'
+          && !task.perHarnessWorktree
+          && this.worktreeManager
+        ) {
+          try {
+            await this.worktreeManager.validateRepo(effectiveWorkdir);
+          } catch (err) {
+            if (
+              err instanceof WorktreeError
+              && err.code === 'NOT_A_GIT_REPO'
+              && !/dubious ownership|repository ownership/i.test(err.message)
+            ) {
+              effectiveIsolationForTask = 'none';
+              this.onLog(
+                'warn',
+                'worktree_skipped_non_git',
+                `Task ${task.id}: workdir "${redactSecrets(effectiveWorkdir)}" is not a git repository; falling back to isolation=none.`,
+              );
+              this.reportTaskProgress(
+                task.id,
+                'Workdir is not a git repository; running without worktree isolation.',
+              );
+            } else {
+              throw err;
+            }
+          }
+        }
+
         const usageRunStartedAtMs = this.nowFn();
         const usageSteps: StepUsageInfo[] = [];
         let result: Awaited<ReturnType<TaskExecutionEngine['executeTask']>> | undefined;
