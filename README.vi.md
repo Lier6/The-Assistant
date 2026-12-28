@@ -42,7 +42,7 @@ Token sai hoặc thiếu intent thì service dừng (mã `78`).
 - **Cảnh báo việc nguy hiểm:** khi lượt chạy dính tới xóa file, đẩy code, file `.env` hay lệnh quản trị, bước tiếp theo phải chờ **Approve**, **Reject**, hoặc **Pause**. Chỉ User ID Discord của bạn điều khiển được bot.
 - **Tiết kiệm quota AI:** đi cùng **the Core**, câu dễ sang model nhẹ, việc khó sang model mạnh (hoặc *lập kế hoạch trước -> thi công sau*), hết quota thì tự chuyển model.
 - **Càng dùng càng hiểu việc:** ghi chú cá nhân tách riêng với bài học từng dự án, skill mới phải chờ bạn duyệt.
-- **Nhẹ và riêng tư:** Node.js 24 với **0 gói npm**, chỉ kết nối *ra ngoài* tới Discord (không mở port), dùng tài khoản `agy` / `claude` / `codex` của bạn.
+- **Nhẹ và riêng tư:** Node.js 24 với **0 gói npm**, chỉ kết nối *ra ngoài* tới Discord (không mở port, trừ khi bạn tự bật webhook GitHub), dùng tài khoản `agy` / `claude` / `codex` của bạn.
 - **Rule Discord tiện cho điện thoại (`config/SOUL.example.md`):** tách khối lệnh bằng `---------`, đính kèm ảnh theo đường dẫn tuyệt đối, 1 dòng Context & Quota Guard cuối mỗi câu trả lời.
 
 ---
@@ -68,6 +68,16 @@ Token sai hoặc thiếu intent thì service dừng (mã `78`).
 - **Hết quota:** khi mọi model đều hết lượt, task quay lại hàng chờ và tự chạy khi quota reset (tối đa 3 lần, còn sau khi restart bot, bấm Stop để hủy). Task `turbo` đã bắt đầu chạy thì không tự chạy lại, tránh lặp thay đổi.
 - **Lỗi CI & comment PR:** khi branch do bot tạo bị CI fail, hoặc người có quyền trên repo (owner, member, collaborator) comment vào PR, bot gom các phản hồi trong 20 giây thành một task sửa ngay trong thread cũ. Agent không tự push; xem lại rồi bấm **Tạo PR** để cập nhật PR. Webhook GitHub cần các event `Workflow runs`, `Pull requests`, `Pull request reviews`, `Pull request review comments`, `Issue comments`, và một địa chỉ GitHub gọi vào được tới `/github` (ví dụ Tailscale Funnel chỉ mở đường dẫn này). Có `gh` đã đăng nhập thì log lỗi được gửi kèm.
 - **Thông báo & review:** bot `@mention` User ID khi chờ duyệt (HITL, pre-exec, `decompose`, hoặc `grill`) và tự đóng nút duyệt cũ khi hết giờ/hủy. Merge/PR bị từ chối khi còn task dùng cùng thread hoặc repo; ai có link review đều xem/comment được; tạo PR cần `git push` + `gh`.
+
+<details>
+<summary><b>Bật webhook GitHub (lỗi CI, comment PR, issue)</b></summary>
+
+1. Cài [`gh`](https://cli.github.com) và đăng nhập bằng đúng tài khoản chạy bot. Fine-grained token chỉ cần **Pull requests: Read and write**, **Contents: Read**, **Actions: Read** trên các repo cần dùng; agent chạy cùng tài khoản cũng dùng được token này.
+2. Đưa **chỉ** đường dẫn `/github` ra Internet, ví dụ với Tailscale Funnel (trang review vẫn riêng tư): `sudo tailscale funnel --bg --https=443 --set-path=/github http://<REVIEW_HOST>:<REVIEW_PORT>/github`. Tắt: `sudo tailscale funnel --https=443 --set-path=/github off`.
+3. Tạo secret bằng `openssl rand -hex 32`, đặt `THE_ASSISTANT_GITHUB_SECRET`, `THE_ASSISTANT_GITHUB_REPOS=owner/repo=TênProject`, `THE_ASSISTANT_GITHUB_FOLLOWUP=true` rồi restart bot.
+4. Trên GitHub, vào **Settings → Webhooks → Add webhook**: URL `https://<máy>.<tailnet>.ts.net/github`, content type `application/json`, cùng secret, và chọn 5 event nêu ở trên (thêm `Issues` nếu dùng nhãn để giao issue). Yêu cầu sai chữ ký bị từ chối.
+
+</details>
 
 <details>
 <summary><b>Chi tiết bảo vệ cổng duyệt lệnh (`THE_ASSISTANT_PREEXEC_GATE`)</b></summary>
@@ -188,7 +198,7 @@ Copy `the-core/config/routing.preset.agy-claude.example.json` sang `the-core/con
 - `src/context/` — ngữ cảnh prompt, bộ nhớ và hồ sơ cá nhân, cài skill và theo dõi hiệu quả.
 - `src/fleet/` — theo dõi máy Tailscale (tùy chọn, chỉ đọc).
 - `src/review/` — trang review diff, GitHub webhook, auto-review (tùy chọn).
-- `src/orchestrator/` — hàng đợi song song có khóa thread/thư mục, `nl-intent.ts` phân tích ý định 0-token, định tuyến tải 3 giai đoạn + đổi model khi hết quota + chia pha `Architect -> Worker`, worktree manager, skill proposals, Hot-Repo Radar.
+- `src/orchestrator/` — hàng đợi song song có khóa thread/thư mục, `nl-intent.ts` phân tích ý định 0-token, định tuyến tải 3 giai đoạn + đổi model khi hết quota + chia pha `Architect -> Worker`, worktree manager, skill proposals (`skill-proposals.ts`), Hot-Repo Radar (`hot-repo-proposals.ts`).
 
 </details>
 

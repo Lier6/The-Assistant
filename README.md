@@ -42,7 +42,7 @@ A bad token or missing intent stops the service (exit `78`).
 - **Flag risky actions:** when a run involves deleting files, pushing code, `.env` files, or admin commands, the follow-up waits for **Approve**, **Reject**, or **Pause**. Only your Discord User ID can control the bot.
 - **Save AI quota:** with **the Core**, easy questions go to light models, hard tasks to strong ones (or *plan first -> build second*), with automatic failover when a model hits its limit.
 - **Remember what worked:** personal notes stay separate from per-project lessons, and new skill guides wait for your approval.
-- **Light and private:** Node.js 24 with **0 npm packages**, outbound-only connection to Discord (no open ports), and your own `agy` / `claude` / `codex` accounts.
+- **Light and private:** Node.js 24 with **0 npm packages**, outbound-only connection to Discord (no open ports unless you opt in to the GitHub webhook), and your own `agy` / `claude` / `codex` accounts.
 - **Mobile-friendly Discord rules (`config/SOUL.example.md`):** command blocks split with `---------`, images attached by absolute path, and a 1-line Context & Quota Guard after each reply.
 
 ---
@@ -68,6 +68,16 @@ A bad token or missing intent stops the service (exit `78`).
 - **Out of quota:** when every model is exhausted, the task goes back to the queue and runs by itself after the reset (up to 3 times, also across bot restarts; press Stop to cancel). A `turbo` task that already started is not rerun, so changes are never repeated.
 - **CI failures & PR comments:** when CI fails on a branch the bot created, or someone with rights on the repo (owner, member, collaborator) comments on its PR, everything that arrives within 20 seconds becomes one edit task in the original thread. The agent never pushes by itself; review the change, then press **Tạo PR** (Create PR) to update the PR. The GitHub webhook needs the events `Workflow runs`, `Pull requests`, `Pull request reviews`, `Pull request review comments` and `Issue comments`, and an address GitHub can reach for `/github` (for example Tailscale Funnel exposing only that path). With a signed-in `gh`, the failed log is attached.
 - **Notifications & review:** the bot `@mention`s your allowlisted User ID when waiting (HITL, pre-run approval, `decompose`, or `grill`) and clears stale buttons on timeout/cancel. Merge/PR is refused while a task uses the same thread or repo; anyone holding a review link can read/comment; creating a PR needs `git push` + `gh`.
+
+<details>
+<summary><b>Set up the GitHub webhook (CI failures, PR comments, issues)</b></summary>
+
+1. Install [`gh`](https://cli.github.com) and sign in as the account that runs the bot. A fine-grained token needs only **Pull requests: Read and write**, **Contents: Read** and **Actions: Read** on the repos you use; agents run as the same account and can use it too.
+2. Expose **only** the `/github` path to the internet, for example with Tailscale Funnel (the review page stays private): `sudo tailscale funnel --bg --https=443 --set-path=/github http://<REVIEW_HOST>:<REVIEW_PORT>/github`. Turn it off with `sudo tailscale funnel --https=443 --set-path=/github off`.
+3. Create a secret with `openssl rand -hex 32`, set `THE_ASSISTANT_GITHUB_SECRET`, `THE_ASSISTANT_GITHUB_REPOS=owner/repo=ProjectName` and `THE_ASSISTANT_GITHUB_FOLLOWUP=true`, then restart the bot.
+4. On GitHub, open **Settings → Webhooks → Add webhook**: URL `https://<machine>.<tailnet>.ts.net/github`, content type `application/json`, the same secret, and the 5 events listed above (plus `Issues` if you hand over issues by label). Requests with a bad signature are refused.
+
+</details>
 
 <details>
 <summary><b>How the pre-run approval gate works (`THE_ASSISTANT_PREEXEC_GATE`)</b></summary>
@@ -188,7 +198,7 @@ Copy `the-core/config/routing.preset.agy-claude.example.json` to `the-core/confi
 - `src/context/` — Prompt context, personal memory and user profile, skill installation and impact tracking.
 - `src/fleet/` — Optional read-only health monitor for your Tailscale machines.
 - `src/review/` — Diff review page, GitHub webhook, auto-review (opt-in).
-- `src/orchestrator/` — Parallel queue with thread/directory locks, 0-token NL intent router (`nl-intent.ts`), 3-stage load routing + quota failover + 2-phase `Architect -> Worker` splitting, worktree manager, skill proposals, and Hot-Repo Radar.
+- `src/orchestrator/` — Parallel queue with thread/directory locks, 0-token NL intent router (`nl-intent.ts`), 3-stage load routing + quota failover + 2-phase `Architect -> Worker` splitting, worktree manager, skill proposals (`skill-proposals.ts`), and Hot-Repo Radar (`hot-repo-proposals.ts`).
 
 </details>
 
