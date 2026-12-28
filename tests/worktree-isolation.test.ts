@@ -737,3 +737,207 @@ test('End-to-end TaskQueue + /bind + /mode + /worktree + idempotent SQLite migra
     safeRm(base);
   }
 });
+
+test('SingleFlightTaskQueue falls back to isolation=none for non-git workdir when worktree is inherited', async () => {
+  const base = makeTempDir('ta-wt-nongit-fallback-');
+  const workspaces = path.join(base, 'workspaces');
+  const wtRoot = path.join(workspaces, '.worktrees');
+  const store = new AssistantStore({ dbPath: ':memory:' });
+
+  try {
+    fs.mkdirSync(workspaces, { recursive: true });
+    const workdirPolicy = loadWorkdirPolicy({ THE_ASSISTANT_WORKDIR: workspaces }, { requireDefaultWorkdir: true });
+    const worktreePolicy = loadWorktreePolicy(
+      {
+        THE_ASSISTANT_WORKTREE_ROOT: wtRoot,
+        THE_ASSISTANT_WORKTREE_MAX_ACTIVE: '4',
+        THE_ASSISTANT_ISOLATION_DEFAULT: 'worktree',
+      },
+      workdirPolicy,
+    );
+    const worktreeManager = new WorktreeManager({ store, workdirPolicy, worktreePolicy });
+
+    const seenCwds: string[] = [];
+    const logs: Array<{ level: string; eventType: string; message: string }> = [];
+    const fakeWorker: WorkerAdapter = {
+      name: 'agy',
+      async execute(task: WorkerTaskInput): Promise<WorkerExecutionResult> {
+        seenCwds.push(task.cwd ?? '');
+        return {
+          adapter: 'agy',
+          exitCode: 0,
+          durationMs: 5,
+          handoff: {
+            schemaVersion: 1,
+            source: 'agy',
+            status: 'ok',
+            summary: 'Completed without worktree',
+            reply: 'Done.',
+            touchedFiles: [],
+            commands: [],
+            actions: [],
+            verifyStatus: 'PASS',
+          },
+        };
+      },
+    };
+
+    const orchestrator = new TheAssistantOrchestrator({
+      store,
+      policyGate: new PolicyGate({ maxConsecutiveErrors: 2 }),
+      hitlNotifier: {
+        async sendHandoffCard() {
+          return { channelId: '500000000000000001', messageId: 'hitl_msg_nongit' };
+        },
+      },
+    });
+    const engine = new TaskExecutionEngine({
+      store,
+      orchestrator,
+      adapterRegistry: new AdapterRegistry({ adapters: { agy: fakeWorker } }),
+      workdirPolicy,
+      worktreeManager,
+      defaultIsolation: 'worktree',
+      agyCliBin: 'agy',
+      skipBinaryExistsCheck: true,
+    });
+    const queue = new SingleFlightTaskQueue({
+      store,
+      engine,
+      workdirPolicy,
+      worktreeManager,
+      defaultIsolation: 'worktree',
+      onLog(level, eventType, message) {
+        logs.push({ level, eventType, message });
+      },
+    });
+
+    store.upsertProject({
+      name: 'Workspace Root',
+      discordChannelId: '500000000000000001',
+      workdir: workspaces,
+      isolationMode: 'worktree',
+    });
+
+    queue.start();
+    try {
+      const inheritedTask = queue.enqueueFromCommand({
+        prompt: 'Analyze workspace structure',
+        workdir: workspaces,
+        mode: 'plan',
+        source: 'discord',
+        requestedBy: 'u1',
+        channelId: '500000000000000001',
+      });
+      await queue.waitForIdle();
+
+      const afterInherited = store.getTask(inheritedTask.id);
+      assert.equal(afterInherited?.status, 'completed', `Expected completed; got ${JSON.stringify(afterInherited)}`);
+      assert.equal(seenCwds.length, 1);
+      assert.equal(path.resolve(seenCwds[0]), fs.realpathSync(workspaces));
+      assert.equal(store.countActiveWorktrees(), 0);
+      assert.ok(
+        logs.some((l) => l.eventType === 'worktree_skipped_non_git'),
+        `Expected worktree_skipped_non_git log; got ${JSON.stringify(logs)}`,
+      );
+    } finally {
+      await queue.stop();
+    }
+  } finally {
+    store.close();
+    safeRm(base);
+  }
+});
+
+test('SingleFlightTaskQueue still fails closed for explicit isolation=worktree on non-git workdir', async () => {
+  const base = makeTempDir('ta-wt-nongit-explicit-');
+  const workspaces = path.join(base, 'workspaces');
+  const wtRoot = path.join(workspaces, '.worktrees');
+  const store = new AssistantStore({ dbPath: ':memory:' });
+
+  try {
+    fs.mkdirSync(workspaces, { recursive: true });
+    const workdirPolicy = loadWorkdirPolicy({ THE_ASSISTANT_WORKDIR: workspaces }, { requireDefaultWorkdir: true });
+    const worktreePolicy = loadWorktreePolicy(
+      { THE_ASSISTANT_WORKTREE_ROOT: wtRoot, THE_ASSISTANT_WORKTREE_MAX_ACTIVE: '4' },
+      workdirPolicy,
+    );
+    const worktreeManager = new WorktreeManager({ store, workdirPolicy, worktreePolicy });
+
+    let called = 0;
+    const fakeWorker: WorkerAdapter = {
+      name: 'agy',
+      async execute(): Promise<WorkerExecutionResult> {
+        called += 1;
+        return {
+          adapter: 'agy',
+          exitCode: 0,
+          durationMs: 1,
+          handoff: {
+            schemaVersion: 1,
+            source: 'agy',
+            status: 'ok',
+            summary: 'Should not run',
+            reply: 'Should not run.',
+            touchedFiles: [],
+            commands: [],
+            actions: [],
+            verifyStatus: 'PASS',
+          },
+        };
+      },
+    };
+
+    const orchestrator = new TheAssistantOrchestrator({
+      store,
+      policyGate: new PolicyGate({ maxConsecutiveErrors: 2 }),
+      hitlNotifier: {
+        async sendHandoffCard() {
+          return { channelId: '500000000000000002', messageId: 'hitl_msg_explicit' };
+        },
+      },
+    });
+    const engine = new TaskExecutionEngine({
+      store,
+      orchestrator,
+      adapterRegistry: new AdapterRegistry({ adapters: { agy: fakeWorker } }),
+      workdirPolicy,
+      worktreeManager,
+      defaultIsolation: 'none',
+      agyCliBin: 'agy',
+      skipBinaryExistsCheck: true,
+    });
+    const queue = new SingleFlightTaskQueue({
+      store,
+      engine,
+      workdirPolicy,
+      worktreeManager,
+      defaultIsolation: 'none',
+    });
+
+    queue.start();
+    try {
+      const explicitTask = queue.enqueueFromCommand({
+        prompt: 'Require isolated worktree',
+        workdir: workspaces,
+        mode: 'plan',
+        isolation: 'worktree',
+        source: 'discord',
+        requestedBy: 'u1',
+        channelId: '500000000000000002',
+      });
+      await queue.waitForIdle();
+
+      const afterExplicit = store.getTask(explicitTask.id);
+      assert.equal(afterExplicit?.status, 'failed');
+      assert.match(afterExplicit?.lastError ?? '', /Directory is not a valid git repository/);
+      assert.equal(called, 0);
+      assert.equal(store.countActiveWorktrees(), 0);
+    } finally {
+      await queue.stop();
+    }
+  } finally {
+    store.close();
+    safeRm(base);
+  }
+});
