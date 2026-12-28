@@ -333,6 +333,7 @@ export class SingleFlightTaskQueue {
   private readonly maxConcurrentTasks: number;
   private readonly quotaResumeMaxWaitMs: number;
   private quotaWakeTimer: ReturnType<typeof setTimeout> | null = null;
+  private quotaWakeAtMs = 0;
   private kickPending = false;
   private readonly turboRequiresWorktree: boolean | 'auto';
   private readonly onWorktreeResult?: SingleFlightTaskQueueOptions['onWorktreeResult'];
@@ -557,6 +558,8 @@ export class SingleFlightTaskQueue {
 
   kick(): void {
     if (!this.started) return;
+    // Armed before the scan below, so a reset that lands between the two is not missed.
+    this.scheduleQuotaWake();
     if (this.draining) {
       if (this.wakeDispatcher) this.wakeDispatcher();
       else this.kickPending = true;
@@ -573,7 +576,6 @@ export class SingleFlightTaskQueue {
         this.kickPending = false;
         this.kick();
       }
-      this.scheduleQuotaWake();
     });
   }
 
@@ -737,18 +739,21 @@ export class SingleFlightTaskQueue {
 
   /** Wakes the dispatcher when the next quota-parked task becomes runnable. */
   private scheduleQuotaWake(): void {
-    if (this.quotaWakeTimer) clearTimeout(this.quotaWakeTimer);
-    this.quotaWakeTimer = null;
     if (!this.started) return;
     const now = this.nowFn();
-    // Tasks already due wait for a slot, a lock or a paused queue; those kick the dispatcher themselves.
     const next = this.store.listQuotaParkedTasks().find((task) => task.resumeAfterMs! > now);
     if (!next) return;
+    const wakeAtMs = Math.min(next.resumeAfterMs!, now + MAX_TIMER_DELAY_MS);
+    // Never drop an earlier wake-up: its task may have come due since the last scan.
+    if (this.quotaWakeTimer) {
+      if (this.quotaWakeAtMs <= wakeAtMs) return;
+      clearTimeout(this.quotaWakeTimer);
+    }
+    this.quotaWakeAtMs = wakeAtMs;
     this.quotaWakeTimer = setTimeout(() => {
       this.quotaWakeTimer = null;
       this.kick();
-      this.scheduleQuotaWake();
-    }, Math.min(next.resumeAfterMs! - now, MAX_TIMER_DELAY_MS));
+    }, wakeAtMs - now);
     this.quotaWakeTimer.unref?.();
   }
 

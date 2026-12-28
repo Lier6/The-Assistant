@@ -106,9 +106,31 @@ test('the reset timer alone restarts a parked task, also after a daemon restart'
     restarted.start();
     await settle();
     assert.deepEqual(t.started, []);
-    await new Promise((r) => setTimeout(r, 200));
+    const deadline = Date.now() + 5000;
+    while (t.started.length === 0 && Date.now() < deadline) await settle();
     assert.deepEqual(t.started, ['p1']);
     await restarted.stop();
+  } finally {
+    await t.close();
+  }
+});
+
+test('a reset that lands right after the dispatcher scan still restarts the task', async () => {
+  const t = setup(() => Promise.reject(new Error('ran')));
+  try {
+    const task = t.add('p1');
+    t.store.claimNextQueuedTask();
+    t.store.parkTaskForQuota(task.id, t.clock.now + 5, 'quota');
+    const claim = t.store.claimNextQueuedTask.bind(t.store);
+    t.store.claimNextQueuedTask = (...args) => {
+      const claimed = claim(...args);
+      t.clock.now += 5;
+      return claimed;
+    };
+    t.queue.start();
+    const deadline = Date.now() + 5000;
+    while (t.started.length === 0 && Date.now() < deadline) await settle();
+    assert.deepEqual(t.started, ['p1']);
   } finally {
     await t.close();
   }
