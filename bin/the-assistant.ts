@@ -186,6 +186,22 @@ function parseOptionalBool(raw: string | undefined, defaultValue: boolean): bool
   throw new ExecutionConfigError('INVALID_ENV', `Expected boolean env value, got "${raw}".`);
 }
 
+/** agy stays on when unset, so env files written before AGY_CLI_ENABLED keep working. */
+function parseCliEnabled(env: NodeJS.ProcessEnv): { agy: boolean; claude: boolean; codex: boolean } {
+  const enabled = {
+    agy: parseOptionalBool(env.AGY_CLI_ENABLED, true),
+    claude: parseOptionalBool(env.CLAUDE_CLI_ENABLED, false),
+    codex: parseOptionalBool(env.CODEX_CLI_ENABLED, false),
+  };
+  if (!enabled.agy && !enabled.claude && !enabled.codex) {
+    throw new ExecutionConfigError(
+      'INVALID_ENV',
+      'No AI CLI is enabled. Set at least one of AGY_CLI_ENABLED, CLAUDE_CLI_ENABLED, CODEX_CLI_ENABLED to true.',
+    );
+  }
+  return enabled;
+}
+
 function parseAutoLearningEnv(env: NodeJS.ProcessEnv): AutoLearningOptions {
   const enabled = parseOptionalBool(env.THE_ASSISTANT_AUTO_PROPOSE_SKILLS, false);
 
@@ -323,16 +339,15 @@ function cmdCheckEnv(args: string[]): number {
   const hitlScheduler = parseHitlSchedulerConfig(process.env);
   const workdirPolicy = loadWorkdirPolicy(process.env);
   const worktreePolicy = loadWorktreePolicy(process.env, workdirPolicy);
+  const { agy: agyEnabled, claude: claudeEnabled, codex: codexEnabled } = parseCliEnabled(process.env);
   const agyCliBin = validateAgyCliBin(process.env.AGY_CLI_BIN, {
     required: false,
     checkExists: false,
   });
-  const claudeEnabled = parseOptionalBool(process.env.CLAUDE_CLI_ENABLED, false);
   const claudeCliBin = validateClaudeCliBin(process.env.CLAUDE_CLI_BIN?.trim() || 'claude', {
     required: false,
     checkExists: claudeEnabled,
   });
-  const codexEnabled = parseOptionalBool(process.env.CODEX_CLI_ENABLED, false);
   const codexCliBin = validateCodexCliBin(process.env.CODEX_CLI_BIN?.trim() || 'codex', {
     required: false,
     checkExists: codexEnabled,
@@ -381,7 +396,7 @@ function cmdCheckEnv(args: string[]): number {
       allowedWorkdirs: workdirPolicy.allowedWorkdirs,
       coreConfigured,
       harnesses: {
-        agy: { enabled: true, bin: agyCliBin ?? 'agy' },
+        agy: { enabled: agyEnabled, bin: agyCliBin ?? 'agy' },
         claude: { enabled: claudeEnabled, bin: claudeCliBin ?? 'claude' },
         codex: { enabled: codexEnabled, bin: codexCliBin ?? 'codex' },
       },
@@ -508,16 +523,15 @@ async function cmdRun(args: string[]): Promise<number> {
   const workdirPolicy = loadWorkdirPolicy(process.env, { requireDefaultWorkdir: true });
   const worktreePolicy = loadWorktreePolicy(process.env, workdirPolicy);
   const isolation = parseIsolationMode(rawIsolation, worktreePolicy.defaultIsolation);
+  const { agy: agyEnabled, claude: claudeEnabled, codex: codexEnabled } = parseCliEnabled(process.env);
   const agyCliBin = validateAgyCliBin(process.env.AGY_CLI_BIN, {
-    required: true,
-    checkExists: true,
-  })!;
-  const claudeEnabled = parseOptionalBool(process.env.CLAUDE_CLI_ENABLED, false);
+    required: agyEnabled,
+    checkExists: agyEnabled,
+  }) ?? 'agy';
   const claudeCliBin = validateClaudeCliBin(process.env.CLAUDE_CLI_BIN?.trim() || 'claude', {
     required: false,
     checkExists: claudeEnabled,
   }) ?? 'claude';
-  const codexEnabled = parseOptionalBool(process.env.CODEX_CLI_ENABLED, false);
   const codexCliBin = validateCodexCliBin(process.env.CODEX_CLI_BIN?.trim() || 'codex', {
     required: false,
     checkExists: codexEnabled,
@@ -544,6 +558,7 @@ async function cmdRun(args: string[]): Promise<number> {
 
     const adapterRegistry = new AdapterRegistry({
       agyOptions: {
+        enabled: agyEnabled,
         bin: agyCliBin,
         mode: 'plan',
         preflightUsage: true,
@@ -816,16 +831,15 @@ function cmdStart(): number {
     autoRoot ? { ...process.env, THE_ASSISTANT_WORKTREE_ROOT: autoRoot } : process.env,
     workdirPolicy,
   );
+  const { agy: agyEnabled, claude: claudeEnabled, codex: codexEnabled } = parseCliEnabled(process.env);
   const agyCliBin = validateAgyCliBin(process.env.AGY_CLI_BIN, {
     required: false,
     checkExists: false,
   }) ?? undefined;
-  const claudeEnabled = parseOptionalBool(process.env.CLAUDE_CLI_ENABLED, false);
   const claudeCliBin = validateClaudeCliBin(process.env.CLAUDE_CLI_BIN?.trim() || 'claude', {
     required: false,
     checkExists: false,
   }) ?? 'claude';
-  const codexEnabled = parseOptionalBool(process.env.CODEX_CLI_ENABLED, false);
   const codexCliBin = validateCodexCliBin(process.env.CODEX_CLI_BIN?.trim() || 'codex', {
     required: false,
     checkExists: false,
@@ -865,6 +879,7 @@ function cmdStart(): number {
     features,
     agyCliBin,
     agyOptions: {
+      enabled: agyEnabled,
       timeoutMs: agyTimeoutMs,
       disableSlashCommands,
     },

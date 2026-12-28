@@ -212,6 +212,8 @@ export function buildSanitizedAgyEnv(
 }
 
 export interface AgyCliAdapterOptions {
+  /** `false` turns the adapter into a fail-closed stub, like claude/codex. Default true. */
+  enabled?: boolean;
   bin?: string;
   protocol?: AgyProtocol;
   mode?: AgyMode;
@@ -556,6 +558,7 @@ function formatDeniedActions(deniedActions: readonly unknown[]): string {
 
 export class AgyCliAdapter implements WorkerAdapter {
   readonly name = 'agy-cli';
+  readonly status: 'stub' | 'ready';
   readonly protocol: AgyProtocol;
   readonly mode: AgyMode;
   private readonly bin: string;
@@ -576,6 +579,7 @@ export class AgyCliAdapter implements WorkerAdapter {
   private readonly onLog: NonNullable<AgyCliAdapterOptions['onLog']>;
 
   constructor(options: AgyCliAdapterOptions = {}) {
+    this.status = options.enabled === false ? 'stub' : 'ready';
     this.bin = options.bin ?? 'agy';
     this.protocol = options.protocol ?? 'stream-json';
     const mode = options.mode ?? 'plan';
@@ -972,6 +976,9 @@ export class AgyCliAdapter implements WorkerAdapter {
   }
 
   async execute(task: WorkerTaskInput): Promise<WorkerExecutionResult> {
+    if (this.status === 'stub') {
+      throw new AdapterError('NOT_IMPLEMENTED', 'AgyCliAdapter is disabled (set AGY_CLI_ENABLED=true to enable).');
+    }
     if (task.signal?.aborted) {
       throw new AdapterError('CANCELLED', 'agy task aborted before execution.');
     }

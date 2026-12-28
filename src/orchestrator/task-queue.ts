@@ -2746,7 +2746,7 @@ export class SingleFlightTaskQueue {
               { name: 'Cấu hình Project kênh này', value: truncate(projText, 500), inline: true },
               {
                 name: 'CLI đang bật',
-                value: this.engine.listEnabledHarnesses().map((h) => `\`${h}\``).join(', ') || '`agy`',
+                value: this.engine.listEnabledHarnesses().map((h) => `\`${h}\``).join(', ') || '(không có)',
                 inline: true,
               },
               { name: 'Trạng thái Cooldown / Circuit Breaker', value: truncate(cooldownText, 600) },
@@ -4567,7 +4567,7 @@ export class SingleFlightTaskQueue {
             ? ' Daemon is currently PAUSED; use `/status` to resume.'
             : '';
           const disabledNote = disabled.length > 0
-            ? `\nSkipped disabled harness(es): ${disabled.map((h) => `\`${h}\``).join(', ')} (enable via \`CLAUDE_CLI_ENABLED=true\` / \`CODEX_CLI_ENABLED=true\`).`
+            ? `\nSkipped disabled harness(es): ${disabled.map((h) => `\`${h}\``).join(', ')} (enable via \`AGY_CLI_ENABLED\` / \`CLAUDE_CLI_ENABLED\` / \`CODEX_CLI_ENABLED\`).`
             : '';
           const threadNote = targetThreadId ? ` — thread <#${targetThreadId}>` : '';
           const lines = queuedTasks.map((q) => `- **${q.harness}**: \`${q.taskId}\` (isolated \`assistant/<project>/${q.harness}-*\`)`);
@@ -4741,10 +4741,11 @@ export class SingleFlightTaskQueue {
         ? this.store.findHotRepoProposalByChannelId(task.threadId)
         : null;
       const radarChatConvId = this.extractRadarConversationId(radarChatProp);
+      const convHarness = effectiveHarness === 'auto' ? (this.engine.defaultHarness?.() ?? 'agy') : effectiveHarness;
       const convDriverKey =
-        effectiveHarness === 'claude'
+        convHarness === 'claude'
           ? 'claude-cli'
-          : effectiveHarness === 'codex'
+          : convHarness === 'codex'
             ? 'codex-cli'
             : 'agy';
       const isMetaTask = task.source === 'discord:compact' || task.source === 'discord:learn';

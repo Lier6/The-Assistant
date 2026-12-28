@@ -14,10 +14,10 @@
 
 ## Bắt đầu nhanh
 
-Cần Node.js 24+, Git, một AI CLI đã đăng nhập (mặc định `agy`) và server Discord riêng. Hướng dẫn đầy đủ kèm hình: [`docs/SETUP.vi.md`](./docs/SETUP.vi.md) · [English](./docs/SETUP.md).
+Cần Node.js 24+, Git, ít nhất một AI CLI đã đăng nhập (`agy`, `claude` hoặc `codex`, tùy bạn chọn) và server Discord riêng. Hướng dẫn đầy đủ kèm hình: [`docs/SETUP.vi.md`](./docs/SETUP.vi.md) · [English](./docs/SETUP.md).
 
 1. **Clone** 2 repo vào `~/apps` (không clone vào `/opt`, không `sudo git clone`): [SETUP bước 1](./docs/SETUP.vi.md#bước-1--clone-2-repo-vào-thư-mục-cá-nhân-apps).
-2. **Cấu hình** bằng 1 lệnh (`cd ~/apps/the-assistant && node bin/the-assistant.ts setup`): hỏi 5 giá trị Discord (Enter để bỏ qua), tự điền đường dẫn, copy [preset định tuyến](#preset-phân-loại-model--tự-khớp-version-mới) và rebuild chỉ mục memory. Không ghi đè file đã có.
+2. **Cấu hình** bằng 1 lệnh (`cd ~/apps/the-assistant && node bin/the-assistant.ts setup`): hỏi 5 giá trị Discord (Enter để bỏ qua) và AI CLI muốn dùng, tự điền đường dẫn, copy [preset định tuyến](#preset-phân-loại-model--tự-khớp-version-mới) và rebuild chỉ mục memory. Không ghi đè file đã có.
 3. **Tạo bot Discord**, dán 5 giá trị vào file env và chạy thử: [SETUP bước 3–4](./docs/SETUP.vi.md#bước-3--tạo-bot-discord-và-dán-5-giá-trị).
 4. **Chạy nền 24/7** trên Linux `systemd` (test staging, backup, sync runtime `/opt`, tự rollback nếu lỗi):
 
@@ -28,7 +28,7 @@ sudo bash ~/apps/the-assistant/deploy/install-linux.sh
 **Kiểm tra trước khi deploy:**
 
 - [ ] Đã bật **Message Content Intent** cho bot.
-- [ ] Đã đăng nhập `agy` cho user service `the-assistant` (xem [SETUP](./docs/SETUP.vi.md)).
+- [ ] Đã đăng nhập AI CLI bạn bật cho user service `the-assistant` (xem [SETUP](./docs/SETUP.vi.md)).
 - [ ] Đã biết project mới bắt đầu ở `plan` chỉ đọc; muốn AI sửa file thì `/project config` đổi sang `turbo` (ở `plan`, `/run workflow:goal` cũng chỉ lập kế hoạch).
 - [ ] Đã biết ở `turbo`, thay đổi nằm trên nhánh worktree và cần merge; file chưa commit ở checkout chính không có trong worktree.
 

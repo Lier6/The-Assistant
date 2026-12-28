@@ -14,10 +14,10 @@
 
 ## Quick Start
 
-You need Node.js 24+, Git, a signed-in AI CLI (`agy` by default), and a private Discord server. Full illustrated guide: [`docs/SETUP.md`](./docs/SETUP.md) · [Tiếng Việt](./docs/SETUP.vi.md).
+You need Node.js 24+, Git, at least one signed-in AI CLI (`agy`, `claude` or `codex`, your choice), and a private Discord server. Full illustrated guide: [`docs/SETUP.md`](./docs/SETUP.md) · [Tiếng Việt](./docs/SETUP.vi.md).
 
 1. **Clone** both repos into `~/apps` (never `/opt`, no `sudo git clone`): [SETUP step 1](./docs/SETUP.md#step-1--clone-both-repos-into-your-user-folder-apps).
-2. **Configure** with one command (`cd ~/apps/the-assistant && node bin/the-assistant.ts setup`): it asks for the 5 Discord values (Enter to skip), fills in paths, copies the [routing preset](#curated-routing-preset--auto-version-matching) and rebuilds the memory index. It never overwrites an existing file.
+2. **Configure** with one command (`cd ~/apps/the-assistant && node bin/the-assistant.ts setup`): it asks for the 5 Discord values (Enter to skip) and which AI CLIs to use, fills in paths, copies the [routing preset](#curated-routing-preset--auto-version-matching) and rebuilds the memory index. It never overwrites an existing file.
 3. **Create the Discord bot**, paste its 5 values into the env file, and do a test run: [SETUP steps 3–4](./docs/SETUP.md#step-3--create-your-discord-bot--paste-5-values).
 4. **Run 24/7** on Linux `systemd` (staging tests, backup, `/opt` runtime copy, automatic rollback):
 
@@ -28,7 +28,7 @@ sudo bash ~/apps/the-assistant/deploy/install-linux.sh
 **Check before you deploy:**
 
 - [ ] **Message Content Intent** is enabled for the bot.
-- [ ] `agy` is signed in for the `the-assistant` service user (see [SETUP](./docs/SETUP.md)).
+- [ ] The AI CLI you enabled is signed in for the `the-assistant` service user (see [SETUP](./docs/SETUP.md)).
 - [ ] You know new projects start in read-only `plan`; switch a project to `turbo` in `/project config` to let the AI edit (in `plan`, `/run workflow:goal` only plans).
 - [ ] You know that `turbo` changes land on a worktree branch that you merge; uncommitted files in the main checkout are not in the worktree.
 

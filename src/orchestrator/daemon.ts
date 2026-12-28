@@ -295,11 +295,13 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
     onLog: emitLog,
   });
 
-  const usageInspectorAdapter = new AgyCliAdapter({
-    ...options.agyOptions,
-    bin: options.agyCliBin || 'agy',
-    cooldownStore: store,
-  });
+  const usageInspectorAdapter = options.agyOptions?.enabled === false
+    ? undefined
+    : new AgyCliAdapter({
+        ...options.agyOptions,
+        bin: options.agyCliBin || 'agy',
+        cooldownStore: store,
+      });
 
   const claudeLimitAdapter = options.claudeOptions?.enabled
     ? new ClaudeCodeCliAdapter({ ...options.claudeOptions, bin: options.claudeCliBin || 'claude' })
@@ -384,7 +386,7 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
     notifyUserIds: [...options.discordConfig.allowedUserIds],
     ...(options.discordConfig.guildId ? { guildId: options.discordConfig.guildId } : {}),
     onHitlApprovedLessons: (runId) => orchestrator.recordHitlApprovedLessons(runId),
-    checkUsage: (opts) => usageInspectorAdapter.inspectUsage(opts),
+    ...(usageInspectorAdapter ? { checkUsage: (opts?: { signal?: AbortSignal }) => usageInspectorAdapter.inspectUsage(opts) } : {}),
     ...(claudeLimitAdapter ? { checkClaudeLimits: (opts?: { forceRefresh?: boolean }) => claudeLimitAdapter.inspectPlanLimits(opts) } : {}),
     attachmentsDir: path.join(path.dirname(path.resolve(options.dbPath)), 'attachments'),
     ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),

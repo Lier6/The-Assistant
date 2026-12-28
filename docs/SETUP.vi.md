@@ -10,7 +10,7 @@ Hướng dẫn này giúp bạn cài xong **the Assistant** + **the Core** gọn
 
 - [ ] **Node.js 24 trở lên** (`node -v`). Cả 2 repo dùng **0 gói npm bên ngoài**.
 - [ ] **Git** (`git --version`).
-- [ ] **Một AI CLI / gói đăng ký đang dùng sẵn**: `agy` (mặc định), hoặc tùy chọn `claude` / `codex`.
+- [ ] **Ít nhất một AI CLI đã đăng nhập sẵn**: `agy`, `claude` hoặc `codex`. Không cần cài cái bạn không dùng.
 - [ ] **Tài khoản Discord** và **1 server Discord riêng**.
 
 > **Không cần mở port internet.** **the Assistant** chủ động kết nối outbound tới Discord nên chạy tốt sau Wi-Fi nhà, NAT, homelab hoặc VPS nhỏ.
@@ -33,7 +33,7 @@ git clone https://github.com/Lier6/The-Assistant.git the-assistant
 
 ## Bước 2 — Nhờ AI tự cấu hình toàn bộ (Khuyến nghị)
 
-**Cách nhanh nhất:** `cd ~/apps/the-assistant && node bin/the-assistant.ts setup` hỏi 5 giá trị Discord ở [Bước 3](#bước-3--tạo-bot-discord-và-dán-5-giá-trị) (Enter để bỏ qua), tạo `~/.config/the-assistant/the-assistant.env` (quyền `600`, không ghi đè), copy preset định tuyến và rebuild chỉ mục memory. Prompt AI bên dưới là cách thay thế, có chạy thêm test.
+**Cách nhanh nhất:** `cd ~/apps/the-assistant && node bin/the-assistant.ts setup` hỏi 5 giá trị Discord ở [Bước 3](#bước-3--tạo-bot-discord-và-dán-5-giá-trị) (Enter để bỏ qua) và AI CLI muốn dùng, tạo `~/.config/the-assistant/the-assistant.env` (quyền `600`, không ghi đè), copy preset định tuyến và rebuild chỉ mục memory. Prompt AI bên dưới là cách thay thế, có chạy thêm test.
 
 ![Preset phân loại sẵn và cơ chế tự khớp version model](./images/model-mapping.svg)
 
@@ -44,7 +44,7 @@ Vì bạn đã có sẵn AI CLI (`agy`, `claude`, hoặc `codex`), chỉ cần m
 ```text
 Hãy thiết lập sẵn the-core và the-assistant trong ~/apps giúp mình:
 1. Kiểm tra node -v (>= 24) và git --version.
-2. Chạy `agy models` (và kiểm tra xem máy có cài `claude` / `codex` không).
+2. Kiểm tra máy có `agy`, `claude`, `codex` nào; nếu có `agy` thì chạy `agy models`.
 3. Nếu chưa có `the-core/config/routing.local.json` thì copy `the-core/config/routing.preset.agy-claude.example.json` sang đó (không ghi đè file đã có). Đối chiếu tên model với `agy models` và chỉ sửa nếu tài khoản của mình dùng tên khác. Chỉ đổi `claude-opus` / `claude-sonnet` từ `"disabled": true` sang `false` nếu mình dùng Claude CLI.
 4. Chạy `node bin/the-core.ts memory rebuild --json`, `node bin/the-core.ts selfcheck --strict --json`, và `npm test` trong `the-core`.
 5. Chạy `npm test` trong `the-assistant`.
@@ -103,7 +103,9 @@ THE_ASSISTANT_WORKDIR=<HOME>/workspaces
    - Avatar của bạn -> `DISCORD_ALLOWED_USER_IDS`
 6. Dán đủ 5 giá trị (1 token + 4 ID) vào `~/.config/the-assistant/the-assistant.env` (hoặc `/etc/the-assistant/the-assistant.env` sau Bước 5).
 
-> **Adapter tùy chọn:** `CLAUDE_CLI_ENABLED` và `CODEX_CLI_ENABLED` mặc định tắt. Nếu dùng gói thuê bao Claude Pro/Max, **không** đặt `ANTHROPIC_API_KEY` (key sẽ ghi đè OAuth và tính phí theo token).
+> **Chọn AI CLI:** đặt `true` cho CLI bạn dùng: `AGY_CLI_ENABLED`, `CLAUDE_CLI_ENABLED`, `CODEX_CLI_ENABLED` (ít nhất một; lệnh `setup` hỏi và điền giúp). Bật một CLI thì mọi task chạy bằng CLI đó. Bật nhiều thì `auto` chỉ chọn trong các CLI đang bật; muốn cố định thì chọn trong `/project config` hoặc `harness:` khi `/run`. File env cũ chưa có `AGY_CLI_ENABLED` vẫn coi như `agy` đang bật.
+>
+> Nếu dùng gói thuê bao Claude Pro/Max, **không** đặt `ANTHROPIC_API_KEY` (key sẽ ghi đè OAuth và tính phí theo token).
 
 ---
 
@@ -156,7 +158,7 @@ sudo bash ~/apps/the-assistant/deploy/install-linux.sh
 
 **Sau lần cài đầu**
 
-**Đăng nhập AI CLI cho user của service.** Daemon chạy bằng user `the-assistant`, không dùng được phiên đăng nhập của bạn. Cài `agy` ngoài `/home` (ví dụ `/usr/local/bin`), đăng nhập một lần rồi restart service. Script cài đặt sẽ cảnh báo khi còn thiếu bước này.
+**Đăng nhập AI CLI cho user của service.** Daemon chạy bằng user `the-assistant`, không dùng được phiên đăng nhập của bạn. Cài CLI bạn đã bật ngoài `/home` (ví dụ `/usr/local/bin`), đăng nhập một lần rồi restart service. Script cài đặt sẽ cảnh báo khi không chạy được CLI đó. Với `agy`:
 
 ```bash
 sudo -u the-assistant -H env AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true agy
@@ -168,7 +170,7 @@ sudo systemctl restart the-assistant
 
 **Mode và lỗi cấu hình:** `THE_ASSISTANT_DEFAULT_MODE=plan|accept-edits|turbo` đặt mode cho project mới bind (mặc định `plan`). Token sai hoặc thiếu intent thì service dừng với mã `78`, không tự restart; xem `journalctl -u the-assistant`.
 
-**Bật Claude (tùy chọn):** cài `claude` ngoài `/home`, đặt `CLAUDE_CLI_ENABLED=true` và `CLAUDE_CONFIG_DIR=/var/lib/the-assistant/.claude` trong `/etc/the-assistant/the-assistant.env`, đổi `"disabled": false` cho các nhóm `claude-*` trong `/opt/the-core/config/routing.local.json`, đăng nhập bằng lệnh dưới rồi restart.
+**Dùng Claude:** cài `claude` ngoài `/home`, đặt `CLAUDE_CLI_ENABLED=true` và `CLAUDE_CONFIG_DIR=/var/lib/the-assistant/.claude` trong `/etc/the-assistant/the-assistant.env`, đổi `"disabled": false` cho các nhóm `claude-*` trong `/opt/the-core/config/routing.local.json`, đăng nhập bằng lệnh dưới rồi restart.
 
 ```bash
 sudo -u the-assistant -H env CLAUDE_CONFIG_DIR=/var/lib/the-assistant/.claude claude auth login

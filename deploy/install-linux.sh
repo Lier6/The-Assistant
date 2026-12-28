@@ -205,20 +205,39 @@ if [[ ! -e "${STATE_DIR}/.gitconfig" && ! -L "${STATE_DIR}/.gitconfig" ]]; then
     | runuser -u "${SERVICE_USER}" -- tee "${STATE_DIR}/.gitconfig" >/dev/null
 fi
 
+SERVICE_PATH="${STATE_DIR}/.local/bin:$(dirname "${NODE_BIN}"):/usr/local/bin:/usr/bin:/bin"
+as_service() {
+  runuser -u "${SERVICE_USER}" -- env HOME="${STATE_DIR}" PATH="${SERVICE_PATH}" \
+    AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true AGY_CLI_DISABLE_AUTO_UPDATE=true "$@" </dev/null
+}
+# Prints the path of a CLI the service user can run (the unit hides /home and /root).
+cli_path() {
+  as_service bash -c 'cd "$HOME" && p="$(command -v "$1")" && case "$(readlink -f "$p")" in /home/*|/root/*) exit 1 ;; esac && printf "%s\n" "$p"' _ "$1" 2>/dev/null
+}
+env_value() { sed -n "s/^$1=//p" "${ENV_FILE}" | tail -n 1 | tr -d "\"' \r"; }
+
 # 3. Create /etc/the-assistant/the-assistant.env once (never overwrite an existing real env file).
 log "3/7 checking env file at ${ENV_FILE}"
 if [[ ! -f "${ENV_FILE}" ]]; then
+  FOUND_CLIS=()
   if [[ -f "${USER_ENV_SEED}" ]]; then
     cp "${USER_ENV_SEED}" "${ENV_FILE}"
     log "seeded ${ENV_FILE} from ${USER_ENV_SEED}"
   else
     cp "${ASSISTANT_SRC}/.env.example" "${ENV_FILE}"
     log "created ${ENV_FILE} from .env.example"
+    # Enable the AI CLIs the service user can reach; edit the env file to change the choice.
+    for cli in agy claude codex; do
+      if cli_path "${cli}" >/dev/null; then
+        FOUND_CLIS+=("${cli}")
+        log "found ${cli}: enabled"
+      fi
+    done
   fi
-  python3 - "${ENV_FILE}" "${CORE_DEST}" "${STATE_DIR}" "${WORKDIR}" "${NODE_BIN}" <<'PY'
+  python3 - "${ENV_FILE}" "${CORE_DEST}" "${STATE_DIR}" "${WORKDIR}" "${NODE_BIN}" "${FOUND_CLIS[*]}" <<'PY'
 import re, sys
 
-env_path, core_dest, state_dir, workdir, node_bin = sys.argv[1:6]
+env_path, core_dest, state_dir, workdir, node_bin, found_clis = sys.argv[1:7]
 updates = {
     "THE_ASSISTANT_DB_PATH": f"{state_dir}/data/the-assistant.sqlite",
     "THE_ASSISTANT_LOG_DIR": f"{state_dir}/logs",
@@ -226,6 +245,7 @@ updates = {
     "THE_CORE_ENTRY": f"{core_dest}/bin/the-core.ts",
     "THE_CORE_ROOT": core_dest,
     "THE_ASSISTANT_WORKDIR": workdir,
+    **{f"{cli.upper()}_CLI_ENABLED": "true" for cli in found_clis.split()},
 }
 with open(env_path, "r", encoding="utf-8") as f:
     lines = f.read().splitlines()
@@ -256,15 +276,20 @@ else
 fi
 
 # The service user needs its own reachable, signed-in AI CLI. Warn early (non-fatal).
-AGY_BIN="$(sed -n 's/^AGY_CLI_BIN=//p' "${ENV_FILE}" | tail -n 1 | tr -d "\"'\r")"
-AGY_BIN="${AGY_BIN:-agy}"
-SERVICE_PATH="${STATE_DIR}/.local/bin:$(dirname "${NODE_BIN}"):/usr/local/bin:/usr/bin:/bin"
-if ! runuser -u "${SERVICE_USER}" -- env HOME="${STATE_DIR}" PATH="${SERVICE_PATH}" \
-  AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true AGY_CLI_DISABLE_AUTO_UPDATE=true \
-  bash -c 'cd "$HOME" && p="$(command -v "$1")" && case "$(readlink -f "$p")" in /home/*|/root/*) exit 1 ;; esac && timeout 60 "$p" models' \
-  _ "${AGY_BIN}" </dev/null >/dev/null 2>&1; then
-  log "WARNING: user ${SERVICE_USER} cannot run '${AGY_BIN} models'. Install agy outside /home and sign in as that user (see docs/SETUP.md)."
-fi
+# An unset AGY_CLI_ENABLED means true, as in older env files.
+ENABLED_CLIS=()
+for cli in agy claude codex; do
+  flag="$(env_value "${cli^^}_CLI_ENABLED")"
+  [[ -z "${flag}" && "${cli}" == agy ]] && flag=true
+  case "${flag,,}" in true|1|yes) ENABLED_CLIS+=("${cli}") ;; *) continue ;; esac
+  bin="$(env_value "${cli^^}_CLI_BIN")"
+  bin="${bin:-${cli}}"
+  probe=--version
+  [[ "${cli}" == agy ]] && probe=models # also proves the sign-in
+  if ! p="$(cli_path "${bin}")" || ! as_service bash -c 'cd "$HOME" && timeout 60 "$1" "$2"' _ "${p}" "${probe}" >/dev/null 2>&1; then
+    log "WARNING: user ${SERVICE_USER} cannot run '${bin} ${probe}'. Install ${cli} outside /home and sign in as that user (see docs/SETUP.md)."
+  fi
+done
 
 # 4. Stop active service (if running) and back up existing runtime trees + SQLite state.
 if systemctl is-active --quiet "${SERVICE}" 2>/dev/null; then
@@ -384,6 +409,13 @@ if [[ "${HAS_REAL_TOKEN}" != "yes" ]]; then
   log "Next steps:"
   log "  1. Edit ${ENV_FILE} with your Discord token and 3 IDs (sudo nano ${ENV_FILE})"
   log "  2. Start the service: sudo systemctl start ${SERVICE}"
+  exit 0
+fi
+
+if [[ ${#ENABLED_CLIS[@]} -eq 0 ]]; then
+  log "OK: installed runtime copies & systemd unit."
+  log "Skipping service start because no AI CLI is enabled in ${ENV_FILE}."
+  log "Set AGY_CLI_ENABLED, CLAUDE_CLI_ENABLED or CODEX_CLI_ENABLED to true, then: sudo systemctl start ${SERVICE}"
   exit 0
 fi
 

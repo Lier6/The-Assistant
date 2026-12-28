@@ -191,6 +191,7 @@ test('Stage 1: CoreCliAdapter.routeAuto sends prompt via stdin and TaskExecution
       orchestrator,
       adapterRegistry: {
         has: (k: string) => k === 'agy',
+        isDriverEnabled: (k: string) => k === 'agy' || k === 'agy-cli',
         resolve: () => worker,
       } as never,
       workdirPolicy: loadWorkdirPolicy({ THE_ASSISTANT_WORKDIR: workdir }),

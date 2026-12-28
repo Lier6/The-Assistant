@@ -107,7 +107,7 @@ test('/model status shows the chat model, the Helium lock and no Haiku fallback'
         hitlNotifier: { async sendHandoffCard() { return { messageId: 'm1', channelId: 'c1' }; } },
       }),
       workdirPolicy,
-      adapterRegistry: new AdapterRegistry({ adapters: {} }),
+      adapterRegistry: new AdapterRegistry({ claudeOptions: { enabled: true } }),
       coreAdapter: {
         async route(tier: string) {
           return {

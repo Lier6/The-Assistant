@@ -6,6 +6,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import { validateAgyCliBin, validateClaudeCliBin, validateCodexCliBin } from './policy/workdir.ts';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -18,7 +19,17 @@ const PROMPTS = [
   ['DISCORD_ALLOWED_USER_IDS', 'Your Discord user ID'],
 ] as const;
 
+const CLIS = {
+  agy: { envKey: 'AGY_CLI_ENABLED', validate: validateAgyCliBin },
+  claude: { envKey: 'CLAUDE_CLI_ENABLED', validate: validateClaudeCliBin },
+  codex: { envKey: 'CODEX_CLI_ENABLED', validate: validateCodexCliBin },
+} as const;
+type CliName = keyof typeof CLIS;
+const CLI_NAMES = Object.keys(CLIS) as CliName[];
+
 export interface SetupOptions {
+  /** AI CLIs found on this machine. Defaults to a PATH lookup. */
+  detectedClis?: readonly CliName[];
   envPath?: string;
   workdir?: string;
   coreDir?: string;
@@ -65,6 +76,36 @@ async function promptDiscord(ask: NonNullable<SetupOptions['ask']>, log: (line: 
   return values;
 }
 
+function detectClis(): CliName[] {
+  return CLI_NAMES.filter((name) => {
+    try {
+      return Boolean(CLIS[name].validate(name, { checkExists: true }));
+    } catch {
+      return false;
+    }
+  });
+}
+
+async function chooseClis(options: SetupOptions, log: (line: string) => void): Promise<Record<string, string>> {
+  const detected = options.detectedClis ?? detectClis();
+  let chosen: readonly string[] = detected;
+  while (options.ask) {
+    const hint = detected.length ? `Enter = ${detected.join(',')}` : 'Enter để điền sau';
+    const answer = (await options.ask(`AI CLI muốn dùng: agy, claude, codex, cách nhau bằng dấu phẩy (${hint}): `, false)).trim();
+    if (!answer) break;
+    const names = answer.toLowerCase().split(/[\s,]+/).filter(Boolean);
+    if (names.length > 0 && names.every((name) => name in CLIS)) {
+      chosen = names;
+      break;
+    }
+    log('Chỉ nhận agy, claude, codex, nhập lại.');
+  }
+  log(chosen.length
+    ? 'AI CLI được bật: ' + chosen.join(', ')
+    : 'Chưa bật AI CLI nào; đặt ít nhất một biến *_CLI_ENABLED=true trong file env.');
+  return Object.fromEntries(CLI_NAMES.map((name) => [CLIS[name].envKey, String(chosen.includes(name))]));
+}
+
 function prepareCore(coreDir: string, log: (line: string) => void): void {
   const entry = path.join(coreDir, 'bin', 'the-core.ts');
   if (!fs.existsSync(entry)) {
@@ -101,6 +142,7 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupResult>
   const discord = options.ask ? await promptDiscord(options.ask, log) : {};
   const values: Record<string, string> = {
     ...discord,
+    ...(await chooseClis(options, log)),
     THE_ASSISTANT_DB_PATH: path.join(stateDir, 'data', 'the-assistant.sqlite'),
     THE_ASSISTANT_LOG_DIR: path.join(stateDir, 'logs'),
     THE_CORE_BIN: process.execPath,

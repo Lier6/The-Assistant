@@ -10,7 +10,7 @@ This guide walks you through setting up **the Assistant** + **the Core** in a fe
 
 - [ ] **Node.js 24 or newer** (`node -v`). Both repositories have **0 npm dependencies**.
 - [ ] **Git** (`git --version`).
-- [ ] **An AI CLI / subscription already signed in**: `agy` (default), or optionally `claude` / `codex`.
+- [ ] **At least one AI CLI already signed in**: `agy`, `claude` or `codex`. You do not need the ones you don't use.
 - [ ] **A Discord account** and a **private Discord server**.
 
 > **No public inbound ports required.** **the Assistant** connects outward to Discord, so it runs cleanly behind home Wi-Fi, NAT, homelab routers, or a small VPS.
@@ -33,7 +33,7 @@ git clone https://github.com/Lier6/The-Assistant.git the-assistant
 
 ## Step 2 — Let Your AI Configure Everything (Recommended)
 
-**Fastest path:** `cd ~/apps/the-assistant && node bin/the-assistant.ts setup` asks for the 5 Discord values from [Step 3](#step-3--create-your-discord-bot--paste-5-values) (Enter to skip), writes `~/.config/the-assistant/the-assistant.env` (mode `600`, never overwritten), copies the routing preset and rebuilds the memory index. The AI prompt below is the alternative that also runs the tests.
+**Fastest path:** `cd ~/apps/the-assistant && node bin/the-assistant.ts setup` asks for the 5 Discord values from [Step 3](#step-3--create-your-discord-bot--paste-5-values) (Enter to skip) and which AI CLIs to use, writes `~/.config/the-assistant/the-assistant.env` (mode `600`, never overwritten), copies the routing preset and rebuilds the memory index. The AI prompt below is the alternative that also runs the tests.
 
 ![Ready-made routing preset and automatic model version matching](./images/model-mapping.svg)
 
@@ -44,11 +44,11 @@ Since you already have an AI CLI (`agy`, `claude`, or `codex`), open it inside `
 ```text
 Set up my local the-core and the-assistant repos inside ~/apps:
 1. Check node -v (>= 24) and git --version.
-2. Run `agy models` (and check if `claude` / `codex` are installed).
+2. Check which of `agy`, `claude`, `codex` are installed; if `agy` is, run `agy models`.
 3. If `the-core/config/routing.local.json` does not exist, copy `the-core/config/routing.preset.agy-claude.example.json` to it (never overwrite an existing one). Check the model names against `agy models` and adjust only if my account uses different names. Only change `claude-opus` / `claude-sonnet` from `"disabled": true` to `false` if I use Claude CLI.
 4. Run `node bin/the-core.ts memory rebuild --json`, `node bin/the-core.ts selfcheck --strict --json`, and `npm test` inside `the-core`.
 5. Run `npm test` inside `the-assistant`.
-6. If it does not exist yet (never overwrite it), create `~/.config/the-assistant/the-assistant.env` (mode 600, outside git) from `the-assistant/.env.example` with my actual paths for `THE_CORE_ENTRY`, `THE_CORE_ROOT`, `THE_ASSISTANT_DB_PATH` (`~/.local/share/the-assistant/the-assistant.sqlite`), `THE_ASSISTANT_LOG_DIR` (`~/.local/share/the-assistant/logs`), and `THE_ASSISTANT_WORKDIR` (`~/workspaces`). Use absolute paths (`~` is not expanded inside env files). Leave `DISCORD_BOT_TOKEN` and the 4 Discord IDs as placeholders for me to fill in.
+6. If it does not exist yet (never overwrite it), create `~/.config/the-assistant/the-assistant.env` (mode 600, outside git) from `the-assistant/.env.example` with my actual paths for `THE_CORE_ENTRY`, `THE_CORE_ROOT`, `THE_ASSISTANT_DB_PATH` (`~/.local/share/the-assistant/the-assistant.sqlite`), `THE_ASSISTANT_LOG_DIR` (`~/.local/share/the-assistant/logs`), and `THE_ASSISTANT_WORKDIR` (`~/workspaces`). Use absolute paths (`~` is not expanded inside env files). Set `AGY_CLI_ENABLED` / `CLAUDE_CLI_ENABLED` / `CODEX_CLI_ENABLED` to `true` for the CLIs I use. Leave `DISCORD_BOT_TOKEN` and the 4 Discord IDs as placeholders for me to fill in.
 7. Never read, print, or modify any existing real `.env` files, keys, or tokens, and do not run `sudo`.
 8. Summarize what passed and list the exact Discord values I still need to paste.
 ```
@@ -103,7 +103,9 @@ This is the only browser step (~3 minutes):
    - Your own avatar -> `DISCORD_ALLOWED_USER_IDS`
 6. Paste all 5 values (1 token + 4 IDs) into `~/.config/the-assistant/the-assistant.env` (or `/etc/the-assistant/the-assistant.env` after running Step 5).
 
-> **Optional adapters:** Leave `CLAUDE_CLI_ENABLED` / `CODEX_CLI_ENABLED` commented out until needed. If using a Claude Pro/Max subscription, do **not** set `ANTHROPIC_API_KEY` (it overrides OAuth and bills pay-per-token).
+> **Choose your AI CLI:** set `AGY_CLI_ENABLED`, `CLAUDE_CLI_ENABLED` and/or `CODEX_CLI_ENABLED` to `true` (at least one; `setup` asks and fills this in). With one enabled, every task runs on it. With several, `auto` only picks among the enabled ones; to fix one, choose it in `/project config` or pass `harness:` to `/run`. Older env files without `AGY_CLI_ENABLED` still count `agy` as enabled.
+>
+> If using a Claude Pro/Max subscription, do **not** set `ANTHROPIC_API_KEY` (it overrides OAuth and bills pay-per-token).
 
 ---
 
@@ -156,7 +158,7 @@ sudo bash ~/apps/the-assistant/deploy/install-linux.sh
 
 **After the first install**
 
-**Sign in the AI CLI for the service user.** The daemon runs as `the-assistant`, not as you, so it does not see your login. Install `agy` outside `/home` (e.g. `/usr/local/bin`), sign in once, then restart the service. The installer prints a warning while this is missing.
+**Sign in the AI CLI for the service user.** The daemon runs as `the-assistant`, not as you, so it does not see your login. Install the CLI you enabled outside `/home` (e.g. `/usr/local/bin`), sign in once, then restart the service. The installer prints a warning when it cannot run. For `agy`:
 
 ```bash
 sudo -u the-assistant -H env AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true agy
@@ -168,7 +170,7 @@ sudo systemctl restart the-assistant
 
 **Mode and errors:** `THE_ASSISTANT_DEFAULT_MODE=plan|accept-edits|turbo` sets the mode for newly bound projects (default `plan`). A rejected bot token or missing intent stops the service with exit code `78` instead of restarting; check `journalctl -u the-assistant`.
 
-**Enable Claude (optional):** install `claude` outside `/home`, set `CLAUDE_CLI_ENABLED=true` and `CLAUDE_CONFIG_DIR=/var/lib/the-assistant/.claude` in `/etc/the-assistant/the-assistant.env`, set `"disabled": false` on the `claude-*` groups in `/opt/the-core/config/routing.local.json`, sign in as below, then restart.
+**Use Claude:** install `claude` outside `/home`, set `CLAUDE_CLI_ENABLED=true` and `CLAUDE_CONFIG_DIR=/var/lib/the-assistant/.claude` in `/etc/the-assistant/the-assistant.env`, set `"disabled": false` on the `claude-*` groups in `/opt/the-core/config/routing.local.json`, sign in as below, then restart.
 
 ```bash
 sudo -u the-assistant -H env CLAUDE_CONFIG_DIR=/var/lib/the-assistant/.claude claude auth login

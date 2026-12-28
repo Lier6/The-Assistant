@@ -488,12 +488,17 @@ export class TaskExecutionEngine {
     return out;
   }
 
+  /** CLI that `auto` falls back to: the first enabled one, never a disabled CLI. */
+  defaultHarness(): 'agy' | 'claude' | 'codex' {
+    return this.listEnabledHarnesses()[0] ?? 'agy';
+  }
+
   getCoreAdapter(): CoreCliAdapter | undefined {
     return this.coreAdapter;
   }
 
   async inspectAvailableModels(): Promise<Array<{ slug: string; displayName: string }>> {
-    if (!this.adapterRegistry.has('agy')) return [];
+    if (!this.adapterRegistry.isDriverEnabled('agy')) return [];
     const worker = this.adapterRegistry.resolve('agy') as WorkerAdapter & {
       listAvailableModels?: (opts?: { timeoutMs?: number }) => Promise<Array<{ slug: string; displayName: string }>>;
     };
@@ -601,7 +606,7 @@ export class TaskExecutionEngine {
 
   private async tryAutoHealCooldowns(nowMs: number): Promise<string[]> {
     const activeCooldowns = this.store.getActiveCooldownGroups(nowMs);
-    if (activeCooldowns.length === 0 || !this.adapterRegistry.has('agy')) {
+    if (activeCooldowns.length === 0 || !this.adapterRegistry.isDriverEnabled('agy')) {
       return [];
     }
     const worker = this.adapterRegistry.resolve('agy') as WorkerAdapter & {
@@ -723,9 +728,31 @@ export class TaskExecutionEngine {
     return res;
   }
 
+  /** Routes a task. Without an explicit provider, the result always lands on an enabled CLI. */
   async resolveRoute(
     tier: TaskTier = 'medium',
     nowMs = this.nowFn(),
+    prompt?: string,
+    opts?: ResolveRouteOptions,
+  ): Promise<RouteDecisionSummary> {
+    if (opts?.preferredProvider?.trim()) return this.routeTask(tier, nowMs, prompt, opts);
+    const harness = this.defaultHarness();
+    const route = await this.routeTask(
+      tier,
+      nowMs,
+      prompt,
+      harness === 'agy' ? opts : { ...opts, preferredProvider: HARNESS_TO_PROVIDER[harness] },
+    );
+    if (!this.adapterRegistry.has(route.driver) || this.adapterRegistry.isDriverEnabled(route.driver)) return route;
+    const pinned = opts?.preferredModel?.trim();
+    // A pinned model that belongs to a disabled CLI must fail there, not run on another CLI.
+    if (pinned && pinned.toLowerCase() === route.modelId?.toLowerCase()) return route;
+    return this.mapHarnessRoute(route, harness, pinned);
+  }
+
+  private async routeTask(
+    tier: TaskTier,
+    nowMs: number,
     prompt?: string,
     opts?: ResolveRouteOptions,
   ): Promise<RouteDecisionSummary> {
@@ -1262,9 +1289,9 @@ export class TaskExecutionEngine {
     input.onRunCreated?.(runId);
 
     // Session IDs are CLI-specific: the caller looked this one up for the requested harness
-    // (agy when auto), so never hand it to another CLI after a failover.
+    // (the default CLI when auto), so never hand it to another CLI after a failover.
     const conversationOwner =
-      input.harness && input.harness !== 'auto' ? input.harness : 'agy';
+      input.harness && input.harness !== 'auto' ? input.harness : this.defaultHarness();
     const conversationIdFor = (route: RouteDecisionSummary): string | undefined =>
       this.harnessFromDriver(route.driver) === conversationOwner
         ? input.conversationId
