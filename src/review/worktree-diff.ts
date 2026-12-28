@@ -83,11 +83,14 @@ export async function mergeWorktree(wt: WorktreeRecord): Promise<string> {
   return `Merged ${wt.branchName} into ${branch}.`;
 }
 
+/** Opens the PR, or updates it when the branch already has one. */
 export async function createPullRequest(wt: WorktreeRecord): Promise<string> {
   await commitWorktree(wt);
   await assertNoSensitiveHistory(wt);
   await gitOk(wt.worktreePath, ['push', '-u', 'origin', wt.branchName]);
   const res = await run('gh', ['pr', 'create', '--fill', '--head', wt.branchName], wt.worktreePath);
-  if (res.code !== 0) throw new Error(redactSecrets((res.stderr || res.stdout).trim().slice(0, 500)));
-  return res.stdout.trim();
+  if (res.code === 0) return res.stdout.trim();
+  const existing = /already exists:\s*(https:\/\/\S+\/pull\/\d+)/.exec(res.stderr);
+  if (existing) return `Đã cập nhật PR ${existing[1]}`;
+  throw new Error(redactSecrets((res.stderr || res.stdout).trim().slice(0, 500)));
 }

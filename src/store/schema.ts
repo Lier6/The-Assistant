@@ -168,6 +168,7 @@ CREATE TABLE IF NOT EXISTS worktrees (
   ahead_commits INTEGER NOT NULL DEFAULT 0,
   last_diff_stat TEXT,
   harness TEXT,
+  pr_number INTEGER,
   created_at TEXT NOT NULL,
   last_used_at TEXT NOT NULL,
   cleaned_at TEXT,

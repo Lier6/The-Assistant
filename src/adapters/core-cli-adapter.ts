@@ -119,6 +119,12 @@ export interface CoreLearningRecordInput {
   rootDir?: string;
 }
 
+export interface CoreMemoryUndoResponse {
+  undone: boolean;
+  restored: Array<{ id: string; title: string }>;
+  skipped: Array<{ id: string; title: string; reason: string }>;
+}
+
 export interface CoreLearningRecordResponse extends Record<string, unknown> {
   ok?: boolean;
   saved?: boolean;
@@ -517,6 +523,18 @@ export class CoreCliAdapter implements WorkerAdapter {
     if (this.coreRootDir) args.push('--root', this.coreRootDir);
     const res = (await this.runJsonObject(args)) as { actions?: unknown[] };
     return res.actions?.length ?? 0;
+  }
+
+  /** Revert the latest `maintainMemory` run; `undone` is false when there is none. */
+  async undoMemoryMaintenance(): Promise<CoreMemoryUndoResponse> {
+    const args = [this.coreEntryPath, 'memory', 'maintain', '--undo', '--json'];
+    if (this.coreRootDir) args.push('--root', this.coreRootDir);
+    const res = (await this.runJsonObject(args)) as Partial<CoreMemoryUndoResponse>;
+    // Older cores ignore the flag and answer with a dry run.
+    if (typeof res.undone !== 'boolean') {
+      throw new AdapterError('INVALID_JSON', 'This the-core version has no `memory maintain --undo`; update it first.');
+    }
+    return { undone: res.undone, restored: res.restored ?? [], skipped: res.skipped ?? [] };
   }
 
   async searchMemory(

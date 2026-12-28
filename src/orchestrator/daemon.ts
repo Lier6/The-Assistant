@@ -37,7 +37,13 @@ import { TheAssistantOrchestrator } from './orchestrator.ts';
 import { HotRepoRadarScheduler, type RadarSchedulerConfig } from './radar-scheduler.ts';
 import { SingleFlightTaskQueue } from './task-queue.ts';
 import type { FeatureConfig } from './features.ts';
-import { createWorktreeFollowup, enqueueGithubTask, enqueueReviewComments } from '../review/worktree-followup.ts';
+import { GithubFeedbackRouter } from '../review/github-feedback.ts';
+import {
+  createWorktreeFollowup,
+  enqueueGithubTask,
+  enqueueReviewComments,
+  enqueueWorktreeEdit,
+} from '../review/worktree-followup.ts';
 import { ReviewServer } from '../review/review-server.ts';
 import { PreExecGate, setActivePreExecGate } from '../policy/preexec-gate.ts';
 import { GenericCliAdapter } from '../adapters/generic-cli-adapter.ts';
@@ -297,6 +303,19 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
     ? new ClaudeCodeCliAdapter({ ...options.claudeOptions, bin: options.claudeCliBin || 'claude' })
     : undefined;
 
+  const sendPlain = async (channelId: string, content: string): Promise<void> => {
+    await gateway.sendMessageToChannel(channelId, { content, allowed_mentions: { parse: [] } });
+  };
+
+  const githubFeedback = features?.github?.followup
+    ? new GithubFeedbackRouter({
+        store,
+        enqueue: (wt, prompt) => enqueueWorktreeEdit(store, taskQueue, wt, prompt, 'github-webhook'),
+        send: sendPlain,
+        onLog: emitLog,
+      })
+    : undefined;
+
   const reviewServer = features?.review
     ? new ReviewServer({
         ...features.review,
@@ -305,9 +324,18 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
           (other) => other.id !== wt.id && wt.threadId !== null && other.threadId === wt.threadId,
         ),
         onComments: (wt, comments) => enqueueReviewComments(store, taskQueue, wt, comments),
+        onPullRequest: (wt, prNumber) => store.updateWorktree(wt.id, { prNumber }),
         withPublishLock: (wt, publish) => taskQueue.withCheckoutLock(wt, publish),
         ...(features.github
-          ? { github: { ...features.github, onTask: (request) => enqueueGithubTask(store, taskQueue, request) } }
+          ? {
+              github: {
+                ...features.github,
+                onTask: (request) => enqueueGithubTask(store, taskQueue, request),
+                ...(githubFeedback
+                  ? { onFeedback: (project, event, body) => githubFeedback.handle(project, event, body) }
+                  : {}),
+              },
+            }
           : {}),
         onLog: emitLog,
       })
@@ -319,9 +347,7 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
         adapterRegistry,
         autoReview: features.autoReview,
         ...(reviewServer ? { linkFor: (id: string) => reviewServer.linkFor(id) } : {}),
-        send: async (channelId, content) => {
-          await gateway.sendMessageToChannel(channelId, { content, allowed_mentions: { parse: [] } });
-        },
+        send: sendPlain,
       })
     : undefined;
 
@@ -446,7 +472,14 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
       if (features?.memoryMaintenanceHours && coreAdapter) {
         maintenanceTimer = setInterval(() => {
           coreAdapter.maintainMemory()
-            .then((n) => emitLog('info', 'memory_maintenance', `Memory maintenance changed ${n} entr(ies).`))
+            .then((n) => {
+              emitLog('info', 'memory_maintenance', `Memory maintenance changed ${n} entr(ies).`);
+              if (n === 0 || !options.discordConfig.channelId) return;
+              return sendPlain(
+                options.discordConfig.channelId,
+                `🧹 Đã dọn ${n} bài học Core (gộp trùng hoặc lưu kho). Hoàn tác: \`/memory maintain action:undo\`.`,
+              );
+            })
             .catch((err) => emitLog('warn', 'memory_maintenance_failed', redactSecrets(String(err))));
         }, features.memoryMaintenanceHours * 3_600_000);
         maintenanceTimer.unref();
@@ -482,6 +515,7 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
           await reviewServer?.stop();
           await preExecGate?.stop();
           await taskQueue.stop();
+          await githubFeedback?.stop(); // after the queue, so its tasks wait for the next start
           if (preExecGate) setActivePreExecGate(null);
         } finally {
           store.close();

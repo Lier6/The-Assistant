@@ -738,6 +738,7 @@ export const SLASH_COMMAND_DEFINITIONS: readonly DiscordSlashCommandDefinition[]
               { name: 'supersede — Replace a Core lesson', name_localizations: { vi: 'supersede — Thay thế bài học Core' }, value: 'supersede' },
               { name: 'promote — Mark Core lesson promoted to skill', name_localizations: { vi: 'promote — Đánh dấu đã lên skill' }, value: 'promote' },
               { name: 'sync — Rebuild Core FTS5 index', name_localizations: { vi: 'sync — Đồng bộ lại chỉ mục FTS5 Core' }, value: 'sync' },
+              { name: 'undo — Revert the last scheduled lesson cleanup', name_localizations: { vi: 'undo — Hoàn tác lần dọn bài học Core gần nhất' }, value: 'undo' },
             ],
           },
           {

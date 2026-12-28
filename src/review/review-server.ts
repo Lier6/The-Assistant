@@ -37,12 +37,16 @@ export interface ReviewServerOptions {
   getWorktree: (id: string) => WorktreeRecord | null;
   listSiblings: (wt: WorktreeRecord) => WorktreeRecord[];
   onComments: (wt: WorktreeRecord, comments: ReviewComment[]) => string;
+  /** The PR button opened or updated this pull request. */
+  onPullRequest?: (wt: WorktreeRecord, prNumber: number) => void;
   github?: {
     secret: string;
     /** `owner/repo` -> bound project name. */
     repos: ReadonlyMap<string, string>;
     label: string;
     onTask: (request: GithubTaskRequest) => string;
+    /** Failed CI and PR comments; returns null when the event is something else. */
+    onFeedback?: (projectName: string, event: string, body: Record<string, any>) => string | null;
   };
   onLog?: (level: 'info' | 'warn' | 'error', eventType: string, message: string) => void;
 }
@@ -214,6 +218,8 @@ export class ReviewServer {
     }
     const publish = () => (action === 'merge' ? mergeWorktree(wt) : createPullRequest(wt));
     const message = this.options.withPublishLock ? await this.options.withPublishLock(wt, publish) : await publish();
+    const prNumber = action === 'pr' ? Number(/\/pull\/(\d+)/.exec(message)?.[1]) : 0;
+    if (prNumber) this.options.onPullRequest?.(wt, prNumber);
     this.options.onLog?.('info', `review_${action}`, `${action} for worktree ${wt.id}`);
     this.send(res, 200, { message });
   }
@@ -265,6 +271,11 @@ ${renderDiffRows(diff) || '<p>Không có thay đổi.</p>'}
     const item = event === 'issues' ? body.issue : event === 'pull_request' ? body.pull_request : null;
     const repo = String(body.repository?.full_name ?? '');
     const projectName = github.repos.get(repo.toLowerCase());
+    const feedback = projectName ? github.onFeedback?.(projectName, event, body) : null;
+    if (feedback) {
+      this.send(res, 200, { message: feedback });
+      return;
+    }
     // Only people with triage rights can add a label, so the label is the opt-in.
     if (!item || !projectName || body.action !== 'labeled' || body.label?.name !== github.label) {
       this.send(res, 202, { message: 'Ignored.' });

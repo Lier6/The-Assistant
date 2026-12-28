@@ -59,12 +59,14 @@ Token sai hoặc thiếu intent thì service dừng (mã `78`).
 | Nút Merge / Tạo PR trên trang review | tắt | `THE_ASSISTANT_REVIEW_ALLOW_PUBLISH=true` |
 | Model review lại diff (chỉ đọc) | tắt | `THE_ASSISTANT_AUTO_REVIEW=true` |
 | Nhận issue/PR từ GitHub (chỉ phân tích) | tắt | `THE_ASSISTANT_GITHUB_SECRET`, `_GITHUB_REPOS`, `_GITHUB_LABEL` |
+| Đưa lỗi CI và comment PR về thread để agent sửa | tắt | `THE_ASSISTANT_GITHUB_FOLLOWUP=true` (cần webhook ở dòng trên) |
 | CLI tự khai báo | tắt | `THE_ASSISTANT_CLI_ADAPTERS=<file JSON>` |
 | Tự chạy lại khi quota reset | **bật**, chờ tối đa 6 giờ | `THE_ASSISTANT_QUOTA_RESUME_MAX_HOURS=0..168` (`0` = tắt) |
-| Dọn memory định kỳ | tắt | `THE_ASSISTANT_MEMORY_MAINTENANCE_HOURS` (cần triển khai core trước) |
+| Dọn memory định kỳ | tắt | `THE_ASSISTANT_MEMORY_MAINTENANCE_HOURS` (cần triển khai core trước); hoàn tác bằng `/memory maintain action:undo` |
 
 - **Worktree & song song:** worktree mặc định ở `<THE_ASSISTANT_WORKDIR>/.worktrees` (bỏ qua nếu workdir nằm trong repo git chưa đặt `WORKTREE_ROOT` hoặc repo chưa có commit). Cùng thread/thư mục chạy tuần tự; riêng `harness:all` (`discord:fanout`) và subtask `workflow:decompose` (`discord:subtask`) dùng worktree riêng chạy song song tối đa `THE_ASSISTANT_MAX_CONCURRENT_TASKS`.
 - **Hết quota:** khi mọi model đều hết lượt, task quay lại hàng chờ và tự chạy khi quota reset (tối đa 3 lần, còn sau khi restart bot, bấm Stop để hủy). Task `turbo` đã bắt đầu chạy thì không tự chạy lại, tránh lặp thay đổi.
+- **Lỗi CI & comment PR:** khi branch do bot tạo bị CI fail, hoặc người có quyền trên repo (owner, member, collaborator) comment vào PR, bot gom các phản hồi trong 20 giây thành một task sửa ngay trong thread cũ. Agent không tự push; xem lại rồi bấm **Tạo PR** để cập nhật PR. Webhook GitHub cần các event `Workflow runs`, `Pull requests`, `Pull request reviews`, `Pull request review comments`, `Issue comments`, và một địa chỉ GitHub gọi vào được tới `/github` (ví dụ Tailscale Funnel chỉ mở đường dẫn này). Có `gh` đã đăng nhập thì log lỗi được gửi kèm.
 - **Thông báo & review:** bot `@mention` User ID khi chờ duyệt (HITL, pre-exec, `decompose`, hoặc `grill`) và tự đóng nút duyệt cũ khi hết giờ/hủy. Merge/PR bị từ chối khi còn task dùng cùng thread hoặc repo; ai có link review đều xem/comment được; tạo PR cần `git push` + `gh`.
 
 <details>

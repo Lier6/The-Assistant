@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import type { AdapterRegistry } from '../adapters/registry.ts';
 import type { SingleFlightTaskQueue } from '../orchestrator/task-queue.ts';
 import { redactSecrets } from '../policy/redact.ts';
-import type { AssistantStore, WorktreeRecord } from '../store/sqlite-store.ts';
+import type { AssistantStore, TaskQueueRecord, WorktreeRecord } from '../store/sqlite-store.ts';
 import type { GithubTaskRequest, ReviewComment } from './review-server.ts';
 import { readWorktreeDiff } from './worktree-diff.ts';
 
@@ -40,28 +40,41 @@ export function createWorktreeFollowup(deps: {
   };
 }
 
+/** Queues an edit in the worktree's own thread; null when it did not come from one. */
+export function enqueueWorktreeEdit(
+  store: AssistantStore,
+  queue: SingleFlightTaskQueue,
+  wt: WorktreeRecord,
+  prompt: string,
+  requestedBy: string,
+): TaskQueueRecord | null {
+  const origin = wt.taskQueueId ? store.getTask(wt.taskQueueId) : null;
+  // Worktrees are reused per thread; without one a follow-up would start from a clean checkout.
+  if (!origin || !wt.threadId) return null;
+  return queue.enqueueFromCommand({
+    prompt,
+    workdir: origin.workdir,
+    mode: origin.mode === 'plan' ? 'accept-edits' : origin.mode,
+    isolation: 'worktree',
+    source: 'discord:thread',
+    requestedBy,
+    threadId: wt.threadId,
+    channelId: origin.channelId,
+  });
+}
+
 export function enqueueReviewComments(
   store: AssistantStore,
   queue: SingleFlightTaskQueue,
   wt: WorktreeRecord,
   comments: readonly ReviewComment[],
 ): string {
-  const origin = wt.taskQueueId ? store.getTask(wt.taskQueueId) : null;
-  // Worktrees are reused per thread; without one a follow-up would start from a clean checkout.
-  if (!origin || !wt.threadId) return 'Only worktrees created from a Discord thread accept comments.';
-  const task = queue.enqueueFromCommand({
-    prompt: [
-      `Sửa theo nhận xét review trên branch ${wt.branchName}:`,
-      ...comments.map((c) => `- ${c.file}:${c.line} — ${c.text}`),
-    ].join('\n'),
-    workdir: origin.workdir,
-    mode: origin.mode === 'plan' ? 'accept-edits' : origin.mode,
-    isolation: 'worktree',
-    source: 'discord:thread',
-    requestedBy: 'review-web',
-    threadId: wt.threadId,
-    channelId: origin.channelId,
-  });
+  const prompt = [
+    `Sửa theo nhận xét review trên branch ${wt.branchName}:`,
+    ...comments.map((c) => `- ${c.file}:${c.line} — ${c.text}`),
+  ].join('\n');
+  const task = enqueueWorktreeEdit(store, queue, wt, prompt, 'review-web');
+  if (!task) return 'Only worktrees created from a Discord thread accept comments.';
   return `Đã xếp hàng ${task.id} với ${comments.length} comment.`;
 }
 

@@ -2144,7 +2144,7 @@ export function buildHelpEmbed(topic?: string, brandLabel = 'the Assistant'): Re
             '• `/memory view` • `/memory add text:...` • `/memory edit action:patch|remove ...`',
             '• `/memory find query:...` — Tìm lịch sử cũ bằng SQLite FTS5.',
             '• `/memory profile` — Quản lý hồ sơ `USER.md` & duyệt đề xuất thói quen.',
-            '• `/memory maintain action:compact|audit|archive|supersede|promote|sync`',
+            '• `/memory maintain action:compact|audit|archive|supersede|promote|sync|undo`',
           ].join('\n'),
         },
         {

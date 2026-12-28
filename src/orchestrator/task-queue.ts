@@ -4069,8 +4069,25 @@ export class SingleFlightTaskQueue {
               : `✅ Rebuilt Core FTS5 index (\`${res.indexedCount ?? 0}\` indexed, \`${res.skippedFiles?.length ?? 0}\` skipped).`,
           };
         }
+        if (action === 'undo') {
+          if (!this.coreAdapter) {
+            return { content: 'Core adapter is not configured on this runner.', ephemeral: true };
+          }
+          const res = await this.coreAdapter.undoMemoryMaintenance();
+          if (!res.undone) return { content: 'Chưa có lần dọn bài học Core nào để hoàn tác.', ephemeral: true };
+          this.onLog('info', 'core_memory_undo', `Restored ${res.restored.length} Core lesson(s) by ${event.userId}.`);
+          return {
+            content: truncate(redactSecrets([
+              `↩️ Đã hoàn tác lần dọn gần nhất: đưa về **${res.restored.length}** bài học, các bài này sẽ không bị dọn lại.`,
+              ...res.restored.map((r) => `• \`${r.id}\`: ${r.title}`),
+              ...(res.skipped.length > 0
+                ? [`Bỏ qua ${res.skipped.length} bài đã đổi hoặc bị khóa sau đó: ${res.skipped.map((s) => `\`${s.id}\``).join(', ')}`]
+                : []),
+            ].join('\n')), 1900),
+          };
+        }
         return {
-          content: `Invalid /memory action "${action}". Allowed: view, add, patch, remove, compact, audit, archive, supersede, promote, sync.`,
+          content: `Invalid /memory action "${action}". Allowed: view, add, patch, remove, compact, audit, archive, supersede, promote, sync, undo.`,
           ephemeral: true,
         };
       } catch (err) {

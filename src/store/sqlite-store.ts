@@ -234,6 +234,8 @@ export interface WorktreeRecord {
   aheadCommits: number;
   lastDiffStat: string | null;
   harness: string | null;
+  /** GitHub pull request opened from this branch, once known. */
+  prNumber: number | null;
   createdAt: string;
   lastUsedAt: string;
   cleanedAt: string | null;
@@ -264,6 +266,7 @@ export interface UpdateWorktreeInput {
   harness?: string | null;
   lastUsedAt?: string;
   cleanedAt?: string | null;
+  prNumber?: number | null;
 }
 
 export interface LearnBundleLessonItem {
@@ -641,6 +644,7 @@ interface WorktreeRow {
   ahead_commits: number;
   last_diff_stat: string | null;
   harness?: string | null;
+  pr_number?: number | null;
   created_at: string;
   last_used_at: string;
   cleaned_at: string | null;
@@ -854,6 +858,7 @@ function mapWorktree(row: WorktreeRow): WorktreeRecord {
     aheadCommits: Number(row.ahead_commits ?? 0),
     lastDiffStat: row.last_diff_stat ?? null,
     harness: row.harness ?? null,
+    prNumber: row.pr_number ?? null,
     createdAt: row.created_at,
     lastUsedAt: row.last_used_at,
     cleanedAt: row.cleaned_at ?? null,
@@ -1101,6 +1106,9 @@ export class AssistantStore {
     const existing = new Set(columns.map((col) => col.name));
     if (!existing.has('harness')) {
       this.db.exec('ALTER TABLE worktrees ADD COLUMN harness TEXT;');
+    }
+    if (!existing.has('pr_number')) {
+      this.db.exec('ALTER TABLE worktrees ADD COLUMN pr_number INTEGER;');
     }
   }
 
@@ -2285,6 +2293,10 @@ export class AssistantStore {
     if (patch.harness !== undefined) {
       sets.push('harness = ?');
       params.push(patch.harness === null ? null : patch.harness.trim() || null);
+    }
+    if (patch.prNumber !== undefined) {
+      sets.push('pr_number = ?');
+      params.push(patch.prNumber);
     }
     if (patch.lastUsedAt !== undefined) {
       sets.push('last_used_at = ?');
