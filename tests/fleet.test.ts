@@ -207,3 +207,53 @@ test('FleetMonitor emits offline alert once and recovery alert when back online'
     store.close();
   }
 });
+
+test('FleetMonitor.stop() waits for a check in progress before the store closes', async () => {
+  const store = new AssistantStore({ dbPath: ':memory:' });
+  let finishProbe = (): void => {};
+  const probing = new Promise<void>((resolve) => { finishProbe = resolve; });
+  const logs: string[] = [];
+  const monitor = new FleetMonitor({
+    store,
+    config: parseFleetConfig({
+      THE_ASSISTANT_FLEET_ENABLED: 'true',
+      THE_ASSISTANT_FLEET_TOKEN: '0123456789abcdef0123456789abcdef',
+      THE_ASSISTANT_FLEET_PING_TARGETS: 'phone:android=100.64.0.1',
+    }),
+    pingProbe: async () => {
+      await probing;
+      return { reachable: true };
+    },
+    onAlert: async () => {},
+    onLog: (_level, eventType) => logs.push(eventType),
+  });
+  monitor.start();
+  let stopped = false;
+  const stopping = monitor.stop().then(() => { stopped = true; });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(stopped, false);
+  finishProbe();
+  await stopping;
+  store.close();
+  assert.deepEqual(logs, []);
+});
+
+test('FleetMonitor logs a failed check instead of crashing the daemon', async () => {
+  const store = new AssistantStore({ dbPath: ':memory:' });
+  const logs: string[] = [];
+  const monitor = new FleetMonitor({
+    store,
+    config: parseFleetConfig({
+      THE_ASSISTANT_FLEET_ENABLED: 'true',
+      THE_ASSISTANT_FLEET_TOKEN: '0123456789abcdef0123456789abcdef',
+      THE_ASSISTANT_FLEET_PING_TARGETS: 'phone:android=100.64.0.1',
+    }),
+    pingProbe: async () => { throw new Error('probe broke'); },
+    onAlert: async () => {},
+    onLog: (_level, eventType) => logs.push(eventType),
+  });
+  monitor.start();
+  await monitor.stop();
+  store.close();
+  assert.deepEqual(logs, ['fleet.check_failed']);
+});

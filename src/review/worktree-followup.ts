@@ -35,6 +35,10 @@ export function createWorktreeFollowup(deps: {
       conversational: true,
       allowPlainTextChatFallback: true,
       untrustedInputs: [{ label: 'worktree_diff', source: wt.branchName, content: diff.slice(0, 60_000) }],
+    }).catch(async (err) => {
+      const reason = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 500);
+      await deps.send(input.channelId, `⚠️ **Chưa auto-review được**, diff này chưa ai soát: ${reason}`);
+      throw err;
     });
     const review = redactSecrets((result.handoff.reply || result.handoff.summary).trim());
     await deps.send(input.channelId, `🧐 **Auto-review**\n${review.slice(0, 1800)}`);

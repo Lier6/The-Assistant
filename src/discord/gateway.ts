@@ -355,6 +355,30 @@ function parseRetryAfterHeaderSec(headers?: { get(name: string): string | null }
   return undefined;
 }
 
+const RATE_LIMIT_MAX_RETRIES = 4;
+const RATE_LIMIT_MAX_WAIT_MS = 15_000;
+
+/**
+ * Waits and resends on HTTP 429. Discord did not process a rate-limited request,
+ * so resending cannot duplicate a message. Longer waits are returned to the caller.
+ */
+function withRateLimitRetry(fetchImpl: FetchLike): FetchLike {
+  return async (input, init) => {
+    for (let retry = 0; ; retry += 1) {
+      const res = await fetchImpl(input, init);
+      if (res.status !== 429 || retry >= RATE_LIMIT_MAX_RETRIES) return res;
+      const text = await res.text();
+      const waitSec = parseErrorMeta(text).retryAfterSec ?? parseRetryAfterHeaderSec(res.headers) ?? 1;
+      const waitMs = Math.ceil(waitSec * 1000) + 50;
+      if (waitMs > RATE_LIMIT_MAX_WAIT_MS) {
+        // The body can be read only once: hand back what was read.
+        return { ok: false, status: 429, headers: res.headers, text: async () => text, json: async () => JSON.parse(text) };
+      }
+      await sleepWithAbort(waitMs, init?.signal ?? undefined);
+    }
+  };
+}
+
 export class DiscordGatewayClient implements HitlNotifier {
   private readonly config: DiscordConfig;
   private readonly onHitlDecision: DiscordGatewayClientOptions['onHitlDecision'];
@@ -371,6 +395,8 @@ export class DiscordGatewayClient implements HitlNotifier {
   private readonly onFatal?: DiscordGatewayClientOptions['onFatal'];
   private readonly webSocketFactory: WebSocketFactory;
   private readonly fetchImpl: FetchLike;
+  /** Without the 429 retry, for callers that run their own. */
+  private readonly rawFetch: FetchLike;
   private readonly intents: number;
   private readonly reconnectDelayMs: number;
   private readonly maxReconnectDelayMs: number;
@@ -419,7 +445,8 @@ export class DiscordGatewayClient implements HitlNotifier {
     this.onFatal = options.onFatal;
     this.webSocketFactory = options.webSocketFactory
       ?? ((url: string) => new WebSocket(url) as unknown as WebSocketLike);
-    this.fetchImpl = options.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
+    this.rawFetch = options.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
+    this.fetchImpl = withRateLimitRetry(this.rawFetch);
     this.intents = options.intents ?? options.config.gatewayIntents ?? DEFAULT_DISCORD_GATEWAY_INTENTS;
     const rawDelay = options.reconnectDelayMs;
     this.reconnectDelayMs = typeof rawDelay === 'number' && Number.isFinite(rawDelay) && rawDelay >= 0
@@ -580,7 +607,7 @@ export class DiscordGatewayClient implements HitlNotifier {
           body: serializedBody,
           ...(input.signal ? { signal: input.signal } : {}),
         };
-        res = await this.fetchImpl(url, init);
+        res = await this.rawFetch(url, init);
       } catch (err) {
         if (input.signal?.aborted || isAbortError(err)) {
           return { ok: false, kind: 'aborted', attempts: attempt, error: 'Aborted' };

@@ -1027,12 +1027,13 @@ export const SLASH_COMMAND_DEFINITIONS: readonly DiscordSlashCommandDefinition[]
       {
         name: 'scope',
         description: 'Quota view to inspect (default: limit).',
-        description_localizations: { vi: 'Chế độ xem: limit (tài khoản) hoặc project.' },
+        description_localizations: { vi: 'Chế độ xem: limit (tài khoản), project hoặc tasks.' },
         type: 3,
         required: false,
         choices: [
           { name: 'limit — Live account quota & reset timers', name_localizations: { vi: 'limit — Hạn mức tài khoản & giờ reset' }, value: 'limit' },
           { name: 'project — Usage share % by project', name_localizations: { vi: 'project — % tỷ trọng, bucket & model theo project' }, value: 'project' },
+          { name: 'tasks — Task outcomes, follow-ups & duration', name_localizations: { vi: 'tasks — Kết quả, số lượt sửa & thời gian' }, value: 'tasks' },
         ],
       },
       {

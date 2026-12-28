@@ -39,7 +39,7 @@ test('/usage command is registered with scope, period, and target choices', () =
   assert.ok(scopeOpt);
   assert.deepEqual(
     scopeOpt.choices?.map((c) => c.value),
-    ['limit', 'project'],
+    ['limit', 'project', 'tasks'],
   );
   const periodOpt = def.options?.find((o) => o.name === 'period');
   assert.ok(periodOpt);
@@ -784,6 +784,48 @@ test('Radar thread /usage resolves retroactive channel_id fallback, write-time R
     }
   } finally {
     queue.stop();
+    store.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('/usage scope:tasks reports outcomes and follow-ups for a thread and for all projects', async () => {
+  const tmpDir = createTempDir('cloud-assistant-usage-tasks-');
+  const store = new AssistantStore({ dbPath: ':memory:' });
+  const project = store.upsertProject({ name: 'alpha', workdir: tmpDir, discordChannelId: '300000000000000001' });
+  const finish = (threadId: string, status: 'completed' | 'failed', source = 'discord:thread'): void => {
+    store.upsertThread({ threadId, projectId: project.id, title: `Job ${threadId}` });
+    const task = store.enqueueTask({ prompt: 'x', workdir: tmpDir, source, requestedBy: 'u1', threadId });
+    store.claimNextQueuedTask();
+    store.updateTaskStatus(task.id, status);
+  };
+  finish('t1', 'completed');
+  finish('t2', 'failed');
+  finish('t2', 'completed');
+  finish('t2', 'completed', 'discord:compact'); // housekeeping is not counted
+  try {
+    const all = store.getTaskStats();
+    assert.deepEqual(
+      [all.finished, all.completed, all.failed, all.jobs, all.oneShotJobs],
+      [3, 2, 1, 2, 1],
+    );
+    assert.equal(store.getTaskStats({ period: '24h', nowMs: Date.now() + 3 * 86_400_000 }).finished, 0);
+
+    const queue = new SingleFlightTaskQueue({
+      store,
+      workdirPolicy: { defaultRoot: tmpDir, allowedRoots: [tmpDir] },
+      engine: { async executeTask() { throw new Error('not used'); } },
+    });
+    const ask = (target: string) => queue.handleSlashCommand({
+      interactionId: '1', interactionToken: 'tok', applicationId: 'app', userId: 'u1',
+      channelId: 't2', commandName: 'usage', options: { scope: 'tasks', target },
+    });
+    const thread = embedText((await ask('current')).embeds![0]!);
+    assert.match(thread, /Job t2/);
+    assert.match(thread, /1 xong \(50%\) • ❌ 1/);
+    assert.match(thread, /0\/1 việc .* 2\.0 lượt\/việc/);
+    assert.match(embedText((await ask('all')).embeds![0]!), /1\/2 việc \(50%\)/);
+  } finally {
     store.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

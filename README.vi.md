@@ -142,7 +142,7 @@ Mặc định **bật (`all`)** cho cả 3 CLI:
 | Lệnh | Tác dụng |
 | --- | --- |
 | `/status` | xem tác vụ đang chạy, hàng chờ, thẻ HITL đang mở, cooldown và cấu hình dự án (kèm nút Tạm dừng / Tiếp tục). |
-| `/usage [scope:limit\|project] [period:all\|7d\|24h] [target:current\|all]` | xem thanh quota AI còn lại, đếm ngược reset và tỷ trọng dùng theo từng dự án (usage Claude được tách riêng với quota `agy`). |
+| `/usage [scope:limit\|project\|tasks] [period:all\|7d\|24h] [target:current\|all]` | xem thanh quota AI còn lại, đếm ngược reset và tỷ trọng dùng theo từng dự án; `scope:tasks` xem tỉ lệ xong, số lượt sửa và thời gian (usage Claude được tách riêng với quota `agy`). |
 | `/fleet [node]` | xem sức khỏe các máy cá nhân qua Tailscale (tùy chọn, chỉ đọc). |
 
 <details>

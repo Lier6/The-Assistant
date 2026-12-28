@@ -1,5 +1,5 @@
 import { redactSecrets } from '../policy/redact.ts';
-import type { ClaudeProjectUsageRow, ClaudeUsageSummaryRow, ProjectUsageAnalytics, ThreadUsageAnalytics } from '../store/sqlite-store.ts';
+import type { ClaudeProjectUsageRow, ClaudeUsageSummaryRow, ProjectUsageAnalytics, TaskStats, ThreadUsageAnalytics } from '../store/sqlite-store.ts';
 import {
   SKILL_RECOMMENDATION_BUTTON_LABELS_VI,
   type AiSkillImpactReview,
@@ -2208,6 +2208,46 @@ export function buildHelpEmbed(topic?: string, brandLabel = 'the Assistant'): Re
     ],
     footer: { text: 'Chuyên mục: /help topic:model • tasks • project • memory • radar' },
     timestamp: new Date().toISOString(),
+  };
+}
+
+export function buildTaskStatsEmbed(title: string, stats: TaskStats): Record<string, unknown> {
+  const pct = (part: number, total: number): string => (total > 0 ? `${Math.round((part / total) * 100)}%` : '–');
+  const time = (ms: number): string => {
+    const sec = Math.round(ms / 1000);
+    if (sec < 60) return `${sec}s`;
+    if (sec < 3600) return `${Math.floor(sec / 60)}m ${sec % 60}s`;
+    return `${Math.floor(sec / 3600)}h ${Math.floor((sec % 3600) / 60)}m`;
+  };
+  return {
+    title: truncate(redactSecrets(title), 256),
+    color: 0x5865f2,
+    fields: [
+      {
+        name: 'Lượt chạy',
+        value: `✅ ${stats.completed} xong (${pct(stats.completed, stats.finished)}) • ❌ ${stats.failed} lỗi/từ chối • ⏹️ ${stats.cancelled} dừng`,
+      },
+      {
+        name: 'Xong ngay lượt đầu',
+        value: `${stats.oneShotJobs}/${stats.jobs} việc (${pct(stats.oneShotJobs, stats.jobs)}) • trung bình ${(stats.finished / Math.max(1, stats.jobs)).toFixed(1)} lượt/việc`,
+      },
+      {
+        name: 'Thời gian (gồm chờ duyệt)',
+        value: stats.medianDurationMs === null
+          ? '–'
+          : `Trung vị ${time(stats.medianDurationMs)} • tổng ${time(stats.totalDurationMs)}`,
+      },
+      {
+        name: 'Theo CLI',
+        value: truncate(
+          stats.workers.slice(0, 8)
+            .map((w) => `\`${redactSecrets(w.worker)}\`: ${w.completed}/${w.finished} xong`)
+            .join('\n') || '–',
+          1024,
+        ),
+      },
+    ],
+    footer: { text: '"Xong" là AI chạy hết lượt, chưa chắc đã đúng. Một việc = một thread.' },
   };
 }
 

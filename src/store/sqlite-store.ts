@@ -135,6 +135,21 @@ export interface ProjectUsageAnalytics {
   modelBreakdown: ProjectUsageModelRow[];
   lastUpdatedAt: string | null;
 }
+/** Outcomes of user tasks. A "job" is one Discord thread, or a lone task outside threads. */
+export interface TaskStats {
+  finished: number;
+  completed: number;
+  failed: number;
+  cancelled: number;
+  jobs: number;
+  /** Jobs whose only task completed: no follow-up was needed. */
+  oneShotJobs: number;
+  /** From start to finish, including time spent waiting for approval. */
+  medianDurationMs: number | null;
+  totalDurationMs: number;
+  workers: Array<{ worker: string; finished: number; completed: number }>;
+}
+
 export interface ThreadUsageBucketDetail {
   bucket: string;
   usedPercentTotal: number;
@@ -3760,6 +3775,82 @@ export class AssistantStore {
         event.costUsd,
         event.recordedAt?.trim() || nowIso(),
       );
+  }
+
+  /** Outcomes of finished user tasks, scoped to a thread, a project folder, or everything. */
+  getTaskStats(options: {
+    threadId?: string;
+    workdir?: string;
+    period?: ProjectUsagePeriod;
+    nowMs?: number;
+  } = {}): TaskStats {
+    // Housekeeping tasks (compact, learn, radar) say nothing about the quality of the work.
+    const where = [
+      "t.status IN ('completed', 'failed', 'cancelled')",
+      "t.source NOT IN ('discord:compact', 'discord:learn')",
+      "t.source NOT LIKE '%radar%'",
+      "t.source NOT LIKE 'hot_repo%'",
+      "t.source NOT LIKE '%skill%'",
+    ];
+    const params: string[] = [];
+    if (options.threadId) {
+      where.push('t.thread_id = ?');
+      params.push(options.threadId);
+    } else if (options.workdir) {
+      where.push('t.workdir = ?');
+      params.push(options.workdir);
+    }
+    if (options.period === '24h' || options.period === '7d') {
+      const spanMs = (options.period === '24h' ? 24 : 7 * 24) * 60 * 60_000;
+      where.push('t.finished_at >= ?');
+      params.push(new Date((options.nowMs ?? Date.now()) - spanMs).toISOString());
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT t.status, COALESCE(t.thread_id, t.id) AS job, t.started_at AS startedAt,
+                t.finished_at AS finishedAt, r.worker_name AS worker
+           FROM task_queue t LEFT JOIN runs r ON r.id = t.run_id
+          WHERE ${where.join(' AND ')}`,
+      )
+      .all(...params) as unknown as Array<{
+        status: 'completed' | 'failed' | 'cancelled';
+        job: string;
+        startedAt: string | null;
+        finishedAt: string | null;
+        worker: string | null;
+      }>;
+
+    const counts = { completed: 0, failed: 0, cancelled: 0 };
+    const jobs = new Map<string, { tasks: number; completed: number }>();
+    const workers = new Map<string, { finished: number; completed: number }>();
+    const durations: number[] = [];
+    for (const row of rows) {
+      const done = row.status === 'completed' ? 1 : 0;
+      counts[row.status] += 1;
+      const job = jobs.get(row.job) ?? { tasks: 0, completed: 0 };
+      jobs.set(row.job, { tasks: job.tasks + 1, completed: job.completed + done });
+      const name = row.worker ?? 'unknown';
+      const worker = workers.get(name) ?? { finished: 0, completed: 0 };
+      workers.set(name, { finished: worker.finished + 1, completed: worker.completed + done });
+      if (row.startedAt && row.finishedAt) {
+        durations.push(Math.max(0, Date.parse(row.finishedAt) - Date.parse(row.startedAt)));
+      }
+    }
+    durations.sort((a, b) => a - b);
+    const mid = Math.floor(durations.length / 2);
+    return {
+      finished: rows.length,
+      ...counts,
+      jobs: jobs.size,
+      oneShotJobs: [...jobs.values()].filter((j) => j.tasks === 1 && j.completed === 1).length,
+      medianDurationMs: durations.length === 0
+        ? null
+        : durations.length % 2 === 1 ? durations[mid]! : (durations[mid - 1]! + durations[mid]!) / 2,
+      totalDurationMs: durations.reduce((sum, ms) => sum + ms, 0),
+      workers: [...workers.entries()]
+        .map(([worker, w]) => ({ worker, ...w }))
+        .sort((a, b) => b.finished - a.finished),
+    };
   }
 
   /** Claude usage by model, scoped to a thread, a project, or everything. */

@@ -56,6 +56,8 @@ export class FleetMonitor {
 
   private timer: NodeJS.Timeout | null = null;
   private inFlight = false;
+  private stopped = false;
+  private running: Promise<void> = Promise.resolve();
 
   constructor(options: FleetMonitorOptions) {
     this.store = options.store;
@@ -68,19 +70,33 @@ export class FleetMonitor {
 
   start(): void {
     if (!this.config.enabled || this.timer) return;
+    this.stopped = false;
     // Initial check shortly after startup without blocking boot
-    void this.tick();
-    this.timer = setInterval(() => {
-      void this.tick();
-    }, this.config.checkIntervalMs);
+    this.runTick();
+    this.timer = setInterval(() => this.runTick(), this.config.checkIntervalMs);
     this.timer.unref?.();
   }
 
+  /** Waits for a check in progress, so the caller can close the store afterwards. */
   async stop(): Promise<void> {
+    this.stopped = true;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
     }
+    await this.running;
+  }
+
+  /** A failed check must not crash the daemon; the next one retries. */
+  private runTick(): void {
+    if (this.inFlight) return;
+    this.running = this.tick().then(
+      () => {},
+      (err) => {
+        const msg = redactSecrets(err instanceof Error ? err.message : String(err));
+        this.onLog('warn', 'fleet.check_failed', `Fleet check failed: ${msg}`);
+      },
+    );
   }
 
   async notifyNodeRecovered(node: FleetNodeRecord, wasOfflineAlerted: boolean): Promise<void> {
@@ -118,6 +134,7 @@ export class FleetMonitor {
           continue;
         }
         const probe = await this.pingProbe(target);
+        if (this.stopped) return emitted;
         if (probe.reachable) {
           const wasOfflineAlerted = Boolean(existing?.offlineAlerted);
           let nextMetrics: Record<string, unknown> = {};

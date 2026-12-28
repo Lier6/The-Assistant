@@ -142,7 +142,7 @@ A bad token or missing intent stops the service (exit `78`).
 | Command | What it does |
 | --- | --- |
 | `/status` | see active task, queue, open approval cards, cooldowns, and project settings (with Pause/Resume buttons). |
-| `/usage [scope:limit\|project] [period:all\|7d\|24h] [target:current\|all]` | check remaining AI quota bars, reset countdowns, and per-project usage (Claude usage is tracked separately from `agy` quota). |
+| `/usage [scope:limit\|project\|tasks] [period:all\|7d\|24h] [target:current\|all]` | check remaining AI quota bars, reset countdowns, and per-project usage; `scope:tasks` shows completion rate, follow-ups, and duration (Claude usage is tracked separately from `agy` quota). |
 | `/fleet [node]` | check health of your personal Tailscale machines (optional, read-only). |
 
 <details>

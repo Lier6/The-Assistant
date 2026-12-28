@@ -43,6 +43,7 @@ import {
   buildStatusPanelComponents,
   buildTaskProgressCardPayload,
   buildTaskProgressFinishedPayload,
+  buildTaskStatsEmbed,
   buildUsageQuotaEmbed,
   sanitizeDiscordMarkdownLinks,
   splitDiscordReply,
@@ -2924,7 +2925,7 @@ export class SingleFlightTaskQueue {
         };
       }
 
-      if (scope === 'project') {
+      if (scope === 'project' || scope === 'tasks') {
         if (rawPeriod !== 'all' && rawPeriod !== '7d' && rawPeriod !== '24h') {
           return {
             content: `Unknown \`/usage\` period \`${redactSecrets(rawPeriod)}\`. Use \`all\`, \`7d\`, or \`24h\`.`,
@@ -2940,6 +2941,25 @@ export class SingleFlightTaskQueue {
         const { project: channelProj, thread: resolvedThread } = rawTarget === 'all'
           ? { project: null, thread: null }
           : await this.resolveProjectForChannelAsync(event.channelId);
+        if (scope === 'tasks') {
+          const statsThread = rawTarget === 'current' && event.channelId
+            ? resolvedThread ?? this.store.getThread(event.channelId)
+            : null;
+          const stats = this.store.getTaskStats({
+            ...(statsThread ? { threadId: statsThread.threadId } : channelProj ? { workdir: channelProj.workdir } : {}),
+            period: rawPeriod as ProjectUsagePeriod,
+            nowMs: this.nowFn(),
+          });
+          const label = statsThread ? (statsThread.title || 'Current Thread') : (channelProj?.name ?? 'All Projects');
+          if (stats.finished === 0) {
+            return { content: `No finished tasks for **${redactSecrets(label)}** (${rawPeriod}).`, ephemeral: true };
+          }
+          return {
+            content: '',
+            embeds: [buildTaskStatsEmbed(`Task Outcomes (${label} • ${rawPeriod})`, stats)],
+            ephemeral: true,
+          };
+        }
         if (rawTarget === 'current' && event.channelId) {
           const threadRecord = resolvedThread ?? this.store.getThread(event.channelId);
           const radarProp = this.store.findHotRepoProposalByChannelId(event.channelId);
@@ -3034,7 +3054,7 @@ export class SingleFlightTaskQueue {
       }
 
       return {
-        content: `Unknown \`/usage\` scope \`${redactSecrets(scope)}\`. Use \`limit\` or \`project\`.`,
+        content: `Unknown \`/usage\` scope \`${redactSecrets(scope)}\`. Use \`limit\`, \`project\` or \`tasks\`.`,
         ephemeral: true,
       };
     }
