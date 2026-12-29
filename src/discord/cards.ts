@@ -2179,7 +2179,7 @@ export function buildHelpEmbed(topic?: string, brandLabel = 'the Assistant'): Re
       fields: [
         {
           name: 'Subcommand `/radar`',
-          value: '`/radar status` • `/radar scan [topic] [limit] [days] [dry_run]` • `/radar list` • `/radar reset` • `/radar cleanup`\nTrong kênh project: `/radar profile` • `/radar enable` • `/radar disable`',
+          value: '`/radar status` • `/radar scan [topic] [limit] [days] [dry_run]` • `/radar list` • `/radar reset` • `/radar cleanup`\nTrong kênh project: `/radar profile [topics]` • `/radar enable` • `/radar disable`',
         },
         {
           name: 'Quy trình 4 bước trên thẻ tương tác',

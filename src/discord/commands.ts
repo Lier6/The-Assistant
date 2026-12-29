@@ -952,6 +952,16 @@ export const SLASH_COMMAND_DEFINITIONS: readonly DiscordSlashCommandDefinition[]
         description: 'Propose this project search profile for approval.',
         description_localizations: { vi: 'Đề xuất hồ sơ tìm repo cho project này.' },
         type: 1,
+        options: [
+          {
+            name: 'topics',
+            description: 'Your own topics, comma-separated, up to 3 (e.g. 3d-printing,openscad).',
+            description_localizations: { vi: 'Tự chọn tối đa 3 chủ đề, cách nhau dấu phẩy (vd: 3d-printing,openscad).' },
+            type: 3,
+            required: false,
+            max_length: 200,
+          },
+        ],
       },
       {
         name: 'enable',

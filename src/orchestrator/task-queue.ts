@@ -152,7 +152,9 @@ import {
   formatProjectRadarProfile,
   loadProjectRadarState,
   newDraftId,
+  parseOwnerTopics,
   proposeProjectRadarProfile,
+  RADAR_PROJECT_MAX_TOPICS,
   RADAR_PROJECT_REJECT_TTL_MS,
   RADAR_PROJECT_RETRY_MS,
   type ProjectRadarPick,
@@ -4326,7 +4328,7 @@ export class SingleFlightTaskQueue {
       const action = sub || (event.options.action ?? 'status').trim().toLowerCase() || 'status';
       try {
         if (action === 'profile' || action === 'enable' || action === 'disable') {
-          return await this.handleProjectRadarCommand(action, event.channelId);
+          return await this.handleProjectRadarCommand(action, event.channelId, event.options.topics);
         }
 
         if (action === 'status') {
@@ -6738,6 +6740,7 @@ export class SingleFlightTaskQueue {
   private async handleProjectRadarCommand(
     action: 'profile' | 'enable' | 'disable',
     channelId: string,
+    rawTopics = '',
   ): Promise<{ content: string; ephemeral?: boolean; components?: Array<Record<string, unknown>> }> {
     const { project } = await this.resolveProjectForChannelAsync(channelId);
     if (!project) {
@@ -6758,10 +6761,24 @@ export class SingleFlightTaskQueue {
     }
 
     const workdir = resolveContainedWorkdir(project.workdir, this.workdirPolicy);
-    const profile = proposeProjectRadarProfile(workdir, collectPrivateNames(this.store.listProjects(500)));
+    const privateNames = collectPrivateNames(this.store.listProjects(500));
+    const owner = parseOwnerTopics(rawTopics, privateNames);
+    if (owner.invalid.length > 0) {
+      return {
+        content: redactSecrets(truncate(
+          `Không dùng được: ${owner.invalid.map((t) => `\`${t}\``).join(', ')}. Chủ đề chỉ gồm chữ không dấu, số và \`-\`, và không được chứa tên riêng của project.`,
+          1900,
+        )),
+        ephemeral: true,
+      };
+    }
+    if (owner.topics.length > RADAR_PROJECT_MAX_TOPICS) {
+      return { content: `Chỉ chọn được tối đa ${RADAR_PROJECT_MAX_TOPICS} chủ đề.`, ephemeral: true };
+    }
+    const profile = proposeProjectRadarProfile(workdir, privateNames, owner.topics);
     if (profile.topics.length === 0) {
       return {
-        content: 'Không rút được chủ đề nào từ `README.md`/`package.json`. Thêm mô tả công nghệ hoặc `keywords` rồi chạy lại.',
+        content: 'Không rút được chủ đề nào từ `README.md`/`package.json`. Tự chọn bằng `/radar profile topics:chủ-đề-1,chủ-đề-2`, hoặc bổ sung README.',
         ephemeral: true,
       };
     }

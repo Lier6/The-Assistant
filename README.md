@@ -200,12 +200,12 @@ Copy `the-core/config/routing.preset.agy-claude.example.json` to `the-core/confi
 
 Radar looks for repositories that may help each bound project. The schedule is **on** by default (every 3 days), but a project is only scanned after you approve its profile.
 
-1. In the project channel, run `/radar profile`. The bot reads `README.md` and `package.json` locally and proposes topics (with the README section behind each), keywords and things to avoid.
+1. In the project channel, run `/radar profile`. The bot reads `README.md` and `package.json` locally and proposes topics (with the README section behind each), keywords and things to avoid. If the guess is off, choose up to 3 topics yourself: `/radar profile topics:3d-printing,openscad`.
 2. Press **Duyệt và bật** (Approve and enable), **Chỉ duyệt** (Approve only) or **Bỏ** (Discard). Nothing is scanned before approval.
 3. `/radar enable` / `/radar disable` turns it on or off per project. `/radar scan` in the project channel scans that project now (`dry_run:true` to preview; `limit` and `days` only apply to shared scans).
 
 - **Privacy:** only approved topics (up to 3) are sent to GitHub. Terms that equal or contain a project, package or folder name are blocked (names under 4 characters: blocked when they are a whole segment, like `k7q` in `k7q-server`). Proposals come from a list of common technologies plus the `keywords` in `package.json`, so read them before approving.
-- **Limits:** each scan searches up to 3 topics (up to 2 more pages each when page one has too few new repos), reads 5 READMEs and posts 2 cards. Repos that already have a card (even a rejected one) are skipped; repos that do not fit the project are skipped for 30 days or until you approve a new profile. If nothing fits, nothing is posted.
+- **Limits:** each scan searches up to 3 topics (up to 2 more pages each when page one has too few new repos), reads 5 READMEs and posts 2 cards. Repos that already have a card (even a rejected one) are skipped; repos that match no topic, or fewer than two terms, are skipped for 30 days or until you approve a new profile. If nothing fits, nothing is posted.
 - **Cards:** posted in the project's forum (or in the channel itself if it is not a forum), with what the repo may help, its license and last update. Chat in a card thread is always read-only.
 - **Language:** repos in any language are considered. Cards follow your Discord language, or `THE_ASSISTANT_RADAR_LANG` when set; one light model call translates the summary before posting (the original is kept if that fails). Card labels exist in Vietnamese and English.
 - **Schedule:** each approved and enabled project is scanned every `THE_ASSISTANT_RADAR_INTERVAL_HOURS` (default 72), one due project per tick. Set `THE_ASSISTANT_RADAR_ENABLED=false` to stop scheduled scans. Failures retry after 24 hours.

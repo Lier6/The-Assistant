@@ -14,6 +14,7 @@ import {
 import {
   collectPrivateNames,
   isPrivateTerm,
+  parseOwnerTopics,
   loadProjectRadarState,
   proposeProjectRadarProfile,
   selectProjectRadarPicks,
@@ -131,6 +132,39 @@ test('keywords match descriptions written with spaces, underscores or plurals', 
   assert.deepEqual(pick('ai_agent for 3D printing'), ['ai-agent', '3d-printing']);
   assert.equal(pick('Discord bottle and an AI agenda'), undefined);
   assert.equal(pick('Awesome list: Discord bot, AI agent'), undefined);
+});
+
+test('topics describe the project, not the tools around it', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'radar-topics-'));
+  fs.writeFileSync(path.join(dir, 'README.md'), [
+    '# Hub for CAD and 3D printing',
+    'Design with OpenSCAD, export STL.',
+    '## Tools',
+    'Node.js scripts and Python helpers, driven from the CLI. Run git checkout first.',
+    '```bash', ...Array.from({ length: 12 }, () => 'node tools/run.mjs # nodejs redis'), '```',
+    '## Chat',
+    'Discuss in Discord Forum #hub. The bot posts to Discord.',
+  ].join('\n'));
+  const auto = proposeProjectRadarProfile(dir, ['3d']);
+  assert.deepEqual(auto.topics.map((t) => t.term).sort(), ['3d-printing', 'cad', 'openscad']);
+  assert.deepEqual([...auto.keywords].sort(), ['cli', 'nodejs', 'python']);
+
+  const own = proposeProjectRadarProfile(dir, ['3d'], ['mesh', 'cad']);
+  assert.deepEqual(own.topics, [{ term: 'mesh', section: '' }, { term: 'cad', section: '' }]);
+  assert.ok(own.keywords.includes('openscad') && !own.keywords.includes('cad'));
+  const { picks } = selectProjectRadarPicks('hub', own, [
+    item('a/mesh', { description: 'mesh repair for openscad', topics: [] }),
+    item('a/side', { description: 'python cli in nodejs', topics: [] }),
+  ], new Set());
+  assert.deepEqual(picks.map((p) => p.repoFullName), ['a/mesh']);
+  assert.match(picks[0].helps, /^Có thể giúp hub \(khớp: mesh, openscad\)/);
+
+  assert.deepEqual(parseOwnerTopics(' 3D Printing, 3d-models,cad,CAD ', ['3d']), { topics: ['3d-printing', '3d-models', 'cad'], invalid: [] });
+  assert.deepEqual(parseOwnerTopics('c++,zebra-app,in 3d đẹp', ['zebra']), { topics: [], invalid: ['c++', 'zebra-app', 'in-3d-đẹp'] });
+
+  // Generic terms are still better than nothing.
+  fs.writeFileSync(path.join(dir, 'README.md'), '# Helper\nA Python CLI.');
+  assert.deepEqual(proposeProjectRadarProfile(dir, []).topics.map((t) => t.term).sort(), ['cli', 'python']);
 });
 
 test('short private names are blocked as segments without blocking public vocabulary', () => {
@@ -314,6 +348,13 @@ test('per-project radar: approval, opt-in, private config, own forum, dedupe, si
     assert.match((await slash(FORUM, 'scan')).content, /chưa có hồ sơ được duyệt/);
     assert.equal(await queue.runDueProjectRadarScan(), false);
     assert.equal(scans.length, 0);
+
+    // Owner topics: checked first, then shown for approval like any other draft.
+    assert.match((await slash(FORUM, 'profile', { topics: 'zebrapkg-tools' })).content, /Không dùng được: `zebrapkg-tools`/);
+    assert.match((await slash(FORUM, 'profile', { topics: 'a1,b2,c3,d4' })).content, /tối đa 3/);
+    assert.equal(loadProjectRadarState(store, alpha.id).draft, null);
+    assert.match((await slash(FORUM, 'profile', { topics: 'mesh' })).content, /`mesh` — bạn chọn/);
+    assert.equal(loadProjectRadarState(store, alpha.id).approved, null);
 
     // A replaced draft cannot be approved.
     await slash(FORUM, 'profile');

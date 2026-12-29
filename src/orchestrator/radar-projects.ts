@@ -23,6 +23,12 @@ const MAX_SOURCE_BYTES = 64 * 1024;
 const TERM_RE = /^[a-z0-9][a-z0-9._+-]{1,40}$/;
 const REPO_NAME_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const DEPS_SECTION = 'Dependencies (package.json)';
+/** GitHub topic format. */
+const TOPIC_RE = /^[a-z0-9][a-z0-9-]{1,40}$/;
+/** The title and intro say what a project is; later sections also name its tools. */
+const INTRO_WEIGHT = 3;
+/** A topic needs at least this share of the best topic's score. */
+const MIN_TOPIC_SHARE = 0.25;
 const DEFAULT_AVOID = ['awesome', 'awesome-list', 'tutorial', 'course', 'boilerplate'];
 
 /** Public tech vocabulary. Nothing outside it (and package.json keywords) is ever proposed. */
@@ -30,8 +36,9 @@ const VOCABULARY: ReadonlyArray<[term: string, pattern: RegExp, weight?: number]
   ['sqlite', /\bsqlite\b|\bfts5\b/gi],
   ['postgresql', /\bpostgres(ql)?\b/gi],
   ['redis', /\bredis\b/gi],
-  ['discord-bot', /\bdiscord\b/gi],
-  ['telegram-bot', /\btelegram\b/gi],
+  // Mentioning a chat app is not enough: many projects only say where their channel is.
+  ['discord-bot', /\bdiscord[\s_-]*(bots?|slash|gateway|apps?)\b|\bbot discord\b|\bdiscord\.?js\b/gi],
+  ['telegram-bot', /\btelegram[\s_-]*bots?\b|\bbot telegram\b|\btelegraf\b/gi],
   ['mcp', /\bmcp\b|model context protocol/gi],
   ['ai-agent', /\b(ai )?agents?\b/gi],
   ['llm', /\bllms?\b/gi],
@@ -52,9 +59,13 @@ const VOCABULARY: ReadonlyArray<[term: string, pattern: RegExp, weight?: number]
   ['systemd', /\bsystemd\b/gi],
   ['self-hosted', /self.hosted/gi],
   ['game-development', /\bgame(s|play|dev)?\b|\bphaser\b|\bgodot\b/gi],
-  ['3d-printing', /3d.print|\bstl\b|openscad|\bcadquery\b/gi],
+  ['3d-printing', /3d.print|\bstl\b|\b3mf\b/gi],
+  ['cad', /\bcad\b|\bcadquery\b|\breplicad\b|opencascade/gi],
+  ['openscad', /openscad/gi],
+  ['slicer', /slicer\b|\bslicing\b/gi],
+  ['gcode', /\bg-?code\b/gi],
   ['web-scraping', /scrap(e|er|ing)\b|\bcrawler\b/gi],
-  ['ecommerce', /e.?commerce|shopping cart|checkout/gi],
+  ['ecommerce', /\be.?commerce\b|shopping cart|storefront/gi],
   ['automation', /\bautomation\b/gi, 0.6],
   ['cli', /\bcli\b|command.line/gi, 0.5],
   ['typescript', /\btypescript\b/gi, 0.3],
@@ -62,9 +73,14 @@ const VOCABULARY: ReadonlyArray<[term: string, pattern: RegExp, weight?: number]
   ['python', /\bpython\b/gi, 0.3],
 ];
 
+/** How a project is built, not what it is about: search topics only when nothing better was found. */
+const GENERIC_TERMS = new Set(['automation', 'cli', 'typescript', 'nodejs', 'python']);
+/** Words of the public vocabulary ("3d", "bot"): a private name that equals one is no secret inside a longer term. */
+const PUBLIC_WORDS = new Set(VOCABULARY.flatMap(([term]) => term.split('-')));
+
 export interface RadarSearchTopic {
   term: string;
-  /** README heading (or package.json) that made this topic relevant. Stays local. */
+  /** README heading (or package.json) that made this topic relevant; empty when the owner chose it. Stays local. */
   section: string;
 }
 
@@ -135,14 +151,16 @@ function readPackageJson(workdir: string): { name: string; keywords: string[]; d
   }
 }
 
-function splitReadmeSections(readme: string): Array<{ title: string; text: string }> {
-  const sections = [{ title: 'README', text: '' }];
+function splitReadmeSections(readme: string): Array<{ title: string; text: string; intro: boolean }> {
+  const sections = [{ title: 'README', text: '', intro: true }];
   let fenced = false;
   for (const line of readme.split('\n')) {
     if (line.trimStart().startsWith('```')) fenced = !fenced;
-    const heading = fenced ? null : /^(#{1,3})\s+(.+)$/.exec(line);
+    // Code blocks hold commands to run, which say little about the subject.
+    if (fenced) continue;
+    const heading = /^(#{1,3})\s+(.+)$/.exec(line);
     if (heading) {
-      sections.push({ title: heading[2].replace(/[`*_[\]]/g, '').trim().slice(0, 80) || 'README', text: `${heading[2]}\n` });
+      sections.push({ title: heading[2].replace(/[`*_[\]]/g, '').trim().slice(0, 80) || 'README', text: `${heading[2]}\n`, intro: heading[1] === '#' && sections.length === 1 });
     } else {
       sections[sections.length - 1].text += `${line}\n`;
     }
@@ -173,12 +191,14 @@ export function collectPrivateNames(projects: readonly ProjectRecord[]): string[
 export function isPrivateTerm(term: string, privateNames: readonly string[]): boolean {
   const value = squash(term);
   if (privateNames.some((name) => value === name || (name.length >= 4 && value.includes(name)))) return true;
-  // Short names only count as whole segments ("k7q" in "k7q-server"). Public vocabulary is exempt,
+  // Short names only count as whole segments ("k7q" in "k7q-server"). Public words are exempt,
   // otherwise a folder called "3d" would block "3d-printing".
-  if (VOCABULARY.some(([known]) => known === term)) return false;
   const parts = term.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
   return parts.some((_, from) =>
-    parts.slice(from).some((__, count) => privateNames.includes(parts.slice(from, from + count + 1).join(''))));
+    parts.slice(from).some((__, count) => {
+      const segment = parts.slice(from, from + count + 1).join('');
+      return privateNames.includes(segment) && !PUBLIC_WORDS.has(segment);
+    }));
 }
 
 /** Drop anything that is malformed or names a private thing. Applied at proposal and again at scan time. */
@@ -192,7 +212,19 @@ export function sanitizeProfile(profile: ProjectRadarProfile, privateNames: read
   };
 }
 
-export function proposeProjectRadarProfile(workdir: string, privateNames: readonly string[]): ProjectRadarProfile {
+/** Topics typed by the owner: at most three, GitHub format, nothing private. */
+export function parseOwnerTopics(raw: string, privateNames: readonly string[]): { topics: string[]; invalid: string[] } {
+  const terms = [...new Set(raw.split(',').map((t) => t.trim().toLowerCase().replace(/[\s_]+/g, '-')).filter(Boolean))];
+  const ok = (t: string) => TOPIC_RE.test(t) && !isPrivateTerm(t, privateNames) && redactSecrets(t) === t;
+  return { topics: terms.filter(ok), invalid: terms.filter((t) => !ok(t)) };
+}
+
+/** `ownerTopics` replace the proposed topics; the README then only supplies keywords. */
+export function proposeProjectRadarProfile(
+  workdir: string,
+  privateNames: readonly string[],
+  ownerTopics: readonly string[] = [],
+): ProjectRadarProfile {
   const sections = splitReadmeSections(readLocalFile(workdir, 'README.md'));
   const pkg = readPackageJson(workdir);
   const found = new Map<string, { score: number; section: string }>();
@@ -200,7 +232,7 @@ export function proposeProjectRadarProfile(workdir: string, privateNames: readon
     let total = 0;
     let best = { hits: 0, title: '' };
     for (const section of sections) {
-      const hits = section.text.match(pattern)?.length ?? 0;
+      const hits = (section.text.match(pattern)?.length ?? 0) * (section.intro ? INTRO_WEIGHT : 1);
       total += hits;
       if (hits > best.hits) best = { hits, title: section.title };
     }
@@ -217,10 +249,19 @@ export function proposeProjectRadarProfile(workdir: string, privateNames: readon
     .filter(([term]) => TERM_RE.test(term) && !isPrivateTerm(term, privateNames))
     .sort((a, b) => b[1].score - a[1].score || a[0].localeCompare(b[0]));
 
+  const specific = ranked.filter(([term]) => TOPIC_RE.test(term) && !GENERIC_TERMS.has(term));
+  const candidates = specific.length > 0 ? specific : ranked.filter(([term]) => TOPIC_RE.test(term));
+  const topics = ownerTopics.length > 0
+    ? ownerTopics.map((term) => ({ term, section: '' }))
+    : candidates
+      .filter(([, v]) => v.score >= candidates[0][1].score * MIN_TOPIC_SHARE)
+      .slice(0, RADAR_PROJECT_MAX_TOPICS)
+      .map(([term, v]) => ({ term, section: v.section }));
+
   return sanitizeProfile(
     {
-      topics: ranked.slice(0, RADAR_PROJECT_MAX_TOPICS).map(([term, v]) => ({ term, section: v.section })),
-      keywords: ranked.slice(RADAR_PROJECT_MAX_TOPICS).map(([term]) => term),
+      topics,
+      keywords: ranked.map(([term]) => term).filter((term) => !topics.some((t) => t.term === term)),
       avoid: [...DEFAULT_AVOID],
     },
     privateNames,
@@ -235,9 +276,10 @@ export function formatProjectRadarProfile(projectName: string, profile: ProjectR
   return [
     `📡 **Hồ sơ Radar đề xuất — ${projectName}**`,
     '**Chủ đề** (chỉ những từ này được gửi lên GitHub):',
-    ...profile.topics.map((t) => `• \`${t.term}\` — phần "${t.section}"`),
+    ...profile.topics.map((t) => `• \`${t.term}\` — ${t.section ? `phần "${t.section}"` : 'bạn chọn'}`),
     `**Từ khoá** (lọc tại máy): ${profile.keywords.map((k) => `\`${k}\``).join(', ') || 'không có'}`,
     `**Tránh**: ${profile.avoid.join(', ') || 'không có'}`,
+    'Chưa đúng ý? Tự chọn tối đa 3 chủ đề: `/radar profile topics:chủ-đề-1,chủ-đề-2`',
   ].join('\n');
 }
 
@@ -267,24 +309,25 @@ export function selectProjectRadarPicks(
     if (knownRepos.has(repo)) continue;
     const text = [item.repoFullName, item.description, ...(item.topics ?? [])].join(' ').toLowerCase();
     const matched = terms.filter((term) => mentions(text, term));
+    const hit = profile.topics.filter((t) => matched.includes(t.term));
     if (
       !item.safety?.passed
       || profile.avoid.some((a) => mentions(text, a.toLowerCase()))
       || matched.length < needed
+      || hit.length === 0 // side keywords alone don't make a repo relevant
     ) {
       rejected.push(repo);
       continue;
     }
-    const hit = profile.topics.filter((t) => matched.includes(t.term));
-    const sections = [...new Set((hit.length > 0 ? hit : profile.topics.slice(0, 1)).map((t) => `"${t.section}"`))];
+    const sections = [...new Set(hit.filter((t) => t.section).map((t) => `"${t.section}"`))].join(', ');
     scored.push({
       hits: matched.length,
       item: {
         ...item,
         matchedProfiles: matched,
         helps: isVietnamese(lang)
-          ? `Có thể giúp phần ${sections.join(', ')} của ${projectName} (khớp: ${matched.join(', ')}).`
-          : `May help ${sections.join(', ')} in ${projectName} (matches: ${matched.join(', ')}).`,
+          ? `Có thể giúp ${sections ? `phần ${sections} của ` : ''}${projectName} (khớp: ${matched.join(', ')}).`
+          : `May help ${sections ? `${sections} in ` : ''}${projectName} (matches: ${matched.join(', ')}).`,
       },
     });
   }
