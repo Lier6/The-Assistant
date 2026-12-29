@@ -89,8 +89,14 @@ export interface WorktreeStatusEntry {
   changedFiles: number;
   /** Commits on the branch that the base branch does not have. */
   unmergedCommits: number;
-  /** True when HEAD is detached or points to a different branch than recorded. */
+  /** True when HEAD is detached (not on any branch). */
   detachedHead?: boolean;
+  /** Name of the checked-out branch when HEAD is on a different branch than `record.branchName`. */
+  switchedBranch?: string | null;
+  /** True when HEAD itself is already merged into the base ref. */
+  headMerged?: boolean;
+  /** True when non-shared ignored local files (e.g. `.env`) exist in the worktree. */
+  hasIgnoredFiles?: boolean;
 }
 
 export interface WorktreeCleanupResult {
@@ -181,6 +187,7 @@ function parsePorcelainStatus(output: string): {
     if (!rawLine || rawLine.length < 3) continue;
     const x = rawLine[0];
     const y = rawLine[1];
+    if (x === '!' && y === '!') continue;
     const filePart = rawLine.slice(3).trim();
     if (x === '?' && y === '?') {
       untrackedCount += 1;
@@ -678,10 +685,14 @@ export class WorktreeManager {
     }
 
     // A branch this thread left behind (removed but kept, or directory lost) is picked up again.
-    const previous = this.store
-      .listWorktreesByBranch(repo.repoTopLevel, branch)
+    // Never pick an older cleaned record while a live active record still holds the branch.
+    const branchRecords = this.store.listWorktreesByBranch(repo.repoTopLevel, branch);
+    const hasLiveActiveOnBranch = branchRecords.some((rec) => rec.status === 'active' && fs.existsSync(rec.worktreePath));
+    const lostActiveOnBranch = branchRecords.filter((rec) => rec.status === 'active' && !fs.existsSync(rec.worktreePath));
+    const previous = hasLiveActiveOnBranch
+      ? undefined
       // A dry run does not mark a lost directory orphaned, so also accept one that is gone.
-      .find((rec) => rec.status !== 'active' || !fs.existsSync(rec.worktreePath));
+      : branchRecords.find((rec) => rec.status !== 'active' || !fs.existsSync(rec.worktreePath));
 
     // Fail-closed if branch already exists without such a record.
     const refCheck = await this.runGit([
@@ -711,6 +722,16 @@ export class WorktreeManager {
         baseSha: resumed ? resumed.baseSha : repo.baseSha,
         reused: false,
       };
+    }
+
+    // Mark lost active records orphaned so perHarnessWorktree cannot leave duplicate active rows.
+    for (const lost of lostActiveOnBranch) {
+      this.store.updateWorktree(lost.id, { status: 'orphaned' });
+      this.onLog(
+        'warn',
+        'worktree_orphaned_detected',
+        `Active worktree ${lost.id} (${lost.branchName}) missing on disk; marked orphaned.`,
+      );
     }
 
     try {
@@ -933,14 +954,61 @@ export class WorktreeManager {
    * Check whether HEAD (and the recorded branch when HEAD is detached/switched) is merged
    * into the base ref. Prevents detached-HEAD commits from looking `done`.
    */
+  private parseIgnoredLocalPaths(porcelainIgnoredOutput: string): {
+    nonIgnoredLines: string[];
+    ignoredLocalPaths: string[];
+  } {
+    const shared = new Set(['node_modules', ...this.linkPaths]);
+    const nonIgnoredLines: string[] = [];
+    const ignoredLocalPaths: string[] = [];
+    for (const line of porcelainIgnoredOutput.split(/\r?\n/)) {
+      if (!line) continue;
+      if (line.startsWith('!! ')) {
+        const cleaned = line.slice(3).replace(/\/$/, '');
+        if (!shared.has(cleaned)) {
+          ignoredLocalPaths.push(line.slice(3));
+        }
+      } else {
+        nonIgnoredLines.push(line);
+      }
+    }
+    return { nonIgnoredLines, ignoredLocalPaths };
+  }
+
+  private async readLocalFileFlags(worktreePath: string): Promise<{
+    ok: boolean;
+    hasIgnoredFiles: boolean;
+    hasAnyLocalFiles: boolean;
+  }> {
+    const res = await this.runGit(['-C', worktreePath, 'status', '--porcelain=v1', '--ignored']);
+    if (res.exitCode !== 0) {
+      return { ok: false, hasIgnoredFiles: true, hasAnyLocalFiles: true };
+    }
+    const { nonIgnoredLines, ignoredLocalPaths } = this.parseIgnoredLocalPaths(res.stdout);
+    const hasIgnoredFiles = ignoredLocalPaths.length > 0;
+    return {
+      ok: true,
+      hasIgnoredFiles,
+      hasAnyLocalFiles: nonIgnoredLines.length > 0 || hasIgnoredFiles,
+    };
+  }
+
   private async checkWorktreeMergeState(
     realPath: string,
     record: WorktreeRecord,
     aheadCommits: number,
-  ): Promise<{ merged: boolean; headMerged: boolean; detachedHead: boolean; unmergedCommits: number }> {
+  ): Promise<{
+    merged: boolean;
+    headMerged: boolean;
+    detachedHead: boolean;
+    switchedBranch: string | null;
+    unmergedCommits: number;
+  }> {
     const symRefRes = await this.runGit(['-C', realPath, 'symbolic-ref', '--short', '-q', 'HEAD']);
-    const headBranch = symRefRes.exitCode === 0 ? symRefRes.stdout.trim() : null;
-    const detachedHead = headBranch !== record.branchName;
+    const headBranch = symRefRes.exitCode === 0 ? symRefRes.stdout.trim() || null : null;
+    const detachedHead = headBranch === null;
+    const switchedBranch = headBranch !== null && headBranch !== record.branchName ? headBranch : null;
+    const headMismatch = detachedHead || switchedBranch !== null;
 
     // Pass -1 when detached/switched so merge-base --is-ancestor always runs even if aheadCommits === 0.
     const headMerged = await this.isMergedIntoBase(
@@ -948,18 +1016,19 @@ export class WorktreeManager {
       'HEAD',
       record.baseRef,
       record.baseSha,
-      detachedHead ? -1 : aheadCommits,
+      headMismatch ? -1 : aheadCommits,
     );
     if (!headMerged) {
       return {
         merged: false,
         headMerged: false,
         detachedHead,
+        switchedBranch,
         unmergedCommits: Math.max(aheadCommits, 1),
       };
     }
 
-    if (detachedHead) {
+    if (headMismatch) {
       const branchRef = `refs/heads/${record.branchName}`;
       const branchAheadRes = await this.runGit([
         '-C',
@@ -968,22 +1037,55 @@ export class WorktreeManager {
         '--count',
         `${record.baseSha}..${branchRef}`,
       ]);
-      const branchAhead = branchAheadRes.exitCode === 0 ? Number(branchAheadRes.stdout.trim()) || 0 : 0;
-      if (branchAhead > 0) {
-        const branchMerged = await this.isMergedIntoBase(
+      if (branchAheadRes.exitCode !== 0) {
+        // Fail closed unless the recorded branch genuinely does not exist.
+        const refCheck = await this.runGit([
+          '-C',
           record.repoWorkdir,
+          'show-ref',
+          '--verify',
+          '--quiet',
           branchRef,
-          record.baseRef,
-          record.baseSha,
-          branchAhead,
-        );
-        if (!branchMerged) {
+        ]);
+        const refMissing = refCheck.exitCode === 1 && !refCheck.stderr.trim();
+        if (!refMissing) {
           return {
             merged: false,
             headMerged: true,
-            detachedHead: true,
-            unmergedCommits: branchAhead,
+            detachedHead,
+            switchedBranch,
+            unmergedCommits: 1,
           };
+        }
+      } else {
+        const rawAhead = branchAheadRes.stdout.trim();
+        const branchAhead = rawAhead ? Number(rawAhead) : NaN;
+        if (!Number.isFinite(branchAhead) || branchAhead < 0) {
+          return {
+            merged: false,
+            headMerged: true,
+            detachedHead,
+            switchedBranch,
+            unmergedCommits: 1,
+          };
+        }
+        if (branchAhead > 0) {
+          const branchMerged = await this.isMergedIntoBase(
+            record.repoWorkdir,
+            branchRef,
+            record.baseRef,
+            record.baseSha,
+            branchAhead,
+          );
+          if (!branchMerged) {
+            return {
+              merged: false,
+              headMerged: true,
+              detachedHead,
+              switchedBranch,
+              unmergedCommits: branchAhead,
+            };
+          }
         }
       }
     }
@@ -992,8 +1094,156 @@ export class WorktreeManager {
       merged: true,
       headMerged: true,
       detachedHead,
+      switchedBranch,
       unmergedCommits: 0,
     };
+  }
+
+  /**
+   * Computes a short content-sensitive fingerprint for the panel confirmation token so a stale
+   * confirm button cannot remove newly added, modified, ignored, or amended work.
+   */
+  async computeConfirmFingerprint(record: WorktreeRecord, entry?: WorktreeStatusEntry): Promise<string> {
+    const effective = entry ?? await this.readStatus(record);
+    const hash = crypto.createHash('sha256');
+    const feed = (value: string): void => {
+      hash.update(value);
+      hash.update('\0');
+    };
+    feed(record.id);
+    feed(effective.state);
+    feed(effective.detachedHead ? 'd' : effective.switchedBranch ? 's' : 'b');
+    feed(effective.switchedBranch ?? '');
+    feed(effective.headMerged ? '1' : '0');
+    feed(String(effective.changedFiles));
+    feed(String(effective.unmergedCommits));
+    feed(effective.hasIgnoredFiles ? '1' : '0');
+
+    const branchRefRes = await this.runGit([
+      '-C',
+      record.repoWorkdir,
+      'rev-parse',
+      '--verify',
+      '-q',
+      `refs/heads/${record.branchName}`,
+    ]);
+    feed(branchRefRes.exitCode === 0 ? branchRefRes.stdout.trim() : 'MISSING');
+
+    if (effective.state === 'error') {
+      feed(fs.existsSync(record.worktreePath) ? 'exists' : 'missing');
+      return hash.digest('hex').slice(0, 16);
+    }
+
+    const shared = new Set(['node_modules', ...this.linkPaths]);
+    let hashedFiles = 0;
+    let hashedBytes = 0;
+    const MAX_HASHED_FILES = 64;
+    const MAX_HASHED_BYTES = 1_048_576;
+    const MAX_SINGLE_FILE_BYTES = 262_144n;
+    const MAX_DIR_ENTRIES = 64;
+
+    const hashPathContent = (fullPath: string): void => {
+      try {
+        const st = fs.lstatSync(fullPath, { bigint: true });
+        if (st.isSymbolicLink()) {
+          feed(`L:${fs.readlinkSync(fullPath)}`);
+          return;
+        }
+        if (st.isFile()) {
+          feed(`F:${st.size}:${st.mtimeNs}:${st.ino}`);
+          if (hashedFiles < MAX_HASHED_FILES && hashedBytes < MAX_HASHED_BYTES && st.size <= MAX_SINGLE_FILE_BYTES) {
+            const buf = fs.readFileSync(fullPath);
+            hashedFiles += 1;
+            hashedBytes += buf.length;
+            hash.update(buf);
+            hash.update('\0');
+          }
+          return;
+        }
+        if (st.isDirectory()) {
+          feed(`D:${st.mtimeNs}`);
+          const queue: string[] = [fullPath];
+          let seen = 0;
+          while (queue.length > 0 && seen < MAX_DIR_ENTRIES) {
+            const dir = queue.shift()!;
+            let children: string[];
+            try {
+              children = fs.readdirSync(dir).sort();
+            } catch {
+              feed('UNREADABLE_DIR');
+              continue;
+            }
+            for (const name of children) {
+              if (seen >= MAX_DIR_ENTRIES) {
+                feed('TRUNCATED_DIR');
+                break;
+              }
+              seen += 1;
+              const childFull = path.join(dir, name);
+              feed(path.relative(fullPath, childFull));
+              try {
+                const cst = fs.lstatSync(childFull, { bigint: true });
+                if (cst.isSymbolicLink()) {
+                  feed(`L:${fs.readlinkSync(childFull)}`);
+                } else if (cst.isDirectory()) {
+                  feed(`D:${cst.mtimeNs}`);
+                  queue.push(childFull);
+                } else if (cst.isFile()) {
+                  feed(`F:${cst.size}:${cst.mtimeNs}:${cst.ino}`);
+                  if (hashedFiles < MAX_HASHED_FILES && hashedBytes < MAX_HASHED_BYTES && cst.size <= MAX_SINGLE_FILE_BYTES) {
+                    const buf = fs.readFileSync(childFull);
+                    hashedFiles += 1;
+                    hashedBytes += buf.length;
+                    hash.update(buf);
+                    hash.update('\0');
+                  }
+                } else {
+                  feed(`O:${cst.mode}:${cst.mtimeNs}`);
+                }
+              } catch {
+                feed('MISSING');
+              }
+            }
+          }
+          return;
+        }
+        feed(`O:${st.mode}:${st.mtimeNs}`);
+      } catch {
+        feed('MISSING');
+      }
+    };
+
+    try {
+      const realPath = resolveContainedWorkdir(record.worktreePath, this.workdirPolicy);
+      const [headRes, symRefRes, statusRes] = await Promise.all([
+        this.runGit(['-C', realPath, 'rev-parse', 'HEAD']),
+        this.runGit(['-C', realPath, 'symbolic-ref', '--short', '-q', 'HEAD']),
+        this.runGit(['-C', realPath, 'status', '--porcelain=v1', '-z', '-uall', '--ignored']),
+      ]);
+      feed(headRes.exitCode === 0 ? headRes.stdout.trim() : 'HEAD_ERR');
+      feed(symRefRes.exitCode === 0 ? symRefRes.stdout.trim() : 'DETACHED');
+      if (statusRes.exitCode !== 0) {
+        feed('STATUS_ERR');
+      } else {
+        const tokens = statusRes.stdout.split('\0');
+        for (let i = 0; i < tokens.length; i += 1) {
+          const tok = tokens[i];
+          if (!tok || tok.length < 4) continue;
+          const code = tok.slice(0, 2);
+          const relPath = tok.slice(3);
+          const origPath = (code[0] === 'R' || code[0] === 'C') ? (tokens[++i] ?? '') : '';
+          if (code === '!!' && shared.has(relPath.replace(/\/$/, ''))) continue;
+          feed(code);
+          feed(relPath);
+          if (origPath) feed(origPath);
+          hashPathContent(path.join(realPath, relPath));
+        }
+      }
+    } catch {
+      feed('RESOLVE_ERR');
+    }
+
+    return hash.digest('hex').slice(0, 16);
   }
 
   /** Live git state of every active worktree. The DB flags are only as fresh as the last run. */
@@ -1019,15 +1269,19 @@ export class WorktreeManager {
       const root = ensureContainedWorktreeRoot(this.policy.worktreeRoot, this.workdirPolicy);
       if (isPathInsideRoot(realPath, root)) {
         const [statusRes, aheadRes] = await Promise.all([
-          this.runGit(['-C', realPath, 'status', '--porcelain=v1']),
+          this.runGit(['-C', realPath, 'status', '--porcelain=v1', '--ignored']),
           this.runGit(['-C', realPath, 'rev-list', '--count', `${record.baseSha}..HEAD`]),
         ]);
         if (statusRes.exitCode === 0 && aheadRes.exitCode === 0) {
-          const parsed = parsePorcelainStatus(statusRes.stdout);
+          const { nonIgnoredLines, ignoredLocalPaths } = this.parseIgnoredLocalPaths(statusRes.stdout);
+          const parsed = parsePorcelainStatus(nonIgnoredLines.join('\n'));
           const ahead = Number(aheadRes.stdout.trim()) || 0;
-          entry.changedFiles = statusRes.stdout.split('\n').filter(Boolean).length;
+          entry.changedFiles = nonIgnoredLines.length;
+          entry.hasIgnoredFiles = ignoredLocalPaths.length > 0;
           const mergeState = await this.checkWorktreeMergeState(realPath, record, ahead);
           entry.detachedHead = mergeState.detachedHead;
+          entry.switchedBranch = mergeState.switchedBranch;
+          entry.headMerged = mergeState.headMerged;
           entry.unmergedCommits = mergeState.unmergedCommits;
           entry.state = parsed.dirty ? 'dirty' : mergeState.merged ? 'done' : 'unmerged';
         }
@@ -1095,8 +1349,12 @@ export class WorktreeManager {
     const existsOnDisk = fs.existsSync(resolvedRecordPath);
 
     if (existsOnDisk) {
-      const summary = await this.inspectRecordInternal(record, false);
+      const [summary, localFlags] = await Promise.all([
+        this.inspectRecordInternal(record, false),
+        this.readLocalFileFlags(record.worktreePath),
+      ]);
       dirty = summary.dirty;
+      const hasIgnoredLocal = !localFlags.ok || localFlags.hasIgnoredFiles;
       const mergeState = await this.checkWorktreeMergeState(
         summary.worktreePath,
         record,
@@ -1105,19 +1363,32 @@ export class WorktreeManager {
       merged = mergeState.merged;
       aheadCommits = mergeState.merged ? summary.aheadCommits : mergeState.unmergedCommits;
 
-      if ((dirty || !merged) && !opts.force) {
+      if ((dirty || hasIgnoredLocal || !merged) && !opts.force) {
         const reasons: string[] = [];
         if (dirty) {
           reasons.push(
             `dirty working tree (staged=${summary.stagedCount}, modified=${summary.modifiedCount}, untracked=${summary.untrackedCount})`,
           );
         }
-        if (!merged) {
+        if (hasIgnoredLocal) {
           reasons.push(
-            mergeState.detachedHead && !mergeState.headMerged
-              ? `${mergeState.unmergedCommits} unmerged local commit(s) on detached HEAD (expected branch ${record.branchName})`
-              : `${mergeState.unmergedCommits} unmerged local commit(s) on ${record.branchName}`,
+            localFlags.ok
+              ? 'ignored local files (such as `.env`)'
+              : 'could not verify ignored local files (such as `.env`)',
           );
+        }
+        if (!merged) {
+          if (mergeState.detachedHead && !mergeState.headMerged) {
+            reasons.push(
+              `${mergeState.unmergedCommits} unmerged local commit(s) on detached HEAD (commits not on any branch may be lost; expected branch ${record.branchName})`,
+            );
+          } else if (mergeState.switchedBranch && !mergeState.headMerged) {
+            reasons.push(
+              `${mergeState.unmergedCommits} unmerged local commit(s) on branch ${mergeState.switchedBranch} (expected branch ${record.branchName})`,
+            );
+          } else {
+            reasons.push(`${mergeState.unmergedCommits} unmerged local commit(s) on ${record.branchName}`);
+          }
         }
         throw new WorktreeError(
           'WORKTREE_DIRTY_OR_UNMERGED',
@@ -1215,13 +1486,8 @@ export class WorktreeManager {
 
   /** `git worktree remove` silently deletes ignored files, so they count as local work here. */
   async hasNoLocalFiles(worktreePath: string): Promise<boolean> {
-    const res = await this.runGit(['-C', worktreePath, 'status', '--porcelain=v1', '--ignored']);
-    if (res.exitCode !== 0) return false;
-    const shared = new Set(['node_modules', ...this.linkPaths]);
-    return res.stdout
-      .split('\n')
-      .filter(Boolean)
-      .every((line) => line.startsWith('!! ') && shared.has(line.slice(3).replace(/\/$/, '')));
+    const flags = await this.readLocalFileFlags(worktreePath);
+    return flags.ok && !flags.hasAnyLocalFiles;
   }
 
   async cleanupWorktrees(opts: WorktreeCleanupOptions = {}): Promise<WorktreeCleanupResult> {
@@ -1254,6 +1520,11 @@ export class WorktreeManager {
 
       const existsOnDisk = fs.existsSync(rec.worktreePath);
       if (!existsOnDisk) {
+        if (opts.allClean) {
+          // Missing directories show as `error` in the panel, so "clean up finished" keeps them.
+          result.errors.push({ id: rec.id, error: 'Worktree directory is missing on disk; kept.' });
+          continue;
+        }
         try {
           const removed = await this.removeWorktree({ target: rec.id, force: false });
           result.removed.push(removed);

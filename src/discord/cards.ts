@@ -3079,6 +3079,7 @@ export interface WorktreePanelItem {
   state: 'running' | 'dirty' | 'unmerged' | 'done' | 'error';
   changedFiles: number;
   unmergedCommits: number;
+  hasIgnoredFiles?: boolean;
   taskPreview?: string;
 }
 
@@ -3094,7 +3095,9 @@ function describeWorktreeState(item: WorktreePanelItem): { icon: string; label: 
     case 'unmerged':
       return { icon: '🟠', label: `chưa merge ${item.unmergedCommits} commit` };
     case 'done':
-      return { icon: '✅', label: 'xong' };
+      return item.hasIgnoredFiles
+        ? { icon: '🟡', label: 'xong (còn file riêng)' }
+        : { icon: '✅', label: 'xong' };
     default:
       return { icon: '❌', label: 'lỗi' };
   }
@@ -3147,7 +3150,7 @@ export function buildWorktreeListPayload(input: {
     type: 1,
     components: [
       { type: 2, style: 2, label: '🔄 Làm mới', custom_id: buildPanelCustomId('worktree', 'refresh') },
-      ...(items.some((item) => item.state === 'done')
+      ...(items.some((item) => item.state === 'done' && !item.hasIgnoredFiles)
         ? [{ type: 2 as const, style: 1 as const, label: '🧹 Dọn cái đã xong', custom_id: buildPanelCustomId('worktree', 'cleanup') }]
         : []),
     ],

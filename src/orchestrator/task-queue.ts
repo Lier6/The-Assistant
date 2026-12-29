@@ -3709,16 +3709,6 @@ export class SingleFlightTaskQueue {
           const confirmed = confirm.length > 0 && confirm === rec.id;
           const howToForce = `To force-remove (keeping local branch by default), run: \`/worktree action:remove target:${rec.id} confirm:${rec.id}\``;
           try {
-            // Ignored files pass the dirty check but vanish with the directory.
-            if (!confirmed && rec.status === 'active' && fs.existsSync(rec.worktreePath)
-              && !(await this.worktreeManager.hasNoLocalFiles(rec.worktreePath))) {
-              return {
-                content: redactSecrets(
-                  `Worktree \`${rec.id}\` still has local files (uncommitted, untracked or ignored such as \`.env\`).\n${howToForce}`,
-                ),
-                ephemeral: true,
-              };
-            }
             const removed = await this.worktreeManager.removeWorktree({
               target: rec.id,
               force: confirmed,
@@ -6215,6 +6205,7 @@ export class SingleFlightTaskQueue {
       state: entry.state,
       changedFiles: entry.changedFiles,
       unmergedCommits: entry.unmergedCommits,
+      ...(entry.hasIgnoredFiles ? { hasIgnoredFiles: true } : {}),
       ...(preview ? { taskPreview: redactSecrets(preview) } : {}),
     };
   }
@@ -6273,7 +6264,7 @@ export class SingleFlightTaskQueue {
           return { accepted: true, updatedCard: buildWorktreeDetailPayload({ item }) };
         }
         const noLocalFiles = entry.state !== 'error' && await manager.hasNoLocalFiles(record.worktreePath);
-        const currentToken = `${entry.state}.${noLocalFiles ? '0' : '1'}.${entry.detachedHead ? 'd' : 'b'}.${entry.changedFiles}.${entry.unmergedCommits}`;
+        const currentToken = await manager.computeConfirmFingerprint(record, entry);
         const safe = entry.state === 'done' && noLocalFiles;
         const confirmed = event.action === 'force' && acknowledgedToken === currentToken;
         if (!safe && !confirmed) {
@@ -6282,14 +6273,22 @@ export class SingleFlightTaskQueue {
           if (entry.state === 'error') {
             confirmWarning = 'Không đọc được trạng thái git. Xóa sẽ mất mọi file chưa commit và file local bị ignore (vd `.env`).';
           } else if (entry.state === 'dirty') {
-            confirmWarning = entry.detachedHead
-              ? 'Worktree đang ở detached HEAD (lệch nhánh) và còn file chưa lưu. Xóa sẽ mất file chưa commit, file bị ignore (vd `.env`) và có thể mất commit chưa gắn nhánh.'
-              : 'Xóa sẽ mất file chưa commit, gồm cả file bị ignore (vd `.env`). Nhánh chưa merge được giữ.';
+            if (entry.detachedHead && !entry.headMerged) {
+              confirmWarning = 'Worktree đang ở detached HEAD có commit chưa gắn nhánh và còn file chưa lưu. Xóa sẽ mất file chưa commit, file bị ignore (vd `.env`) và có thể mất các commit này.';
+            } else if (entry.switchedBranch && !entry.headMerged) {
+              confirmWarning = `Worktree đang ở nhánh \`${entry.switchedBranch}\` (khác \`${record.branchName}\`) và còn file chưa lưu. Xóa sẽ mất file chưa commit và file bị ignore (vd \`.env\`); các nhánh vẫn được giữ.`;
+            } else {
+              confirmWarning = 'Xóa sẽ mất file chưa commit, gồm cả file bị ignore (vd `.env`). Nhánh chưa merge được giữ.';
+            }
           } else if (entry.state === 'unmerged') {
-            if (entry.detachedHead && !noLocalFiles) {
-              confirmWarning = 'Worktree đang ở detached HEAD (lệch nhánh) có commit chưa merge và còn file local bị ignore (vd `.env`). Xóa thư mục sẽ mất các file local và có thể làm mất commit chưa gắn nhánh.';
-            } else if (entry.detachedHead) {
-              confirmWarning = 'Worktree đang ở detached HEAD (lệch nhánh) có commit chưa merge. Xóa thư mục có thể làm mất các commit chưa gắn nhánh.';
+            if (entry.detachedHead && !entry.headMerged) {
+              confirmWarning = !noLocalFiles
+                ? 'Worktree đang ở detached HEAD có commit chưa merge và còn file local bị ignore (vd `.env`). Xóa thư mục sẽ mất các file local và có thể làm mất commit chưa gắn nhánh.'
+                : 'Worktree đang ở detached HEAD có commit chưa merge. Xóa thư mục có thể làm mất các commit chưa gắn nhánh.';
+            } else if (entry.switchedBranch && !entry.headMerged) {
+              confirmWarning = !noLocalFiles
+                ? `Worktree đang ở nhánh \`${entry.switchedBranch}\` (khác \`${record.branchName}\`) có commit chưa merge và còn file local bị ignore (vd \`.env\`). Xóa thư mục sẽ mất các file local nhưng vẫn giữ các nhánh.`
+                : `Worktree đang ở nhánh \`${entry.switchedBranch}\` (khác \`${record.branchName}\`) có commit chưa merge. Xóa thư mục vẫn giữ các nhánh.`;
             } else if (!noLocalFiles) {
               confirmWarning = 'Có commit chưa merge và còn file local bị ignore (vd `.env`). Xóa thư mục sẽ mất các file local nhưng vẫn giữ nhánh.';
             } else {

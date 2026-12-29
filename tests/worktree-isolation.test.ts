@@ -1469,3 +1469,256 @@ test('createOrReuseWorktree resumes a kept branch even after 500+ newer worktree
     safeRm(base);
   }
 });
+
+test('Review round 2: combined remove warnings, content-hashed force token, cleanup label alignment, detached/switched/fail-closed merge checks, and reopen edge cases', async () => {
+  const base = makeTempDir('ta-wt-r2-');
+  const workspaces = path.join(base, 'workspaces');
+  const repoDir = path.join(workspaces, 'repo');
+  const wtRoot = path.join(workspaces, '.worktrees');
+  const store = new AssistantStore({ dbPath: ':memory:' });
+  let fakeNow = Date.UTC(2026, 11, 29, 0, 0, 0);
+
+  try {
+    initGitRepo(repoDir);
+    fs.writeFileSync(path.join(repoDir, '.gitignore'), '.env\n.env.*\n', 'utf8');
+    fs.writeFileSync(path.join(repoDir, 'app.txt'), 'line1\n', 'utf8');
+    runGitSync(['add', '.gitignore', 'app.txt'], repoDir);
+    runGitSync(['commit', '-m', 'chore: seed repo'], repoDir);
+
+    const workdirPolicy = loadWorkdirPolicy({ THE_ASSISTANT_WORKDIR: workspaces }, { requireDefaultWorkdir: true });
+    const worktreePolicy = loadWorktreePolicy(
+      { THE_ASSISTANT_WORKTREE_ROOT: wtRoot, THE_ASSISTANT_WORKTREE_MAX_ACTIVE: '12', THE_ASSISTANT_WORKTREE_TTL_HOURS: '24' },
+      workdirPolicy,
+    );
+    const manager = new WorktreeManager({ store, workdirPolicy, worktreePolicy, nowFn: () => fakeNow });
+    const orchestrator = new TheAssistantOrchestrator({
+      store,
+      policyGate: new PolicyGate({ maxConsecutiveErrors: 2 }),
+      hitlNotifier: {
+        async sendHandoffCard() {
+          return { channelId: '900000000000000001', messageId: 'hitl_r2' };
+        },
+      },
+    });
+    const engine = new TaskExecutionEngine({
+      store,
+      orchestrator,
+      adapterRegistry: new AdapterRegistry({ adapters: {} }),
+      workdirPolicy,
+      worktreeManager: manager,
+      defaultIsolation: 'none',
+      agyCliBin: 'agy',
+      skipBinaryExistsCheck: true,
+    });
+    const queue = new SingleFlightTaskQueue({
+      store,
+      engine,
+      workdirPolicy,
+      worktreeManager: manager,
+      defaultIsolation: 'none',
+    });
+
+    const proj = store.upsertProject({ name: 'repo', discordChannelId: '900000000000000001', workdir: repoDir });
+    const makeWt = (
+      threadId: string,
+      opts: { perHarnessWorktree?: boolean; harness?: 'agy' | 'claude' | 'codex'; taskId?: string } = {},
+    ) => {
+      store.upsertThread({ threadId, projectId: proj.id, title: `Thread ${threadId}` });
+      return manager.prepareWorktree({
+        repoWorkdir: repoDir,
+        projectId: proj.id,
+        projectName: 'repo',
+        threadId,
+        ...opts,
+      });
+    };
+    const commitFile = (cwd: string, file: string, body = `${file}\n`) => {
+      fs.writeFileSync(path.join(cwd, file), body, 'utf8');
+      runGitSync(['add', file], cwd);
+      runGitSync(['commit', '-m', `feat: ${file}`], cwd);
+    };
+    const panel = (action: string, extra: { target?: string; values?: string[] } = {}) =>
+      queue.handlePanelAction({
+        scope: 'worktree',
+        action,
+        ...extra,
+        channelId: '900000000000000001',
+        userId: 'u1',
+        interactionId: 'p-r2',
+        interactionToken: 'ptok-r2',
+      });
+    const slash = (channelId: string, options: Record<string, string>) =>
+      queue.handleSlashCommand({
+        commandName: 'worktree',
+        options,
+        guildId: 'g1',
+        channelId,
+        userId: 'u1',
+        interactionId: 's-r2',
+        interactionToken: 'stok-r2',
+        applicationId: 'app1',
+      });
+    const extractForceTarget = (card: unknown): string => {
+      const m = JSON.stringify(card).match(/panel:worktree:force:([^"]+)/);
+      assert.ok(m, `Expected force button custom_id in ${JSON.stringify(card)}`);
+      assert.ok(m[0].length <= 100, `custom_id exceeds 100 chars: ${m[0]}`);
+      return m[1];
+    };
+
+    // 1. `/worktree remove` with detached HEAD unmerged commit AND `.env` warns about BOTH.
+    const detEnv = await makeWt('900000000000000011');
+    runGitSync(['checkout', '--detach', 'HEAD'], detEnv.worktreePath);
+    commitFile(detEnv.worktreePath, 'detached-env.txt');
+    fs.writeFileSync(path.join(detEnv.worktreePath, '.env'), 'SECRET=1\n', 'utf8');
+    const detEnvReject = await slash('900000000000000011', { action: 'remove' });
+    assert.match(detEnvReject.content, /\.env/);
+    assert.match(detEnvReject.content, /detached HEAD/);
+    assert.match(detEnvReject.content, new RegExp(`confirm:${detEnv.worktreeId}`));
+    assert.equal(fs.existsSync(path.join(detEnv.worktreePath, '.env')), true);
+
+    // 2. Content-sensitive panel force token catches every mutation that keeps counts equal.
+    const tokWt = await makeWt('900000000000000012');
+    commitFile(tokWt.worktreePath, 'base-wip.txt', 'v1\n');
+    fs.writeFileSync(path.join(tokWt.worktreePath, '.env'), 'A=1\n', 'utf8');
+    fs.writeFileSync(path.join(tokWt.worktreePath, 'app.txt'), 'lineA\n', 'utf8');
+    fs.mkdirSync(path.join(tokWt.worktreePath, 'notes'), { recursive: true });
+    fs.writeFileSync(path.join(tokWt.worktreePath, 'notes', 'one.txt'), '1\n', 'utf8');
+
+    const getToken = async () => extractForceTarget((await panel('remove', { target: tokWt.worktreeId })).updatedCard);
+    const t0 = await getToken();
+
+    // (a) Add a second ignored file when `.env` already exists.
+    fs.writeFileSync(path.join(tokWt.worktreePath, '.env.local'), 'B=2\n', 'utf8');
+    const staleA = await panel('force', { target: t0 });
+    assert.match(staleA.updatedCard?.content ?? '', /đã thay đổi/);
+    const t1 = extractForceTarget(staleA.updatedCard);
+    assert.notEqual(t1, t0);
+
+    // (b) Add a file inside an already-untracked directory.
+    fs.writeFileSync(path.join(tokWt.worktreePath, 'notes', 'two.txt'), '2\n', 'utf8');
+    const staleB = await panel('force', { target: t1 });
+    assert.match(staleB.updatedCard?.content ?? '', /đã thay đổi/);
+    const t2 = extractForceTarget(staleB.updatedCard);
+    assert.notEqual(t2, t1);
+
+    // (c) Rewrite an already-modified tracked file with the exact same byte length.
+    fs.writeFileSync(path.join(tokWt.worktreePath, 'app.txt'), 'lineB\n', 'utf8');
+    const staleC = await panel('force', { target: t2 });
+    assert.match(staleC.updatedCard?.content ?? '', /đã thay đổi/);
+    const t3 = extractForceTarget(staleC.updatedCard);
+    assert.notEqual(t3, t2);
+
+    // (d) Amend the unmerged commit (ahead count stays 1, HEAD SHA changes).
+    fs.writeFileSync(path.join(tokWt.worktreePath, 'base-wip.txt'), 'v2\n', 'utf8');
+    runGitSync(['add', 'base-wip.txt'], tokWt.worktreePath);
+    runGitSync(['commit', '--amend', '--no-edit'], tokWt.worktreePath);
+    const staleD = await panel('force', { target: t3 });
+    assert.match(staleD.updatedCard?.content ?? '', /đã thay đổi/);
+    const t4 = extractForceTarget(staleD.updatedCard);
+    assert.notEqual(t4, t3);
+
+    // Fresh token removes cleanly.
+    const removedTok = await panel('force', { target: t4 });
+    assert.match(removedTok.updatedCard?.content ?? '', /Đã xóa/);
+    assert.equal(store.getWorktree(tokWt.worktreeId)?.status, 'cleaned');
+
+    // Clean up prior test worktrees before testing list label & cleanup button alignment.
+    await manager.removeWorktree({ target: detEnv.worktreeId, force: true });
+
+    // 3. List label & cleanup button match reality for ignored `.env` and missing directory.
+    const envOnly = await makeWt('900000000000000013');
+    fs.writeFileSync(path.join(envOnly.worktreePath, '.env'), 'KEEP_ENV=1\n', 'utf8');
+    const missingDir = await makeWt('900000000000000014');
+    safeRm(missingDir.worktreePath);
+
+    const listEnv = await slash('900000000000000001', { action: 'list' });
+    assert.match(listEnv.content, /🟡 xong \(còn file riêng\)/);
+    assert.doesNotMatch(listEnv.content, /✅ xong/);
+    assert.doesNotMatch(JSON.stringify(listEnv.components), /panel:worktree:cleanup/);
+
+    // Panel cleanup (`allClean: true`) keeps missing-dir worktree AND `.env` worktree.
+    fakeNow += 48 * 3_600_000;
+    const allCleanRes = await manager.cleanupWorktrees({ allClean: true, force: false });
+    assert.equal(allCleanRes.removed.length, 0);
+    assert.ok(allCleanRes.errors.some((e) => e.id === missingDir.worktreeId));
+    assert.equal(store.getWorktree(missingDir.worktreeId)?.status, 'active');
+    assert.equal(fs.readFileSync(path.join(envOnly.worktreePath, '.env'), 'utf8'), 'KEEP_ENV=1\n');
+
+    // Expired TTL cleanup (`force: false`) also preserves ignored `.env`.
+    const ttlRes = await manager.cleanupWorktrees({ force: false });
+    assert.equal(ttlRes.removed.some((r) => r.id === envOnly.worktreeId), false);
+    assert.ok(ttlRes.skippedDirtyOrUnmerged.some((s) => s.id === envOnly.worktreeId));
+    assert.equal(fs.readFileSync(path.join(envOnly.worktreePath, '.env'), 'utf8'), 'KEEP_ENV=1\n');
+
+    // 4. Detached HEAD already merged while `record.branchName` still has unmerged commit.
+    const detMergedBranchUnmerged = await makeWt('900000000000000015');
+    commitFile(detMergedBranchUnmerged.worktreePath, 'branch-only.txt');
+    runGitSync(['checkout', '--detach', detMergedBranchUnmerged.baseSha], detMergedBranchUnmerged.worktreePath);
+    const branchUnmergedEntry = await manager.readStatus(store.getWorktree(detMergedBranchUnmerged.worktreeId)!);
+    assert.equal(branchUnmergedEntry.state, 'unmerged');
+    assert.equal(branchUnmergedEntry.detachedHead, true);
+    assert.equal(branchUnmergedEntry.headMerged, true);
+    assert.equal(branchUnmergedEntry.unmergedCommits, 1);
+    await assert.rejects(
+      () => manager.removeWorktree({ target: detMergedBranchUnmerged.worktreeId, force: false }),
+      (err: unknown) => err instanceof WorktreeError && err.code === 'WORKTREE_DIRTY_OR_UNMERGED',
+    );
+
+    // 5. Fail-closed when `rev-list` fails while `refs/heads/<branch>` still exists (bad baseSha on detached HEAD).
+    const failClosedWt = await makeWt('900000000000000016');
+    runGitSync(['checkout', '--detach', failClosedWt.baseSha], failClosedWt.worktreePath);
+    const badBaseRecord = { ...store.getWorktree(failClosedWt.worktreeId)!, baseSha: '0000000000000000000000000000000000000000' };
+    const failClosedMerge = await (manager as unknown as {
+      checkWorktreeMergeState: (p: string, r: typeof badBaseRecord, ahead: number) => Promise<{ merged: boolean; unmergedCommits: number }>;
+    }).checkWorktreeMergeState(failClosedWt.worktreePath, badBaseRecord, 0);
+    assert.equal(failClosedMerge.merged, false);
+    assert.ok(failClosedMerge.unmergedCommits >= 1);
+
+    // 6. Switched branch reports branch name (not "detached HEAD").
+    const switchedWt = await makeWt('900000000000000017');
+    runGitSync(['checkout', '-b', 'other-wip'], switchedWt.worktreePath);
+    commitFile(switchedWt.worktreePath, 'switched.txt');
+    const switchedEntry = await manager.readStatus(store.getWorktree(switchedWt.worktreeId)!);
+    assert.equal(switchedEntry.state, 'unmerged');
+    assert.equal(switchedEntry.detachedHead, false);
+    assert.equal(switchedEntry.switchedBranch, 'other-wip');
+    assert.equal(switchedEntry.unmergedCommits, 1);
+    const switchedWarn = await panel('remove', { target: switchedWt.worktreeId });
+    assert.match(switchedWarn.updatedCard?.content ?? '', /other-wip/);
+    assert.doesNotMatch(switchedWarn.updatedCard?.content ?? '', /detached HEAD/);
+    await assert.rejects(
+      () => manager.removeWorktree({ target: switchedWt.worktreeId, force: false }),
+      (err: unknown) => err instanceof WorktreeError && err.code === 'WORKTREE_DIRTY_OR_UNMERGED'
+        && /other-wip/.test(err.message) && !/detached HEAD/.test(err.message),
+    );
+
+    // 7. Reopen edge cases: (a) older cleaned + live active record -> WORKTREE_BRANCH_CONFLICT.
+    const liveReopen = await makeWt('900000000000000018', { perHarnessWorktree: true, harness: 'agy', taskId: 'reopen-live' });
+    store.createWorktree({
+      projectId: proj.id,
+      repoWorkdir: fs.realpathSync(repoDir),
+      worktreePath: path.join(wtRoot, 'repo', 'old-cleaned-copy'),
+      branchName: liveReopen.branch,
+      baseRef: 'main',
+      baseSha: liveReopen.baseSha,
+      status: 'cleaned',
+      lastUsedAt: new Date(fakeNow + 1000).toISOString(),
+    });
+    await assert.rejects(
+      () => makeWt('900000000000000018', { perHarnessWorktree: true, harness: 'agy', taskId: 'reopen-live' }),
+      (err: unknown) => err instanceof WorktreeError && err.code === 'WORKTREE_BRANCH_CONFLICT',
+    );
+
+    // (b) perHarnessWorktree with deleted directory marks the lost active record orphaned (no duplicates).
+    const lostHarness = await makeWt('900000000000000019', { perHarnessWorktree: true, harness: 'claude', taskId: 'reopen-lost' });
+    safeRm(lostHarness.worktreePath);
+    const resumedHarness = await makeWt('900000000000000019', { perHarnessWorktree: true, harness: 'claude', taskId: 'reopen-lost' });
+    assert.equal(resumedHarness.branch, lostHarness.branch);
+    assert.equal(store.getWorktree(lostHarness.worktreeId)?.status, 'orphaned');
+    const activeOnThread = store.listActiveWorktreesForThread('900000000000000019');
+    assert.deepEqual(activeOnThread.map((w) => w.id), [resumedHarness.worktreeId]);
+  } finally {
+    store.close();
+    safeRm(base);
+  }
+});
