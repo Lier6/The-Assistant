@@ -12,6 +12,8 @@ export interface FeatureConfig {
   /** `'auto'` (unset): isolate turbo tasks whenever a worktree root is available. */
   turboRequiresWorktree: boolean | 'auto';
   worktreeLinkPaths: string[];
+  /** Ignored paths treated as disposable (in addition to `node_modules` and `worktreeLinkPaths`). Never `.env*`. */
+  worktreeDisposableIgnored: string[];
   autoReview: boolean;
   /** `local` or an SSH host; adds "Open in VS Code" links. */
   vscodeHost?: string;
@@ -77,6 +79,14 @@ export function loadFeatureConfig(env: Env): FeatureConfig {
       .split(',')
       .map((s) => s.trim())
       .filter((s) => s && s !== '.git' && s !== '..' && !s.includes('/') && !s.includes('\\')),
+    worktreeDisposableIgnored: (env.THE_ASSISTANT_WORKTREE_DISPOSABLE_IGNORED ?? '')
+      .split(',')
+      .map((s) => s.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, ''))
+      .filter((s) => {
+        if (!s || s === '.git') return false;
+        const segments = s.split('/');
+        return segments.every((seg) => seg && seg !== '.' && seg !== '..' && !seg.startsWith('.env'));
+      }),
     autoReview: boolEnv(env, 'THE_ASSISTANT_AUTO_REVIEW'),
     ...(vscodeHost ? { vscodeHost } : {}),
     ...(port

@@ -39,8 +39,8 @@ export const HITL_CUSTOM_ID_PREFIX = 'hitl';
 export const PROPOSAL_CUSTOM_ID_PREFIX = 'proposal';
 export const TASK_STOP_CUSTOM_ID_PREFIX = 'task:stop:';
 export const PANEL_CUSTOM_ID_PREFIX = 'panel';
-export type PanelScope = 'model' | 'status' | 'project' | 'learn' | 'decompose' | 'feedback' | 'radar';
-const VALID_PANEL_SCOPES = new Set<PanelScope>(['model', 'status', 'project', 'learn', 'decompose', 'feedback', 'radar']);
+export type PanelScope = 'model' | 'status' | 'project' | 'learn' | 'decompose' | 'feedback' | 'radar' | 'worktree';
+const VALID_PANEL_SCOPES = new Set<PanelScope>(['model', 'status', 'project', 'learn', 'decompose', 'feedback', 'radar', 'worktree']);
 export const DISCORD_CUSTOM_ID_MAX_LEN = 100;
 export const DISCORD_EMBED_FOOTER_MAX_LEN = 2048;
 export const DISCORD_MESSAGE_CONTENT_MAX_LEN = 2000;
@@ -2133,7 +2133,7 @@ export function buildHelpEmbed(topic?: string, brandLabel = 'the Assistant'): Re
         {
           name: 'Subcommand `/worktree`',
           value:
-            '`/worktree list` • `/worktree inspect target:<id>` • `/worktree cleanup` • `/worktree remove target:<id>` • `/worktree prune`',
+            '`/worktree list` (chọn mục để xem/xóa) • `/worktree inspect` • `/worktree cleanup` • `/worktree remove` • `/worktree prune` — bỏ `target` = thread hiện tại',
         },
         {
           name: 'Đối chiếu song song Đa CLI',
@@ -3068,6 +3068,146 @@ export function buildProjectConfigPanelPayload(input: ProjectConfigPanelInput): 
         ],
       },
     ],
+  };
+}
+
+export interface WorktreePanelItem {
+  id: string;
+  projectName: string;
+  threadId: string | null;
+  branch: string;
+  state: 'running' | 'dirty' | 'unmerged' | 'done' | 'error';
+  changedFiles: number;
+  unmergedCommits: number;
+  hasIgnoredFiles?: boolean;
+  taskPreview?: string;
+}
+
+/** Discord allows at most 25 options in one select menu. */
+const WORKTREE_PANEL_MAX_ITEMS = 25;
+
+function describeWorktreeState(item: WorktreePanelItem): { icon: string; label: string } {
+  switch (item.state) {
+    case 'running':
+      return { icon: '🔵', label: 'đang chạy' };
+    case 'dirty':
+      return { icon: '🟡', label: `chưa lưu ${item.changedFiles} file` };
+    case 'unmerged':
+      return { icon: '🟠', label: `chưa merge ${item.unmergedCommits} commit` };
+    case 'done':
+      return item.hasIgnoredFiles
+        ? { icon: '🟡', label: 'xong (còn file riêng)' }
+        : { icon: '✅', label: 'xong' };
+    default:
+      return { icon: '❌', label: 'lỗi' };
+  }
+}
+
+function worktreePlace(item: WorktreePanelItem): string {
+  return item.threadId ? `<#${item.threadId}>` : `\`${item.branch}\``;
+}
+
+export function buildWorktreeListPayload(input: {
+  items: WorktreePanelItem[];
+  max: number;
+  note?: string;
+}): DiscordMessagePayload {
+  // Over the menu limit, hide finished ones first: the cleanup button still handles them.
+  const rank = (item: WorktreePanelItem): number => (item.state === 'done' && !item.hasIgnoredFiles ? 1 : 0);
+  const byProject = (a: WorktreePanelItem, b: WorktreePanelItem): number => a.projectName.localeCompare(b.projectName);
+  const items = [...input.items].sort((a, b) => rank(a) - rank(b));
+  const shown = items.slice(0, WORKTREE_PANEL_MAX_ITEMS).sort(byProject);
+  const lines = [`**Worktree đang mở** (${items.length}/${input.max})`];
+  let project: string | undefined;
+  shown.forEach((item, index) => {
+    if (item.projectName !== project) {
+      project = item.projectName;
+      // Redact first: the surrounding underscores hide a token from the word-boundary patterns.
+      lines.push(`__${redactSecrets(project)}__`);
+    }
+    const state = describeWorktreeState(item);
+    lines.push(`${index + 1}. ${worktreePlace(item)} · ${state.icon} ${state.label}`);
+  });
+  if (items.length > shown.length) {
+    lines.push(`… còn ${items.length - shown.length} mục bị ẩn (xem bằng \`/worktree inspect target:<id|branch>\`)`);
+  }
+  if (items.length === 0) lines.push('Không có worktree nào.');
+  if (input.note) lines.push('', input.note);
+
+  const components: NonNullable<DiscordMessagePayload['components']> = [];
+  if (shown.length > 0) {
+    components.push({
+      type: 1,
+      components: [
+        {
+          type: 3,
+          custom_id: buildPanelCustomId('worktree', 'pick'),
+          placeholder: 'Chọn một mục để xem hoặc xóa',
+          options: shown.map((item, index) => ({
+            label: truncate(redactSecrets(`${index + 1}. ${item.projectName} · ${describeWorktreeState(item).label}`), 100),
+            value: item.id,
+            ...(item.taskPreview ? { description: truncate(redactSecrets(item.taskPreview), 100) } : {}),
+          })),
+        },
+      ],
+    });
+  }
+  components.push({
+    type: 1,
+    components: [
+      { type: 2, style: 2, label: '🔄 Làm mới', custom_id: buildPanelCustomId('worktree', 'refresh') },
+      ...(items.some((item) => item.state === 'done' && !item.hasIgnoredFiles)
+        ? [{ type: 2 as const, style: 1 as const, label: '🧹 Dọn cái đã xong', custom_id: buildPanelCustomId('worktree', 'cleanup') }]
+        : []),
+    ],
+  });
+
+  return {
+    content: truncate(redactSecrets(lines.join('\n')), DISCORD_MESSAGE_CONTENT_MAX_LEN),
+    allowed_mentions: { parse: [] },
+    embeds: [],
+    components,
+  };
+}
+
+export function buildWorktreeDetailPayload(input: {
+  item: WorktreePanelItem;
+  diffStat?: string;
+  /** Set when removing needs a second click; explains what would be lost. */
+  confirmWarning?: string;
+  /** Encodes the warned state so stale confirm clicks re-check before force-removing. */
+  confirmStateToken?: string;
+  /** True when git state cannot be verified, so force removal from the panel must be blocked. */
+  confirmBlocked?: boolean;
+}): DiscordMessagePayload {
+  const { item } = input;
+  const state = describeWorktreeState(item);
+  const lines = [
+    `${worktreePlace(item)} · ${state.icon} ${state.label}`,
+    `Project: **${item.projectName}** • nhánh \`${item.branch}\``,
+  ];
+  if (input.diffStat) {
+    lines.push(`\`\`\`text\n${truncate(input.diffStat.replace(/```/g, "'''"), 1200)}\n\`\`\``);
+  }
+  if (input.confirmWarning) lines.push(`⚠️ ${input.confirmWarning}`);
+
+  const buttons: DiscordMessageComponent[] = [];
+  if (item.state !== 'running' && !input.confirmBlocked) {
+    const forceTarget = input.confirmStateToken ? `${item.id}@${input.confirmStateToken}` : item.id;
+    buttons.push({
+      type: 2,
+      style: 4,
+      label: input.confirmWarning ? 'Xác nhận xóa' : 'Xóa',
+      custom_id: buildPanelCustomId('worktree', input.confirmWarning ? 'force' : 'remove', input.confirmWarning ? forceTarget : item.id),
+    });
+  }
+  buttons.push({ type: 2, style: 2, label: '← Danh sách', custom_id: buildPanelCustomId('worktree', 'refresh') });
+
+  return {
+    content: truncate(redactSecrets(lines.join('\n')), DISCORD_MESSAGE_CONTENT_MAX_LEN),
+    allowed_mentions: { parse: [] },
+    embeds: [],
+    components: [{ type: 1, components: buttons }],
   };
 }
 

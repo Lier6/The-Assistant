@@ -71,7 +71,9 @@ sudo bash ~/apps/the-assistant/deploy/install-linux.sh
 | Lệnh | Tác dụng |
 | --- | --- |
 | `/project <config\|bind\|forum\|kanban>` | chỉnh cấu hình dự án (`mode`, `isolation`, `busy`), gắn kênh (`bind`), tạo forum (`forum`), hoặc xem bảng Kanban (`kanban`). |
-| `/worktree <list\|inspect\|cleanup\|remove\|prune>` | xem và dọn các nhánh git worktree cô lập. |
+| `/worktree <list\|inspect\|cleanup\|remove\|prune>` | xem và dọn các nhánh git worktree cô lập. `list` mở bảng theo project với trạng thái đọc trực tiếp từ git (đang chạy, chưa lưu, chưa merge, xong, lỗi), menu chọn để xem/xóa, nút **Làm mới** và **Dọn cái đã xong** (chỉ mục nghỉ từ 1 giờ, không còn file riêng). `inspect`/`remove` bỏ trống `target` thì lấy worktree của thread hiện tại nếu chỉ có 1 mục; nếu thread có nhiều worktree thì hỏi rõ `target:<id>`. |
+
+Xóa worktree còn file chưa commit, file bị ignore (như `.env`) hoặc commit chưa merge luôn cần xác nhận lần hai (`confirm:<id>` hoặc nút **Xác nhận xóa** gắn với trạng thái đã cảnh báo). Commit trên detached HEAD cũng bị giữ lại như chưa merge. Nếu nhánh được giữ lại hoặc thư mục bị mất, task sau trong cùng thread mở lại đúng nhánh đó.
 
 **Ghi nhớ & Tự học**
 
@@ -142,7 +144,7 @@ Trong kênh hoặc thread đã gắn project, bạn có thể nhắn tiếng Vi�
 
 **Các hành vi chính cần nắm:**
 
-- **Worktree & song song:** cùng thread/thư mục chạy tuần tự; riêng `harness:all` (`discord:fanout`) và subtask `workflow:decompose` (`discord:subtask`) dùng worktree riêng chạy song song tối đa `THE_ASSISTANT_MAX_CONCURRENT_TASKS`. Khi đủ `THE_ASSISTANT_WORKTREE_MAX_ACTIVE` worktree (mặc định 8), bot tự dọn cái cũ nhất đã merge, không còn file riêng và không dùng quá 1 giờ; worktree còn code chưa lưu hoặc chưa merge luôn được giữ. Nếu yêu cầu rõ `worktree` trên thư mục không phải repo git nhưng chứa nhiều repo con, task vẫn chạy và agent được dặn tự tạo worktree cho từng repo trước khi sửa (chỉ là chỉ dẫn, không cưỡng chế). Thư mục không có repo con nào thì vẫn báo lỗi.
+- **Worktree & song song:** cùng thread/thư mục chạy tuần tự; riêng `harness:all` (`discord:fanout`) và subtask `workflow:decompose` (`discord:subtask`) dùng worktree riêng chạy song song tối đa `THE_ASSISTANT_MAX_CONCURRENT_TASKS`. Khi đủ `THE_ASSISTANT_WORKTREE_MAX_ACTIVE` worktree (mặc định 8), bot tự dọn cái cũ nhất đã merge, không còn file riêng và không dùng quá 1 giờ; worktree còn code chưa lưu hoặc chưa merge luôn được giữ. Nếu muốn bỏ qua thêm thư mục build/cache bị ignore khi đánh giá "còn file riêng" (mặc định luôn bỏ `node_modules` và `THE_ASSISTANT_WORKTREE_LINK`, đặt `THE_ASSISTANT_WORKTREE_DISPOSABLE_IGNORED=dist,coverage`. File `.env*` luôn được giữ, kể cả nằm trong thư mục đã khai (ngoại lệ: bên trong `node_modules`); đường dẫn dùng chung chỉ được bỏ qua khi vẫn còn là symlink. Nếu yêu cầu rõ `worktree` trên thư mục không phải repo git nhưng chứa nhiều repo con, task vẫn chạy và agent được dặn tự tạo worktree cho từng repo trước khi sửa (chỉ là chỉ dẫn, không cưỡng chế). Thư mục không có repo con nào thì vẫn báo lỗi.
 - **Hết quota tự chạy lại:** khi mọi model hết lượt, task quay lại hàng chờ và tự chạy sau khi quota reset (tối đa 3 lần, giữ sau khi restart bot; bấm Stop để hủy). Task `turbo` đã bắt đầu chạy thì không tự chạy lại, tránh lặp thay đổi.
 - **Review mọi nơi & thông báo:** task sửa ở checkout chính, thư mục cha không phải git hay repo khác trong workspace đều có link diff (chỉ xem) và auto-review. Bot `@mention` User ID khi chờ duyệt (HITL, pre-exec, `decompose`, hoặc `grill`) và tự đóng nút duyệt cũ khi hết giờ/hủy.
 - **Lỗi CI & comment PR:** phản hồi được gom thành một thẻ trong thread cũ kèm nút **Chạy sửa** / **Bỏ qua**; comment từ trang review cũng dùng thẻ này. Agent được dặn không tự push.

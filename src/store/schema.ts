@@ -274,6 +274,7 @@ CREATE INDEX IF NOT EXISTS idx_proposals_status_kind ON proposals(status, kind, 
 CREATE INDEX IF NOT EXISTS idx_worktrees_status_used ON worktrees(status, last_used_at);
 CREATE INDEX IF NOT EXISTS idx_worktrees_thread_status ON worktrees(thread_id, status);
 CREATE INDEX IF NOT EXISTS idx_worktrees_project_status ON worktrees(project_id, status);
+CREATE INDEX IF NOT EXISTS idx_worktrees_repo_branch ON worktrees(repo_workdir, branch_name, last_used_at DESC);
 CREATE INDEX IF NOT EXISTS idx_fleet_nodes_status_seen ON fleet_nodes(status, last_seen_ms);
 CREATE INDEX IF NOT EXISTS idx_session_recall_project_created ON session_recall_entries(project_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_session_recall_task_id ON session_recall_entries(task_id);
