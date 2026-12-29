@@ -110,8 +110,8 @@ export async function snapshotRepos(repos: readonly RepoRef[]): Promise<RepoSnap
   return settled.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []));
 }
 
-/** `skipBranches` are worktree branches, which are reviewed on their own. */
-export async function readRepoChange(before: RepoSnapshot, skipBranches: ReadonlySet<string>): Promise<RepoChange | null> {
+/** `skipBranches` are reviewed on their own: worktree branches and those of tasks running alongside. */
+export async function readRepoChange(before: RepoSnapshot, skipBranches: Pick<ReadonlySet<string>, 'has'>): Promise<RepoChange | null> {
   const { repo } = before;
   const hidden = new Set<string>();
   const parts: string[] = [];

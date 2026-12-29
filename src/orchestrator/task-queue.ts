@@ -6055,6 +6055,7 @@ export class SingleFlightTaskQueue {
           }
           if (repoSnapshots && targetChannelId) {
             await this.repoFollowup!.after(repoSnapshots, {
+              taskId: task.id,
               channelId: targetChannelId,
               runId: result.runId,
               workerName: result.workerName,

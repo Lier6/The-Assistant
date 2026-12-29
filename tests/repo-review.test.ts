@@ -239,3 +239,51 @@ test('short diffs leave their unused share to the long ones', () => {
   assert.equal(reviewCharLimit([10, 500], 100), 90);
   assert.equal(reviewCharLimit([500, 500], 100), 50);
 });
+
+test('commits of a task running alongside are left to that task', async () => {
+  const ws = makeWorkspace();
+  const store = new AssistantStore({ dbPath: ':memory:' });
+  const sent: string[] = [];
+  const reviewed: string[] = [];
+  try {
+    const task = () => store.enqueueTask({ prompt: 'p', workdir: ws.root, source: 'test', requestedBy: 'u' }).id;
+    const [mine, parallel, earlier] = [task(), task(), task()];
+    store.updateTaskStatus(earlier, 'completed');
+    await new Promise((r) => setTimeout(r, 5));
+    const followup = createRepoFollowup({
+      store, autoReview: true, roots: [ws.root],
+      adapterRegistry: registryWith(async (input) => {
+        reviewed.push(input.untrustedInputs!.map((u) => u.content).join(''));
+        return reply('VERDICT: PASS');
+      }),
+      send: async (_channel, content) => void sent.push(content),
+    });
+    const commitOn = (branch: string, text: string) => {
+      ws.one.git('checkout', '-qb', branch, 'main');
+      ws.one.write('a.txt', `${text}\n`);
+      ws.one.git('commit', '-qam', text);
+      ws.one.git('checkout', '-q', 'main');
+    };
+    const input = { channelId: 'c', runId: 'r', workerName: 'agy-cli', taskId: mine };
+
+    const before = await followup.before(ws.root);
+    commitOn(`ca/one-${parallel}`, 'from parallel');
+    await followup.after(before, input);
+    assert.deepEqual(sent, [], 'still running');
+    store.updateTaskStatus(parallel, 'completed');
+    await followup.after(before, input);
+    assert.deepEqual(sent, [], 'finished while this task ran');
+
+    // Its own branch, and one it continues from a task that had already finished.
+    commitOn(`ca/one-${mine}`, 'from mine');
+    commitOn(`ca/one-${earlier}`, 'continued');
+    await followup.after(before, input);
+    assert.equal(reviewed.length, 1);
+    assert.match(reviewed[0]!, /\+from mine/);
+    assert.match(reviewed[0]!, /\+continued/);
+    assert.doesNotMatch(reviewed[0]!, /from parallel/);
+  } finally {
+    store.close();
+    ws.cleanup();
+  }
+});

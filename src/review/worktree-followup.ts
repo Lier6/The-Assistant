@@ -140,6 +140,17 @@ export function reviewCharLimit(lengths: readonly number[], budget = MAX_REVIEW_
   return budget;
 }
 
+/** Agents end the branches they create in a folder of repositories with the id of their task. */
+const TASK_BRANCH_RE = /(task_[0-9a-f]{12})$/;
+
+/** True for a branch of another task that was still open after `sinceMs`; a finished task's branch may be continued. */
+function belongsToParallelTask(store: AssistantStore, branch: string, taskId: string | undefined, sinceMs: number): boolean {
+  const owner = TASK_BRANCH_RE.exec(branch)?.[1];
+  if (!owner || owner === taskId) return false;
+  const other = store.getTask(owner);
+  return other !== null && (other.finishedAt === null || Date.parse(other.finishedAt) >= sinceMs);
+}
+
 /** Same follow-up for edits made straight in a checkout, or in a repository next to the task's own. */
 export function createRepoFollowup(deps: ReviewDeps & {
   roots: readonly string[];
@@ -149,7 +160,7 @@ export function createRepoFollowup(deps: ReviewDeps & {
     before: (workdir: string): Promise<RepoSnapshot[]> => snapshotRepos(findRepos(workdir, deps.roots)),
     after: async (
       snapshots: readonly RepoSnapshot[],
-      input: FollowupInput & { isBusy?: (repo: string) => boolean },
+      input: FollowupInput & { taskId?: string; isBusy?: (repo: string) => boolean },
     ): Promise<void> => {
       const branches = new Set(deps.store.listWorktrees({ limit: 1000 }).map((wt) => wt.branchName));
       const changes: RepoChange[] = [];
@@ -157,7 +168,9 @@ export function createRepoFollowup(deps: ReviewDeps & {
         // Another running task writes there; its own follow-up covers the repository.
         if (input.isBusy?.(snapshot.repo)) continue;
         try {
-          const change = await readRepoChange(snapshot, branches);
+          const change = await readRepoChange(snapshot, {
+            has: (branch) => branches.has(branch) || belongsToParallelTask(deps.store, branch, input.taskId, snapshot.atMs),
+          });
           if (change) changes.push(change);
         } catch (err) {
           const reason = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 300);
