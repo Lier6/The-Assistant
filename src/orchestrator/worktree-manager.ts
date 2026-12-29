@@ -950,6 +950,7 @@ export class WorktreeManager {
     return this.inspectRecordInternal(record, reused);
   }
 
+  /** Merged into the branch the worktree started from, or into main/master where the work usually ends up. */
   private async isMergedIntoBase(
     repoOrWorktreePath: string,
     branchOrSha: string,
@@ -958,16 +959,19 @@ export class WorktreeManager {
     aheadCommits: number,
   ): Promise<boolean> {
     if (aheadCommits === 0) return true;
-    const targetRef = baseRef || baseSha;
-    const res = await this.runGit([
-      '-C',
-      repoOrWorktreePath,
-      'merge-base',
-      '--is-ancestor',
-      branchOrSha,
-      targetRef,
-    ]);
-    return res.exitCode === 0;
+    for (const target of [baseRef || baseSha, 'refs/heads/main', 'refs/heads/master']) {
+      // A missing branch is an error exit, so it never counts as merged.
+      const res = await this.runGit([
+        '-C',
+        repoOrWorktreePath,
+        'merge-base',
+        '--is-ancestor',
+        branchOrSha,
+        target,
+      ]);
+      if (res.exitCode === 0) return true;
+    }
+    return false;
   }
 
   /**

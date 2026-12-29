@@ -2009,3 +2009,44 @@ test('Review round 4: `.env` survives disposable folders and replaced links, con
     safeRm(base);
   }
 });
+
+test('A worktree started from a side branch counts as merged once its work is in main', async () => {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'wt-merged-main-')));
+  const workspaces = path.join(base, 'workspaces');
+  const repoDir = path.join(workspaces, 'repo');
+  const store = new AssistantStore({ dbPath: ':memory:' });
+  try {
+    initGitRepo(repoDir);
+    runGitSync(['branch', '-M', 'main'], repoDir);
+    runGitSync(['checkout', '-b', 'side'], repoDir);
+    const workdirPolicy = loadWorkdirPolicy({ THE_ASSISTANT_WORKDIR: workspaces }, { requireDefaultWorkdir: true });
+    const worktreePolicy = loadWorktreePolicy(
+      { THE_ASSISTANT_WORKTREE_ROOT: path.join(workspaces, '.worktrees') },
+      workdirPolicy,
+    );
+    const manager = new WorktreeManager({ store, workdirPolicy, worktreePolicy });
+    const wt = await manager.prepareWorktree({ repoWorkdir: repoDir, taskId: 'side' });
+    fs.writeFileSync(path.join(wt.worktreePath, 'work.txt'), 'w\n', 'utf8');
+    runGitSync(['add', 'work.txt'], wt.worktreePath);
+    runGitSync(['commit', '-m', 'feat: work'], wt.worktreePath);
+    const state = async () => (await manager.readStatus(store.getWorktree(wt.worktreeId)!)).state;
+
+    runGitSync(['checkout', 'main'], repoDir);
+    assert.equal(await state(), 'unmerged');
+    await assert.rejects(
+      () => manager.removeWorktree({ target: wt.worktreeId }),
+      (err: unknown) => err instanceof WorktreeError && err.code === 'WORKTREE_DIRTY_OR_UNMERGED',
+    );
+
+    runGitSync(['merge', '--ff-only', wt.branch], repoDir);
+    assert.equal(await state(), 'done');
+    // Still true while the main checkout is parked on another branch.
+    runGitSync(['checkout', 'side'], repoDir);
+    assert.equal(await state(), 'done');
+    await manager.removeWorktree({ target: wt.worktreeId });
+    assert.match(runGitSync(['log', '--format=%s', 'main'], repoDir), /feat: work/);
+  } finally {
+    store.close();
+    safeRm(base);
+  }
+});
