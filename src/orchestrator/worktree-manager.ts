@@ -888,7 +888,7 @@ export class WorktreeManager {
       this.runGit(['-C', realPath, 'rev-parse', '--abbrev-ref', 'HEAD']),
       this.runGit(['-C', realPath, 'rev-parse', '--short', 'HEAD']),
       this.runGit(['-C', realPath, 'rev-list', '--count', `${record.baseSha}..HEAD`]),
-      this.runGit(['-C', realPath, 'status', '--porcelain=v1']),
+      this.runGit(['-C', realPath, 'status', '--porcelain=v1', '--untracked-files=normal']),
       this.runGit(['-C', realPath, 'diff', '--stat', 'HEAD']),
     ]);
 
@@ -1050,7 +1050,7 @@ export class WorktreeManager {
    * collapsed folders, so it stays readable and removable.
    */
   private async runLocalStatus(worktreePath: string): Promise<GitExecResult> {
-    const args = ['-C', worktreePath, 'status', '--porcelain=v1', '-z', '--ignored=matching'];
+    const args = ['-C', worktreePath, 'status', '--porcelain=v1', '--untracked-files=normal', '-z', '--ignored=matching'];
     const full = await this.runGit([...args, '-uall']);
     return full.exitCode === 0 ? full : this.runGit(args);
   }
@@ -1060,7 +1060,7 @@ export class WorktreeManager {
     hasIgnoredFiles: boolean;
     hasAnyLocalFiles: boolean;
   }> {
-    const res = await this.runGit(['-C', worktreePath, 'status', '--porcelain=v1', '-z', '--ignored=matching']);
+    const res = await this.runGit(['-C', worktreePath, 'status', '--porcelain=v1', '--untracked-files=normal', '-z', '--ignored=matching']);
     if (res.exitCode !== 0) {
       return { ok: false, hasIgnoredFiles: true, hasAnyLocalFiles: true };
     }

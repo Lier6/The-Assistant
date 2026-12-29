@@ -1977,6 +1977,19 @@ test('Review round 4: `.env` survives disposable folders and replaced links, con
       (err: unknown) => err instanceof WorktreeError && err.code === 'WORKTREE_DIRTY_OR_UNMERGED',
     );
 
+    // A repo set to hide untracked files: clean worktrees stay removable, and unsaved files are still seen.
+    const hidden = await manager.prepareWorktree({ repoWorkdir: repoDir, taskId: 'hidden' });
+    runGitSync(['config', 'status.showUntrackedFiles', 'no'], repoDir);
+    assert.equal(await manager.hasNoLocalFiles(hidden.worktreePath), true);
+    fs.writeFileSync(path.join(hidden.worktreePath, 'draft.txt'), 'unsaved\n', 'utf8');
+    assert.equal(await manager.hasNoLocalFiles(hidden.worktreePath), false);
+    await assert.rejects(
+      () => manager.removeWorktree({ target: hidden.worktreeId }),
+      (err: unknown) => err instanceof WorktreeError && err.code === 'WORKTREE_DIRTY_OR_UNMERGED',
+    );
+    assert.equal(fs.existsSync(path.join(hidden.worktreePath, 'draft.txt')), true);
+    runGitSync(['config', '--unset', 'status.showUntrackedFiles'], repoDir);
+
     // Too many files to stat: no token rather than one that misses changes.
     const big = await manager.prepareWorktree({ repoWorkdir: repoDir, taskId: 'big' });
     fs.mkdirSync(path.join(big.worktreePath, 'many'));
