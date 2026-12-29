@@ -21,6 +21,7 @@ Node.js 24+ · 0 npm dependencies · Chỉ kết nối ra ngoài tới Discord �
 - **Tiết kiệm quota AI đa CLI:** đi cùng [the Core](https://github.com/Lier6/The-Core/blob/main/README.vi.md), câu dễ sang model nhẹ, việc khó sang model mạnh (hoặc *lập kế hoạch trước -> thi công sau*), tự cân theo quota, tự đổi model khi lỗi và tự chạy lại khi quota reset.
 - **Review diff & vòng lặp GitHub tích hợp:** xem thay đổi trên trang review diff có link ký tên, comment theo dòng, nút Merge/Tạo PR tùy chọn, model thứ hai review chỉ đọc và thẻ sửa lỗi CI / comment PR.
 - **Càng dùng càng hiểu việc:** ghi chú cá nhân tách riêng với bài học từng dự án, và skill mới luôn phải chờ bạn duyệt.
+- **Prompt không tràn:** danh sách skill chỉ dùng phần còn trống; thiếu chỗ thì bỏ mô tả trước, rồi mới bỏ skill.
 - **Nhẹ và riêng tư:** Node.js 24 với **0 gói npm**, chỉ kết nối *ra ngoài* tới Discord (không mở port, trừ khi bạn tự bật webhook GitHub), dùng tài khoản `agy` / `claude` / `codex` của bạn, kèm rule Discord gọn cho điện thoại ở `config/SOUL.example.md` (tách khối lệnh bằng `---------`, 1 dòng Context & Quota Guard).
 
 ---

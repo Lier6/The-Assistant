@@ -150,3 +150,20 @@ test('normalizeHandoffObject separates personal memoryProposals from scoped code
   assert.deepEqual(handoff.memoryProposals, ['User deploys Linux services on Sunday evenings.']);
   assert.equal(handoff.lessons?.[0]?.scope, 'project:demo-app');
 });
+
+test('Context block: skills only use the room other sections leave', () => {
+  const skills = Array.from({ length: 20 }, (_, i) => ({
+    slug: `skill-${i}`,
+    name: `skill-${i}`,
+    description: 'Long description '.repeat(6),
+    source: 'dynamic' as const,
+    filePath: `/s/skill-${i}/SKILL.md`,
+  }));
+  const block = formatAssistantContextBlock({
+    projectName: 'demo', mode: 'turbo', tier: 'high',
+    soul: 's'.repeat(3500), userProfile: 'u'.repeat(1400), personalMemory: 'm'.repeat(2250),
+    skills, coreHandoffText: `${'h'.repeat(1788)}END_OF_CORE`,
+  });
+  assert.ok(block.length <= 9600, `${block.length}`);
+  assert.ok(block.endsWith('END_OF_CORE'), 'core lessons are not cut');
+});

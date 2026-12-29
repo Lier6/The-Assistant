@@ -337,6 +337,39 @@ export function discoverDynamicSkills(
   });
 }
 
+/** When `maxChars` is short, descriptions are dropped before whole skills are. */
+function formatSkillsSection(skills: readonly DynamicSkillEntry[], maxChars: number): string {
+  if (skills.length === 0) return '';
+  const limit = Math.min(maxChars, MAX_SKILLS_SECTION_CHARS);
+  const render = (describe: boolean): { text: string; shown: number } => {
+    const lines: string[] = ['### Available Skills Hub'];
+    let usedChars = lines[0].length;
+    let shown = 0;
+    const moreLine = (n: number): string => `- ... (+${n} more skills available via /skills)`;
+    for (const skill of skills) {
+      if (shown >= MAX_SKILLS_IN_PROMPT) break;
+      const desc = describe && skill.description ? `: ${truncateText(skill.description, 90)}` : '';
+      const line = `- ${skill.slug}${desc} (${skill.filePath})`;
+      const left = skills.length - shown - 1;
+      if (usedChars + line.length + 1 + (left > 0 ? moreLine(left).length + 1 : 0) > limit) break;
+      lines.push(line);
+      usedChars += line.length + 1;
+      shown++;
+    }
+    const remaining = skills.length - shown;
+    if (remaining > 0) lines.push(moreLine(remaining));
+    const text = lines.join('\n');
+    return { text: text.length <= limit ? text : '', shown };
+  };
+
+  let best = render(true);
+  if (best.shown < Math.min(skills.length, MAX_SKILLS_IN_PROMPT)) {
+    const compact = render(false);
+    if (compact.shown > best.shown) best = compact;
+  }
+  return best.text;
+}
+
 export function formatAssistantContextBlock(input: FormatAssistantContextInput): string {
   const maxTotal = input.maxTotalChars ?? DEFAULT_MAX_CONTEXT_CHARS;
   const sections: string[] = [];
@@ -369,25 +402,8 @@ export function formatAssistantContextBlock(input: FormatAssistantContextInput):
     sections.push('### Personal Memory (MEMORY.md)', clippedMemory);
   }
 
-  if (input.skills.length > 0) {
-    const lines: string[] = ['### Available Skills Hub'];
-    let usedChars = lines[0].length;
-    let shown = 0;
-    for (const skill of input.skills) {
-      if (shown >= MAX_SKILLS_IN_PROMPT) break;
-      const desc = skill.description ? `: ${truncateText(skill.description, 90)}` : '';
-      const line = `- ${skill.slug}${desc} (${skill.filePath})`;
-      if (usedChars + line.length + 1 > MAX_SKILLS_SECTION_CHARS) break;
-      lines.push(line);
-      usedChars += line.length + 1;
-      shown++;
-    }
-    const remaining = input.skills.length - shown;
-    if (remaining > 0) {
-      lines.push(`- ... (+${remaining} more skills available via /skills)`);
-    }
-    sections.push(lines.join('\n'));
-  }
+  // Skills are listed here but sized last, so they only use what the other sections leave free.
+  const skillsIndex = sections.length;
 
   if (input.coreHandoffText?.trim()) {
     const safeHandoff = redactSecrets(input.coreHandoffText.trim());
@@ -396,6 +412,10 @@ export function formatAssistantContextBlock(input: FormatAssistantContextInput):
       : safeHandoff;
     sections.push('### Memory & Verified Lessons (the-core)', clipped);
   }
+
+  const room = maxTotal - sections.join('\n\n').length - 2;
+  const skillsSection = formatSkillsSection(input.skills, room);
+  if (skillsSection) sections.splice(skillsIndex, 0, skillsSection);
 
   const combined = sections.join('\n\n').trim();
   if (!combined) return '';
