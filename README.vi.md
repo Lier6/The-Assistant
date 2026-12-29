@@ -57,7 +57,7 @@ Token sai hoặc thiếu intent thì service dừng (mã `78`).
 | Link "Mở trong VS Code" | tắt | `THE_ASSISTANT_VSCODE_SSH_HOST=local` hoặc tên host SSH |
 | Trang review diff, comment theo dòng | tắt | `THE_ASSISTANT_REVIEW_PORT` (kèm `_HOST`, `_URL`) |
 | Nút Merge / Tạo PR trên trang review | tắt | `THE_ASSISTANT_REVIEW_ALLOW_PUBLISH=true` |
-| Model review lại diff (chỉ đọc) | tắt | `THE_ASSISTANT_AUTO_REVIEW=true` |
+| Model review lại diff (chỉ đọc; tự chuyển sang CLI khác đang bật khi hết quota/giới hạn) | tắt | `THE_ASSISTANT_AUTO_REVIEW=true` |
 | Nhận issue/PR từ GitHub (chỉ phân tích) | tắt | `THE_ASSISTANT_GITHUB_SECRET`, `_GITHUB_REPOS`, `_GITHUB_LABEL` |
 | Đưa lỗi CI và comment PR về thread để agent sửa | tắt | `THE_ASSISTANT_GITHUB_FOLLOWUP=true` (cần webhook ở dòng trên) |
 | Chạy ngay phản hồi từ trang review và GitHub, không hỏi trước | tắt | `THE_ASSISTANT_FEEDBACK_AUTORUN=true` |

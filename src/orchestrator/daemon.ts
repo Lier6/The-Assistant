@@ -8,7 +8,7 @@ import {
   type ClaudeCodeCliAdapterOptions,
   type CodexCliAdapterOptions,
 } from '../adapters/index.ts';
-import { AdapterRegistry } from '../adapters/registry.ts';
+import { AdapterRegistry, normalizeDriverKey } from '../adapters/registry.ts';
 import type { CommandRunner, WorkerAdapter } from '../adapters/types.ts';
 import {
   DiscordGatewayClient,
@@ -367,6 +367,25 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
         adapterRegistry,
         autoReview: features.autoReview,
         ...(reviewServer ? { linkFor: (id: string) => reviewServer.linkFor(id) } : {}),
+        resolveReviewTarget: async (driver) => {
+          const provider = driver === 'agy' ? 'agy-cli' : driver;
+          try {
+            const route = await engine.resolveChatRoute('low', undefined, undefined, {
+              allowEdits: false,
+              preferredProvider: provider,
+            });
+            if (normalizeDriverKey(route.driver) === normalizeDriverKey(driver)) {
+              return {
+                ...(route.modelId ? { model: route.modelId } : {}),
+                ...(route.groupId ? { groupId: route.groupId } : {}),
+              };
+            }
+          } catch {
+            // Fall back to the adapter default model when routing cannot resolve this provider.
+          }
+          return undefined;
+        },
+        onLog: emitLog,
         send: sendPlain,
       })
     : undefined;
