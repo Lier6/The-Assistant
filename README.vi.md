@@ -150,7 +150,7 @@ Trong kênh hoặc thread đã gắn project, bạn có thể nhắn tiếng Vi�
 <summary><b>Chi tiết hành vi worktree, review mọi nơi và CI/PR</b></summary>
 
 - **Vị trí worktree:** `<THE_ASSISTANT_WORKDIR>/.worktrees` (bỏ qua nếu workdir nằm trong repo git chưa đặt `WORKTREE_ROOT` hoặc repo chưa có commit).
-- **Review ở mọi thư mục:** bot so các repo nằm trong hoặc ngay dưới thư mục được phép, trước và sau khi chạy: commit mới ở mọi branch và file chưa commit. Thư mục `ten` có thể để git ở `.git-ten` ngay bên cạnh thay cho `.git` bên trong. Link này mất khi restart bot.
+- **Review ở mọi thư mục:** bot so các repo nằm trong hoặc ngay dưới thư mục được phép, trước và sau khi chạy: commit mới ở mọi branch và file chưa commit. Commit trên branch của task khác đang chạy cùng lúc (tên kết thúc bằng mã task đó) để task đó tự review. Thư mục `ten` có thể để git ở `.git-ten` ngay bên cạnh thay cho `.git` bên trong. Link này mất khi restart bot.
 - **Chốt bảo vệ Merge / PR:** Merge/PR bị từ chối khi còn task dùng cùng thread hoặc repo; ai có link review đều xem/comment được; tạo PR cần `git push` + `gh`.
 - **Gom lỗi CI & comment PR:** khi branch do bot tạo bị CI fail, hoặc người có quyền trên repo (owner, member, collaborator) comment vào PR, bot gom các phản hồi trong 20 giây thành một thẻ trong thread cũ. Chưa bấm thì chưa chạy gì (trừ khi bật `THE_ASSISTANT_FEEDBACK_AUTORUN=true`). Xem lại rồi bấm **Tạo PR** để cập nhật PR. Webhook cần các event `Workflow runs`, `Pull requests`, `Pull request reviews`, `Pull request review comments`, `Issue comments`, và một địa chỉ gọi vào được tới `/github` (ví dụ Tailscale Funnel chỉ mở `/github`). Có `gh` đã đăng nhập thì log lỗi được gửi kèm.
 

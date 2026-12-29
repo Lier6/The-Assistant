@@ -337,8 +337,19 @@ export function discoverDynamicSkills(
   });
 }
 
+/** Last resort when the list has no room for a single skill: the total, then as many bare names as fit. */
+function formatSkillNames(skills: readonly DynamicSkillEntry[], limit: number): string {
+  let text = `### Available Skills Hub: ${skills.length} via /skills`;
+  if (text.length > limit) return '';
+  for (const { slug } of skills) {
+    if (text.length + slug.length + 3 > limit) break;
+    text += `\n- ${slug}`;
+  }
+  return text;
+}
+
 /** When `maxChars` is short, descriptions are dropped before whole skills are. */
-function formatSkillsSection(skills: readonly DynamicSkillEntry[], maxChars: number): string {
+export function formatSkillsSection(skills: readonly DynamicSkillEntry[], maxChars: number): string {
   if (skills.length === 0) return '';
   const limit = Math.min(maxChars, MAX_SKILLS_SECTION_CHARS);
   const render = (describe: boolean): { text: string; shown: number } => {
@@ -367,7 +378,7 @@ function formatSkillsSection(skills: readonly DynamicSkillEntry[], maxChars: num
     const compact = render(false);
     if (compact.shown > best.shown) best = compact;
   }
-  return best.text;
+  return best.shown > 0 ? best.text : formatSkillNames(skills, limit);
 }
 
 export function formatAssistantContextBlock(input: FormatAssistantContextInput): string {

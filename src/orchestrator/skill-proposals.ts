@@ -734,12 +734,11 @@ export class SkillProposals {
 
     for (const candidate of pendingToStage) {
       const existingPending = this.deps.store.findPendingProposalBySlug('skill_candidate', candidate.slug);
-      const existingPayload = existingPending?.payload as { fingerprint?: unknown } | null;
-      if (
-        existingPending
-        && typeof existingPayload?.fingerprint === 'string'
-        && existingPayload.fingerprint === candidate.fingerprint
-      ) {
+      const existingPayload = existingPending?.payload as { fingerprint?: unknown; description?: unknown } | null;
+      const unchanged = typeof existingPayload?.fingerprint === 'string'
+        && existingPayload.fingerprint === candidate.fingerprint;
+      const redescribed = existingPayload?.description !== candidate.description;
+      if (existingPending && unchanged && !(redescribed && candidate.skillMarkdown?.trim())) {
         dedupedCount += 1;
         continue;
       }
@@ -762,23 +761,31 @@ export class SkillProposals {
         coreImpactSignals: candidate.impactSignals,
       });
 
+      const payload = {
+        slug: candidate.slug,
+        title: candidate.title,
+        topicTag: candidate.topicTag,
+        tags: candidate.tags ?? [],
+        description: candidate.description,
+        fingerprint: candidate.fingerprint,
+        sourceLessonIds: candidate.sourceLessonIds ?? [],
+        lessonCount: candidate.lessonCount ?? (candidate.sourceLessonIds?.length ?? 0),
+        checklist: candidate.checklist,
+        skillMarkdown,
+        staticImpact,
+        reviewState: 'idle',
+      };
+
+      if (existingPending && unchanged) {
+        dedupedCount += 1;
+        await this.refreshProposalCard(existingPending, payload);
+        continue;
+      }
+
       const prop = this.deps.store.createProposal({
         kind: 'skill_candidate',
         title: candidate.slug,
-        payload: {
-          slug: candidate.slug,
-          title: candidate.title,
-          topicTag: candidate.topicTag,
-          tags: candidate.tags ?? [],
-          description: candidate.description,
-          fingerprint: candidate.fingerprint,
-          sourceLessonIds: candidate.sourceLessonIds ?? [],
-          lessonCount: candidate.lessonCount ?? (candidate.sourceLessonIds?.length ?? 0),
-          checklist: candidate.checklist,
-          skillMarkdown,
-          staticImpact,
-          reviewState: 'idle',
-        },
+        payload,
         source: opts.source,
         reason: `Đề xuất từ ${candidate.lessonCount ?? (candidate.sourceLessonIds?.length ?? 0)} bài học đã xác minh.`,
       });
@@ -825,6 +832,21 @@ export class SkillProposals {
       stagedSlugs,
       postedForumId,
     };
+  }
+
+  private async refreshProposalCard(prop: ProposalRecord, payload: Record<string, unknown>): Promise<void> {
+    const saved = this.deps.store.updateProposalPayload(prop.id, payload);
+    if (!saved?.discordChannelId || !saved.discordMessageId) return;
+    try {
+      await this.deps.notifier?.editChannelMessage?.(
+        saved.discordChannelId,
+        saved.discordMessageId,
+        this.buildSkillProposalCardFromRecord(saved),
+      );
+    } catch (err) {
+      const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+      this.deps.onLog('warn', 'skill_proposal_card_failed', `Failed to refresh card for ${prop.id}: ${safeMsg}`);
+    }
   }
 
   scheduleAutoSkillProposeIfEligible(input: {

@@ -1,6 +1,7 @@
 export {
   discoverDynamicSkills,
   formatAssistantContextBlock,
+  formatSkillsSection,
   loadSoulDocument,
   type DiscoverDynamicSkillsOptions,
   type DynamicSkillEntry,

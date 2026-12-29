@@ -10,6 +10,7 @@ import {
   PersonalMemoryError,
   addPersonalMemoryEntry,
   formatAssistantContextBlock,
+  formatSkillsSection,
   loadPersonalMemory,
   patchPersonalMemoryEntry,
   removePersonalMemoryEntry,
@@ -166,4 +167,14 @@ test('Context block: skills only use the room other sections leave', () => {
   });
   assert.ok(block.length <= 9600, `${block.length}`);
   assert.ok(block.endsWith('END_OF_CORE'), 'core lessons are not cut');
+  assert.match(block, /### Available Skills Hub.*\n- skill-0/, 'the skill list is still there');
+
+  assert.match(formatSkillsSection(skills, 2800), /- skill-0: Long description/);
+  const compact = formatSkillsSection(skills, 900);
+  assert.ok(compact.length <= 900);
+  assert.ok(!compact.includes('Long description'), 'descriptions go before skills');
+  assert.ok(compact.includes('- skill-19 ') && !compact.includes('more skills'), 'every skill still listed');
+  assert.match(formatSkillsSection(skills, 200), /\+\d+ more skills/);
+  assert.equal(formatSkillsSection(skills, 50), '### Available Skills Hub: 20 via /skills\n- skill-0');
+  assert.equal(formatSkillsSection(skills, 20), '');
 });

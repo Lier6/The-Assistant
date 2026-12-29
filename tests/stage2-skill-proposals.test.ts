@@ -487,6 +487,26 @@ test('Stage 2: end-to-end /skills propose -> card -> button approve/reject, dedu
     assert.equal(runtime.store.listProposals({ status: 'pending', kind: 'skill_candidate' }).length, 1);
     assert.equal(sentMessages.length, 1);
 
+    // A pending card written with an older description is refreshed in place, not posted again
+    const [stale] = runtime.store.listProposals({ status: 'pending', kind: 'skill_candidate' });
+    runtime.store.updateProposalPayload(stale!.id, { ...(stale!.payload as object), description: 'old', skillMarkdown: 'old' });
+    await runtime.taskQueue.handleSlashCommand({
+      commandName: 'skills',
+      options: { action: 'propose' },
+      guildId: '400000000000000001',
+      channelId: '100000000000000001',
+      userId: '200000000000000001',
+      interactionId: 'int_2b',
+      interactionToken: 'tok_2b',
+      applicationId: '300000000000000001',
+    });
+    const fresh = runtime.store.getProposal(stale!.id)!.payload as { description: string; skillMarkdown: string };
+    assert.equal(fresh.description, 'Distilled Cloudflare patterns from 2 verified lessons.');
+    assert.equal(fresh.skillMarkdown, VALID_SKILL_MD);
+    assert.equal(runtime.store.listProposals({ status: 'pending', kind: 'skill_candidate' }).length, 1);
+    assert.equal(sentMessages.length, 2);
+    assert.match(sentMessages[1]!.url, /\/messages\/msg_1$/, 'the existing card is edited');
+
     // 3. Non-blocking invariant: pending skill proposal must NOT block coding tasks!
     const queued = runtime.taskQueue.enqueueFromCommand({
       prompt: 'non-blocking test task',
