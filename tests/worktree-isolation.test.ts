@@ -1819,7 +1819,7 @@ test('Review round 3: fail-closed confirm fingerprint, real node_modules & dispo
 
     const origRunGit = (manager as unknown as { runGit: (args: string[]) => Promise<{ exitCode: number; stdout: string; stderr: string }> }).runGit.bind(manager);
     (manager as unknown as { runGit: (args: string[]) => Promise<{ exitCode: number; stdout: string; stderr: string }> }).runGit = async (args: string[]) => {
-      if (args.includes('--ignored=matching') && args.includes('-uall')) {
+      if (args.includes('--ignored=matching')) {
         return { exitCode: 1, stdout: '', stderr: 'stdout maxBuffer length exceeded' };
       }
       return origRunGit(args);
@@ -1928,6 +1928,69 @@ test('Review round 3: fail-closed confirm fingerprint, real node_modules & dispo
       () => manager.removeWorktree({ target: revFailWt.worktreeId, force: false }),
       (err: unknown) => err instanceof WorktreeError && err.code === 'WORKTREE_DIRTY_OR_UNMERGED',
     );
+  } finally {
+    store.close();
+    safeRm(base);
+  }
+});
+
+test('Review round 4: `.env` survives disposable folders and replaced links, confirm tokens fail closed past limits, and resume spares other worktrees', async () => {
+  const base = makeTempDir('ca-wt-r4-');
+  const workspaces = path.join(base, 'workspaces');
+  const repoDir = path.join(workspaces, 'repo');
+  const store = new AssistantStore({ dbPath: ':memory:' });
+
+  try {
+    initGitRepo(repoDir);
+    fs.writeFileSync(path.join(repoDir, '.gitignore'), '.env\ndist/\n', 'utf8');
+    runGitSync(['add', '.gitignore'], repoDir);
+    runGitSync(['commit', '-m', 'chore: ignore'], repoDir);
+    fs.writeFileSync(path.join(repoDir, '.env'), 'SHARED=1\n', 'utf8');
+
+    const workdirPolicy = loadWorkdirPolicy({ THE_ASSISTANT_WORKDIR: workspaces }, { requireDefaultWorkdir: true });
+    const worktreePolicy = loadWorktreePolicy(
+      { THE_ASSISTANT_WORKTREE_ROOT: path.join(workspaces, '.worktrees') },
+      workdirPolicy,
+    );
+    const manager = new WorktreeManager({
+      store, workdirPolicy, worktreePolicy, linkPaths: ['.env'], disposableIgnoredPaths: ['dist'],
+    });
+
+    // `.env` inside a configured disposable folder, which git reports as just `dist/`.
+    const dist = await manager.prepareWorktree({ repoWorkdir: repoDir, taskId: 'dist' });
+    fs.mkdirSync(path.join(dist.worktreePath, 'dist', 'sub'), { recursive: true });
+    fs.writeFileSync(path.join(dist.worktreePath, 'dist', 'bundle.js'), '1\n', 'utf8');
+    assert.equal(await manager.hasNoLocalFiles(dist.worktreePath), true);
+    fs.writeFileSync(path.join(dist.worktreePath, 'dist', 'sub', '.env.local'), 'K=1\n', 'utf8');
+    assert.equal(await manager.hasNoLocalFiles(dist.worktreePath), false);
+
+    // A shared `.env` is disposable only while it is still the symlink.
+    const linked = await manager.prepareWorktree({ repoWorkdir: repoDir, taskId: 'linked' });
+    const envPath = path.join(linked.worktreePath, '.env');
+    assert.equal(fs.lstatSync(envPath).isSymbolicLink(), true);
+    assert.equal(await manager.hasNoLocalFiles(linked.worktreePath), true);
+    fs.unlinkSync(envPath);
+    fs.writeFileSync(envPath, 'OWN=1\n', 'utf8');
+    assert.equal(await manager.hasNoLocalFiles(linked.worktreePath), false);
+    await assert.rejects(
+      () => manager.removeWorktree({ target: linked.worktreeId }),
+      (err: unknown) => err instanceof WorktreeError && err.code === 'WORKTREE_DIRTY_OR_UNMERGED',
+    );
+
+    // Too many files to stat: no token rather than one that misses changes.
+    const big = await manager.prepareWorktree({ repoWorkdir: repoDir, taskId: 'big' });
+    fs.mkdirSync(path.join(big.worktreePath, 'many'));
+    for (let i = 0; i < 5_001; i += 1) fs.writeFileSync(path.join(big.worktreePath, 'many', `f${i}`), '');
+    assert.equal(await manager.computeConfirmFingerprint(store.getWorktree(big.worktreeId)!), null);
+
+    // Resuming a lost branch must not prune another missing worktree.
+    const other = path.join(base, 'manual-wt');
+    runGitSync(['worktree', 'add', '-b', 'manual', other], repoDir);
+    fs.renameSync(other, `${other}-away`);
+    fs.rmSync(big.worktreePath, { recursive: true, force: true });
+    const resumed = await manager.prepareWorktree({ repoWorkdir: repoDir, taskId: 'big' });
+    assert.equal(resumed.branch, big.branch);
+    assert.match(runGitSync(['worktree', 'list', '--porcelain'], repoDir), /manual-wt/);
   } finally {
     store.close();
     safeRm(base);

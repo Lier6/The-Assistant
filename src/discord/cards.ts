@@ -3112,19 +3112,25 @@ export function buildWorktreeListPayload(input: {
   max: number;
   note?: string;
 }): DiscordMessagePayload {
-  const items = [...input.items].sort((a, b) => a.projectName.localeCompare(b.projectName));
-  const shown = items.slice(0, WORKTREE_PANEL_MAX_ITEMS);
+  // Over the menu limit, hide finished ones first: the cleanup button still handles them.
+  const rank = (item: WorktreePanelItem): number => (item.state === 'done' && !item.hasIgnoredFiles ? 1 : 0);
+  const byProject = (a: WorktreePanelItem, b: WorktreePanelItem): number => a.projectName.localeCompare(b.projectName);
+  const items = [...input.items].sort((a, b) => rank(a) - rank(b));
+  const shown = items.slice(0, WORKTREE_PANEL_MAX_ITEMS).sort(byProject);
   const lines = [`**Worktree đang mở** (${items.length}/${input.max})`];
   let project: string | undefined;
   shown.forEach((item, index) => {
     if (item.projectName !== project) {
       project = item.projectName;
-      lines.push(`__${project}__`);
+      // Redact first: the surrounding underscores hide a token from the word-boundary patterns.
+      lines.push(`__${redactSecrets(project)}__`);
     }
     const state = describeWorktreeState(item);
     lines.push(`${index + 1}. ${worktreePlace(item)} · ${state.icon} ${state.label}`);
   });
-  if (items.length > shown.length) lines.push(`… còn ${items.length - shown.length} mục`);
+  if (items.length > shown.length) {
+    lines.push(`… còn ${items.length - shown.length} mục bị ẩn (xem bằng \`/worktree inspect target:<id|branch>\`)`);
+  }
   if (items.length === 0) lines.push('Không có worktree nào.');
   if (input.note) lines.push('', input.note);
 

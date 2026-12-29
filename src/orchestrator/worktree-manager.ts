@@ -144,6 +144,10 @@ const DEFAULT_GIT_MAX_BUFFER = 4 * 1024 * 1024;
 const MAX_UNTRACKED_PREVIEW = 5;
 const MAX_DIFF_STAT_CHARS = 1200;
 const STATUS_CONCURRENCY = 4;
+/** Directory entries scanned for `.env*` inside a collapsed disposable folder. */
+const MAX_ENV_SCAN_ENTRIES = 20_000;
+/** Paths stat'ed for one confirm token; beyond this the token cannot be trusted. */
+const MAX_FINGERPRINT_STATS = 5_000;
 const WINDOWS_REMOVE_RETRIES = 2;
 const WINDOWS_REMOVE_BACKOFF_MS = 250;
 
@@ -762,7 +766,13 @@ export class WorktreeManager {
     }
 
     // A directory deleted by hand stays registered in git and would block the branch.
-    if (resumed) await this.runGit(['-C', repo.repoTopLevel, 'worktree', 'prune']);
+    // Drop only this branch's own lost entries; `prune` would also forget unrelated worktrees.
+    if (resumed) {
+      for (const rec of branchRecords) {
+        if (fs.existsSync(rec.worktreePath)) continue;
+        await this.runGit(['-C', repo.repoTopLevel, 'worktree', 'remove', '--force', '--', rec.worktreePath]);
+      }
+    }
 
     const addRes = await this.runGit([
       '-C',
@@ -964,20 +974,43 @@ export class WorktreeManager {
    * Check whether HEAD (and the recorded branch when HEAD is detached/switched) is merged
    * into the base ref. Prevents detached-HEAD commits from looking `done`.
    */
-  private isDisposableIgnoredPath(relPath: string): boolean {
+  private isDisposableIgnoredPath(worktreePath: string, relPath: string): boolean {
     const clean = relPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
     if (!clean) return false;
+    // A shared path is only disposable while it is still our symlink, not a real file written over it.
+    if (this.linkPaths.includes(clean)) {
+      try {
+        if (fs.lstatSync(path.join(worktreePath, clean)).isSymbolicLink()) return true;
+      } catch {
+        return false;
+      }
+    }
     const segments = clean.split('/').filter(Boolean);
     if (segments.includes('node_modules')) return true;
-    for (const link of this.linkPaths) {
-      if (clean === link || clean.startsWith(`${link}/`)) return true;
-    }
-    for (const entry of this.disposableIgnoredPaths) {
-      if (entry.includes('/')) {
-        if (clean === entry || clean.startsWith(`${entry}/`)) return true;
-      } else if (segments.includes(entry)) {
-        return true;
+    if (segments.some((segment) => segment.startsWith('.env'))) return false;
+    const configured = this.disposableIgnoredPaths.some((entry) => (entry.includes('/')
+      ? clean === entry || clean.startsWith(`${entry}/`)
+      : segments.includes(entry)));
+    // Git collapses an ignored folder into one line, so look inside it for `.env*`.
+    return configured && !this.mayHoldEnvFile(path.join(worktreePath, clean));
+  }
+
+  /** True when a directory holds a `.env*` entry, or cannot be searched completely. */
+  private mayHoldEnvFile(target: string): boolean {
+    const queue = [target];
+    let seen = 0;
+    try {
+      if (!fs.lstatSync(target).isDirectory()) return false;
+      for (let i = 0; i < queue.length; i += 1) {
+        for (const child of fs.readdirSync(queue[i], { withFileTypes: true })) {
+          if (child.name === 'node_modules') continue;
+          seen += 1;
+          if (seen > MAX_ENV_SCAN_ENTRIES || child.name.startsWith('.env')) return true;
+          if (child.isDirectory()) queue.push(path.join(queue[i], child.name));
+        }
       }
+    } catch {
+      return true;
     }
     return false;
   }
@@ -988,7 +1021,7 @@ export class WorktreeManager {
     return !Number.isFinite(lastUsedMs) || this.nowFn() - lastUsedMs >= RECLAIM_MIN_IDLE_MS;
   }
 
-  private parsePorcelainZStatus(output: string): {
+  private parsePorcelainZStatus(worktreePath: string, output: string): {
     nonIgnoredEntries: Array<{ code: string; relPath: string; origPath: string }>;
     ignoredLocalPaths: string[];
   } {
@@ -1002,7 +1035,7 @@ export class WorktreeManager {
       const relPath = tok.slice(3);
       const origPath = (code[0] === 'R' || code[0] === 'C') ? (tokens[++i] ?? '') : '';
       if (code === '!!') {
-        if (!this.isDisposableIgnoredPath(relPath)) {
+        if (!this.isDisposableIgnoredPath(worktreePath, relPath)) {
           ignoredLocalPaths.push(relPath);
         }
       } else {
@@ -1010,6 +1043,16 @@ export class WorktreeManager {
       }
     }
     return { nonIgnoredEntries, ignoredLocalPaths };
+  }
+
+  /**
+   * Lists every untracked file. A tree too large for git's output buffer falls back to
+   * collapsed folders, so it stays readable and removable.
+   */
+  private async runLocalStatus(worktreePath: string): Promise<GitExecResult> {
+    const args = ['-C', worktreePath, 'status', '--porcelain=v1', '-z', '--ignored=matching'];
+    const full = await this.runGit([...args, '-uall']);
+    return full.exitCode === 0 ? full : this.runGit(args);
   }
 
   private async readLocalFileFlags(worktreePath: string): Promise<{
@@ -1021,7 +1064,7 @@ export class WorktreeManager {
     if (res.exitCode !== 0) {
       return { ok: false, hasIgnoredFiles: true, hasAnyLocalFiles: true };
     }
-    const { nonIgnoredEntries, ignoredLocalPaths } = this.parsePorcelainZStatus(res.stdout);
+    const { nonIgnoredEntries, ignoredLocalPaths } = this.parsePorcelainZStatus(worktreePath, res.stdout);
     const hasIgnoredFiles = ignoredLocalPaths.length > 0;
     return {
       ok: true,
@@ -1190,92 +1233,49 @@ export class WorktreeManager {
     }
 
     let statCalls = 0;
-    let statCapFed = false;
     let hashedFiles = 0;
     let hashedBytes = 0;
-    const MAX_STAT_CALLS = 256;
+    // Anything left unseen could change without changing the token, so no token is issued then.
+    let incomplete = false;
     const MAX_HASHED_FILES = 64;
     const MAX_HASHED_BYTES = 1_048_576;
     const MAX_SINGLE_FILE_BYTES = 262_144n;
-    const MAX_DIR_ENTRIES = 64;
 
-    const hashPathContent = (fullPath: string): void => {
-      if (statCalls >= MAX_STAT_CALLS) {
-        if (!statCapFed) {
-          statCapFed = true;
-          feed('STAT_CAP');
-        }
-        return;
-      }
-      statCalls += 1;
-      try {
-        const st = fs.lstatSync(fullPath, { bigint: true });
-        if (st.isSymbolicLink()) {
-          feed(`L:${fs.readlinkSync(fullPath)}`);
+    const hashPathContent = (rootPath: string): void => {
+      const queue = [rootPath];
+      for (let i = 0; i < queue.length && !incomplete; i += 1) {
+        const current = queue[i];
+        if (statCalls >= MAX_FINGERPRINT_STATS) {
+          incomplete = true;
           return;
         }
-        if (st.isFile()) {
-          feed(`F:${st.size}:${st.mtimeNs}:${st.ino}`);
-          if (hashedFiles < MAX_HASHED_FILES && hashedBytes < MAX_HASHED_BYTES && st.size <= MAX_SINGLE_FILE_BYTES) {
-            const buf = fs.readFileSync(fullPath);
-            hashedFiles += 1;
-            hashedBytes += buf.length;
-            hash.update(buf);
-            hash.update('\0');
-          }
-          return;
-        }
-        if (st.isDirectory()) {
-          feed(`D:${st.mtimeNs}`);
-          const queue: string[] = [fullPath];
-          let seen = 0;
-          while (queue.length > 0 && seen < MAX_DIR_ENTRIES && statCalls < MAX_STAT_CALLS) {
-            const dir = queue.shift()!;
-            let children: string[];
-            try {
-              children = fs.readdirSync(dir).sort();
-            } catch {
-              feed('UNREADABLE_DIR');
-              continue;
+        statCalls += 1;
+        feed(path.relative(rootPath, current));
+        try {
+          const st = fs.lstatSync(current, { bigint: true });
+          if (st.isSymbolicLink()) {
+            feed(`L:${fs.readlinkSync(current)}`);
+          } else if (st.isDirectory()) {
+            feed(`D:${st.mtimeNs}`);
+            for (const name of fs.readdirSync(current).sort()) {
+              if (name !== 'node_modules') queue.push(path.join(current, name));
             }
-            for (const name of children) {
-              if (seen >= MAX_DIR_ENTRIES || statCalls >= MAX_STAT_CALLS) {
-                feed('TRUNCATED_DIR');
-                break;
-              }
-              seen += 1;
-              statCalls += 1;
-              const childFull = path.join(dir, name);
-              feed(path.relative(fullPath, childFull));
-              try {
-                const cst = fs.lstatSync(childFull, { bigint: true });
-                if (cst.isSymbolicLink()) {
-                  feed(`L:${fs.readlinkSync(childFull)}`);
-                } else if (cst.isDirectory()) {
-                  feed(`D:${cst.mtimeNs}`);
-                  queue.push(childFull);
-                } else if (cst.isFile()) {
-                  feed(`F:${cst.size}:${cst.mtimeNs}:${cst.ino}`);
-                  if (hashedFiles < MAX_HASHED_FILES && hashedBytes < MAX_HASHED_BYTES && cst.size <= MAX_SINGLE_FILE_BYTES) {
-                    const buf = fs.readFileSync(childFull);
-                    hashedFiles += 1;
-                    hashedBytes += buf.length;
-                    hash.update(buf);
-                    hash.update('\0');
-                  }
-                } else {
-                  feed(`O:${cst.mode}:${cst.mtimeNs}`);
-                }
-              } catch {
-                feed('MISSING');
-              }
+          } else if (st.isFile()) {
+            feed(`F:${st.size}:${st.mtimeNs}:${st.ino}`);
+            if (hashedFiles < MAX_HASHED_FILES && hashedBytes < MAX_HASHED_BYTES && st.size <= MAX_SINGLE_FILE_BYTES) {
+              const buf = fs.readFileSync(current);
+              hashedFiles += 1;
+              hashedBytes += buf.length;
+              hash.update(buf);
+              hash.update('\0');
             }
+          } else {
+            feed(`O:${st.mode}:${st.mtimeNs}`);
           }
-          return;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === 'ENOENT') feed('MISSING');
+          else incomplete = true;
         }
-        feed(`O:${st.mode}:${st.mtimeNs}`);
-      } catch {
-        feed('MISSING');
       }
     };
 
@@ -1284,7 +1284,7 @@ export class WorktreeManager {
       const [headRes, symRefRes, statusRes] = await Promise.all([
         this.runGit(['-C', realPath, 'rev-parse', 'HEAD']),
         this.runGit(['-C', realPath, 'symbolic-ref', '--short', '-q', 'HEAD']),
-        this.runGit(['-C', realPath, 'status', '--porcelain=v1', '-z', '-uall', '--ignored=matching']),
+        this.runLocalStatus(realPath),
       ]);
       if (headRes.exitCode !== 0 || statusRes.exitCode !== 0) {
         return null;
@@ -1292,7 +1292,7 @@ export class WorktreeManager {
       feed(headRes.stdout.trim());
       feed(symRefRes.exitCode === 0 ? symRefRes.stdout.trim() : 'DETACHED');
 
-      const { nonIgnoredEntries, ignoredLocalPaths } = this.parsePorcelainZStatus(statusRes.stdout);
+      const { nonIgnoredEntries, ignoredLocalPaths } = this.parsePorcelainZStatus(realPath, statusRes.stdout);
       for (const item of nonIgnoredEntries) {
         feed(item.code);
         feed(item.relPath);
@@ -1307,6 +1307,7 @@ export class WorktreeManager {
     } catch {
       return null;
     }
+    if (incomplete) return null;
 
     return hash.digest('hex').slice(0, 16);
   }
@@ -1334,11 +1335,11 @@ export class WorktreeManager {
       const root = ensureContainedWorktreeRoot(this.policy.worktreeRoot, this.workdirPolicy);
       if (isPathInsideRoot(realPath, root)) {
         const [statusRes, aheadRes] = await Promise.all([
-          this.runGit(['-C', realPath, 'status', '--porcelain=v1', '-z', '-uall', '--ignored=matching']),
+          this.runLocalStatus(realPath),
           this.runGit(['-C', realPath, 'rev-list', '--count', `${record.baseSha}..HEAD`]),
         ]);
         if (statusRes.exitCode === 0 && aheadRes.exitCode === 0) {
-          const { nonIgnoredEntries, ignoredLocalPaths } = this.parsePorcelainZStatus(statusRes.stdout);
+          const { nonIgnoredEntries, ignoredLocalPaths } = this.parsePorcelainZStatus(realPath, statusRes.stdout);
           const ahead = Number(aheadRes.stdout.trim()) || 0;
           entry.changedFiles = nonIgnoredEntries.length;
           entry.hasIgnoredFiles = ignoredLocalPaths.length > 0;
