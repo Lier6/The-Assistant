@@ -1,6 +1,6 @@
 /**
  * Radar card language: the RADAR_LANG setting, else the owner's Discord language, else Vietnamese.
- * Repo text comes from strangers, so the model only sees items that passed the safety check and its
+ * Repo text comes from strangers, so the model only sees items allowed by the safety check and its
  * answer is used as display text only.
  */
 import type { CoreRadarItem } from '../adapters/core-cli-adapter.ts';
@@ -27,8 +27,20 @@ export function resolveRadarLang(store: AssistantStore, configured: string | und
   return configured || store.getDaemonState(DISCORD_LOCALE_KEY) || DEFAULT_RADAR_LANG;
 }
 
+/** Installer repos need a real following: a fresh look-alike repo is the cheapest way to spread a bad script. */
+export const RADAR_INSTALL_SCRIPT_MIN_STARS = 1000;
+
+/** Passed, or its only finding is an ordinary install script. Anything unclear stays blocked. */
+export function isRadarItemAllowed(item: CoreRadarItem): boolean {
+  if (item.safety?.passed) return true;
+  return item.safety?.installScriptOnly === true
+    && item.safety.secretFlags.length === 0
+    && item.safety.injectionFlags.every((flag) => flag === 'pipe_curl_sh' || flag === 'pipe_wget_sh')
+    && item.stars >= RADAR_INSTALL_SCRIPT_MIN_STARS;
+}
+
 function needsTranslation(item: CoreRadarItem, lang: string): boolean {
-  if (!item.safety?.passed) return false;
+  if (!isRadarItemAllowed(item)) return false;
   const text = [item.description, ...item.learnings].join(' ');
   // Most repos are written in English already; only call a model for an English card when one is not.
   return /\p{L}/u.test(text) && (!isEnglish(lang) || /[^\p{Script=Latin}\P{L}]/u.test(text));

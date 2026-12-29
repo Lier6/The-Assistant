@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { CoreCliAdapter, type CommandRunner, type CoreRadarItem, type WorkerAdapter } from '../src/adapters/index.ts';
-import { loadDiscordConfig, type FetchLike, type WebSocketLike } from '../src/discord/index.ts';
+import { buildHotRepoProposalCardPayload, loadDiscordConfig, type FetchLike, type WebSocketLike } from '../src/discord/index.ts';
 import {
   createDaemonRuntime,
   HotRepoRadarScheduler,
@@ -165,6 +165,26 @@ test('topics describe the project, not the tools around it', () => {
   // Generic terms are still better than nothing.
   fs.writeFileSync(path.join(dir, 'README.md'), '# Helper\nA Python CLI.');
   assert.deepEqual(proposeProjectRadarProfile(dir, []).topics.map((t) => t.term).sort(), ['cli', 'python']);
+});
+
+test('install-script repos are shown with a warning only when nothing else is wrong', () => {
+  const profile = { topics: [{ term: 'sqlite', section: 'S' }], keywords: ['discord-bot'], avoid: [] };
+  const flagged = (name: string, stars: number, safety: Partial<CoreRadarItem['safety']>) =>
+    item(name, { stars, safety: { passed: false, injectionFlags: ['pipe_curl_sh'], secretFlags: [], warnings: [], installScriptOnly: true, ...safety } });
+  const { picks, rejected } = selectProjectRadarPicks('p', profile, [
+    flagged('a/ok', 5000, {}),
+    flagged('a/new', 999, {}),
+    flagged('a/oldcore', 5000, { installScriptOnly: undefined }),
+    flagged('a/inject', 5000, { injectionFlags: ['pipe_curl_sh', 'ignore_instructions'] }),
+    flagged('a/secret', 5000, { secretFlags: ['github_token'] }),
+  ], new Set());
+  assert.deepEqual(picks.map((p) => p.repoFullName), ['a/ok']);
+  assert.deepEqual(rejected, ['a/new', 'a/oldcore', 'a/inject', 'a/secret']);
+  const card = (lang: string) => JSON.stringify(buildHotRepoProposalCardPayload({
+    ...picks[0], lang, proposalId: 'p1', safetyPassed: false, installScriptOnly: true,
+  }));
+  assert.match(card('vi'), /CẢNH BÁO — README có lệnh tải script/);
+  assert.match(card('en'), /WARNING — The README pipes/);
 });
 
 test('short private names are blocked as segments without blocking public vocabulary', () => {

@@ -273,6 +273,8 @@ export interface CoreRadarSafetyReport {
   passed: boolean;
   injectionFlags: string[];
   secretFlags: string[];
+  /** The only finding is a plain https `curl | sh` install line (needs a recent core). */
+  installScriptOnly?: boolean;
   warnings: string[];
 }
 

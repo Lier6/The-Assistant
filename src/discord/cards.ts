@@ -142,6 +142,7 @@ export interface HotRepoProposalCardInput {
   learnings: readonly string[];
   suggestedSkillSlug: string;
   safetyPassed: boolean;
+  installScriptOnly?: boolean;
   safetyWarnings?: readonly string[];
   pushedAt?: string | null;
   /** Card language (default Vietnamese); any other tag gets English labels. */
@@ -1098,10 +1099,15 @@ export function buildHotRepoProposalCardPayload(input: HotRepoProposalCardInput)
     : t('• Cần đọc thêm README để rút ra điểm đáng học.', '• Read the README to see what is worth learning.');
   const safetyText = input.safetyPassed
     ? t('PASS — Chỉ đọc, 0 tự động cài/sửa', 'PASS — Read-only, nothing is installed or changed')
-    : t(
-      `CẢNH BÁO — ${((input.safetyWarnings ?? []).slice(0, 2).join('; ')) || 'Đã lọc nội dung đáng ngờ'}`,
-      'WARNING — Suspicious content was filtered out',
-    );
+    : input.installScriptOnly
+      ? t(
+        'CẢNH BÁO — README có lệnh tải script về chạy thẳng (`curl | sh`). Đọc script trước khi tự cài; bot không chạy lệnh này.',
+        'WARNING — The README pipes a downloaded script into a shell (`curl | sh`). Read it before installing; the bot does not run it.',
+      )
+      : t(
+        `CẢNH BÁO — ${((input.safetyWarnings ?? []).slice(0, 2).join('; ')) || 'Đã lọc nội dung đáng ngờ'}`,
+        'WARNING — Suspicious content was filtered out',
+      );
 
   return {
     embeds: [

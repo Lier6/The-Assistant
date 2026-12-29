@@ -9,7 +9,7 @@ import path from 'node:path';
 import type { CoreCliAdapter, CoreRadarItem } from '../adapters/core-cli-adapter.ts';
 import { redactSecrets } from '../policy/redact.ts';
 import type { AssistantStore, ProjectRecord } from '../store/sqlite-store.ts';
-import { DEFAULT_RADAR_LANG, isVietnamese } from './radar-localize.ts';
+import { DEFAULT_RADAR_LANG, isRadarItemAllowed, isVietnamese } from './radar-localize.ts';
 
 export const RADAR_PROJECT_MAX_TOPICS = 3; // one GitHub search per topic, up to three pages
 export const RADAR_PROJECT_MAX_READMES = 5;
@@ -311,7 +311,7 @@ export function selectProjectRadarPicks(
     const matched = terms.filter((term) => mentions(text, term));
     const hit = profile.topics.filter((t) => matched.includes(t.term));
     if (
-      !item.safety?.passed
+      !isRadarItemAllowed(item)
       || profile.avoid.some((a) => mentions(text, a.toLowerCase()))
       || matched.length < needed
       || hit.length === 0 // side keywords alone don't make a repo relevant

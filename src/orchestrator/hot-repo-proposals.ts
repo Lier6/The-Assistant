@@ -310,6 +310,7 @@ export class HotRepoProposals {
       ...(typeof payload.lang === 'string' ? { lang: payload.lang } : {}),
       ...(typeof payload.helps === 'string' ? { helps: payload.helps } : {}),
       safetyPassed,
+      installScriptOnly: payload.safety?.installScriptOnly === true,
       safetyWarnings,
     });
   }

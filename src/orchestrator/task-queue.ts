@@ -6981,6 +6981,7 @@ export class SingleFlightTaskQueue {
       lang,
       proposalId: prop.id,
       safetyPassed: Boolean(item.safety?.passed),
+      installScriptOnly: item.safety?.installScriptOnly === true,
       safetyWarnings: item.safety?.warnings,
     });
     const channelId = project.discordChannelId;
@@ -7126,6 +7127,7 @@ export class SingleFlightTaskQueue {
         suggestedSkillSlug: item.suggestedSkillSlug,
         pushedAt: item.pushedAt,
         safetyPassed: Boolean(item.safety?.passed),
+        installScriptOnly: item.safety?.installScriptOnly === true,
         safetyWarnings: item.safety?.warnings,
       });
 
