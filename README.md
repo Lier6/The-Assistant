@@ -57,7 +57,7 @@ A bad token or missing intent stops the service (exit `78`).
 | "Open in VS Code" links | off | `THE_ASSISTANT_VSCODE_SSH_HOST=local` or an SSH host name |
 | Diff review page with line comments | off | `THE_ASSISTANT_REVIEW_PORT` (plus `_HOST`, `_URL`) |
 | Merge / Create PR buttons on that page | off | `THE_ASSISTANT_REVIEW_ALLOW_PUBLISH=true` |
-| Second read-only model review of the diff (auto-switches to another enabled CLI on quota/rate limit) | off | `THE_ASSISTANT_AUTO_REVIEW=true` |
+| Second read-only model review of the diff (Claude first; auto-switches to another enabled CLI on quota/rate limit) | off | `THE_ASSISTANT_AUTO_REVIEW=true` |
 | GitHub issue/PR intake (analysis only) | off | `THE_ASSISTANT_GITHUB_SECRET`, `_GITHUB_REPOS`, `_GITHUB_LABEL` |
 | Send CI failures and PR comments back to the thread to be fixed | off | `THE_ASSISTANT_GITHUB_FOLLOWUP=true` (needs the webhook above) |
 | Run review page and GitHub feedback at once, without asking | off | `THE_ASSISTANT_FEEDBACK_AUTORUN=true` |

@@ -79,7 +79,7 @@ function makeMockAdapter(
   };
 }
 
-test('auto-review fails over from agy USAGE_THRESHOLD to enabled claude-cli', async () => {
+test('auto-review asks claude-cli first and fails over to the CLI that did the task', async () => {
   const fx = makeWorktreeFixture();
   try {
     const calls: Array<{ driver: string; runId: string }> = [];
@@ -88,13 +88,13 @@ test('auto-review fails over from agy USAGE_THRESHOLD to enabled claude-cli', as
 
     const registry = new AdapterRegistry({
       adapters: {
-        agy: makeMockAdapter('agy-cli', async (task) => {
-          calls.push({ driver: 'agy', runId: task.runId });
-          throw new AdapterError('USAGE_THRESHOLD', 'Đã chặn pre-flight nhóm "agy-cli": quota "3p-weekly" chỉ còn 0%');
-        }),
         'claude-cli': makeMockAdapter('claude-code-cli', async (task) => {
           calls.push({ driver: 'claude-cli', runId: task.runId });
-          return makeResult('claude-code-cli', 'VERDICT: PASS\n- Đã soát diff ổn.');
+          throw new AdapterError('USAGE_THRESHOLD', 'Đã chặn pre-flight nhóm "agy-cli": quota "3p-weekly" chỉ còn 0%');
+        }),
+        agy: makeMockAdapter('agy-cli', async (task) => {
+          calls.push({ driver: 'agy', runId: task.runId });
+          return makeResult('agy-cli', 'VERDICT: PASS\n- Đã soát diff ổn.');
         }),
         'codex-cli': makeMockAdapter('codex-cli', async () => {
           throw new Error('should not be called');
@@ -113,11 +113,11 @@ test('auto-review fails over from agy USAGE_THRESHOLD to enabled claude-cli', as
     await followup({ worktreeId: fx.wt.id, channelId: 'c1', runId: 'r1', workerName: 'agy-cli' });
 
     assert.deepEqual(calls, [
-      { driver: 'agy', runId: 'r1-review' },
-      { driver: 'claude-cli', runId: 'r1-review-claude-cli' },
+      { driver: 'claude-cli', runId: 'r1-review' },
+      { driver: 'agy', runId: 'r1-review-agy' },
     ]);
     assert.equal(messages.length, 1);
-    assert.match(messages[0]!, /Auto-review.*claude-code-cli — tự chuyển sau khi agy hết quota/);
+    assert.match(messages[0]!, /Auto-review.*agy-cli — tự chuyển sau khi claude-cli hết quota/);
     assert.match(messages[0]!, /VERDICT: PASS/);
     assert.ok(logs.some((l) => l.eventType === 'auto_review_cli_failover'));
   } finally {
@@ -242,10 +242,10 @@ test('auto-review reports all tried CLIs and rethrows when every enabled CLI is 
 
     await assert.rejects(
       followup({ worktreeId: fx.wt.id, channelId: 'c1', runId: 'r4', workerName: 'agy-cli' }),
-      /weekly limit reached/,
+      /quota 0%/,
     );
     assert.equal(messages.length, 1);
-    assert.match(messages[0]!, /Chưa auto-review được.*agy → claude-cli.*hết quota/);
+    assert.match(messages[0]!, /Chưa auto-review được.*claude-cli → agy.*hết quota/);
   } finally {
     fx.cleanup();
   }
@@ -254,16 +254,16 @@ test('auto-review reports all tried CLIs and rethrows when every enabled CLI is 
 test('auto-review does not fail over on non-quota errors like AUTH_REQUIRED', async () => {
   const fx = makeWorktreeFixture();
   try {
-    let claudeCalled = false;
+    let agyCalled = false;
     const messages: string[] = [];
     const registry = new AdapterRegistry({
       adapters: {
-        agy: makeMockAdapter('agy-cli', async () => {
+        'claude-cli': makeMockAdapter('claude-code-cli', async () => {
           throw new AdapterError('AUTH_REQUIRED', 'please sign in');
         }),
-        'claude-cli': makeMockAdapter('claude-code-cli', async () => {
-          claudeCalled = true;
-          return makeResult('claude-code-cli');
+        agy: makeMockAdapter('agy-cli', async () => {
+          agyCalled = true;
+          return makeResult('agy-cli');
         }),
       },
     });
@@ -279,7 +279,7 @@ test('auto-review does not fail over on non-quota errors like AUTH_REQUIRED', as
       followup({ worktreeId: fx.wt.id, channelId: 'c1', runId: 'r5', workerName: 'agy-cli' }),
       /please sign in/,
     );
-    assert.equal(claudeCalled, false);
+    assert.equal(agyCalled, false);
     assert.equal(messages.length, 1);
     assert.match(messages[0]!, /Chưa auto-review được\*\*, diff này chưa ai soát/);
   } finally {
@@ -302,12 +302,12 @@ test('custom CLI CLI_FAILED with HTTP 429 or quota message triggers failover', a
           order.push('opencode');
           throw new AdapterError('CLI_FAILED', 'opencode exited 1: HTTP 429 rate limited');
         }),
-        'claude-cli': makeMockAdapter('claude-code-cli', async () => {
-          order.push('claude-cli');
-          return makeResult('claude-code-cli');
-        }),
         agy: makeMockAdapter('agy-cli', async () => {
           order.push('agy');
+          return makeResult('agy-cli');
+        }),
+        'claude-cli': makeMockAdapter('claude-code-cli', async () => {
+          order.push('claude-cli');
           throw new Error('stub');
         }, 'stub'),
         'codex-cli': makeMockAdapter('codex-cli', async () => {
@@ -325,7 +325,7 @@ test('custom CLI CLI_FAILED with HTTP 429 or quota message triggers failover', a
     });
 
     await followup({ worktreeId: fx.wt.id, channelId: 'c1', runId: 'r6', workerName: 'opencode' });
-    assert.deepEqual(order, ['opencode', 'claude-cli']);
+    assert.deepEqual(order, ['opencode', 'agy']);
   } finally {
     fx.cleanup();
   }
@@ -337,13 +337,13 @@ test('auto-review forwards resolveReviewTarget model and groupId per candidate C
     const seen: Array<{ driver: string; model?: string; groupId?: string }> = [];
     const registry = new AdapterRegistry({
       adapters: {
-        agy: makeMockAdapter('agy-cli', async (task) => {
-          seen.push({ driver: 'agy', model: task.model, groupId: task.groupId });
-          throw new AdapterError('USAGE_THRESHOLD', 'gemini quota 0%');
-        }),
         'claude-cli': makeMockAdapter('claude-code-cli', async (task) => {
           seen.push({ driver: 'claude-cli', model: task.model, groupId: task.groupId });
-          return makeResult('claude-code-cli');
+          throw new AdapterError('USAGE_THRESHOLD', 'gemini quota 0%');
+        }),
+        agy: makeMockAdapter('agy-cli', async (task) => {
+          seen.push({ driver: 'agy', model: task.model, groupId: task.groupId });
+          return makeResult('agy-cli');
         }),
         'codex-cli': makeMockAdapter('codex-cli', async () => {
           throw new Error('stub');
@@ -366,8 +366,8 @@ test('auto-review forwards resolveReviewTarget model and groupId per candidate C
     await followup({ worktreeId: fx.wt.id, channelId: 'c1', runId: 'r7', workerName: 'agy-cli' });
 
     assert.deepEqual(seen, [
-      { driver: 'agy', model: 'gemini-helium-medium', groupId: 'light-ops' },
       { driver: 'claude-cli', model: 'sonnet', groupId: 'claude-sonnet' },
+      { driver: 'agy', model: 'gemini-helium-medium', groupId: 'light-ops' },
     ]);
   } finally {
     fx.cleanup();

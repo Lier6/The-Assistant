@@ -1,3 +1,4 @@
+import { wrapWorkerPrompt } from '../orchestrator/prompt-envelope.ts';
 import { redactSecrets } from '../policy/redact.ts';
 import { gatedWorkerEnv } from '../policy/preexec-gate.ts';
 import type { SetCooldownInput } from '../store/sqlite-store.ts';
@@ -975,16 +976,32 @@ export class AgyCliAdapter implements WorkerAdapter {
     return evaluation;
   }
 
-  async execute(task: WorkerTaskInput): Promise<WorkerExecutionResult> {
+  async execute(input: WorkerTaskInput): Promise<WorkerExecutionResult> {
     if (this.status === 'stub') {
       throw new AdapterError('NOT_IMPLEMENTED', 'AgyCliAdapter is disabled (set AGY_CLI_ENABLED=true to enable).');
     }
-    if (task.signal?.aborted) {
+    if (input.signal?.aborted) {
       throw new AdapterError('CANCELLED', 'agy task aborted before execution.');
     }
     const start = Date.now();
-    const groupId = task.groupId?.trim() || this.defaultGroupId;
-    const effectiveMode = this.resolveEffectiveMode(task);
+    const groupId = input.groupId?.trim() || this.defaultGroupId;
+    const effectiveMode = this.resolveEffectiveMode(input);
+    // Callers outside the orchestrator (auto-review) pass untrustedInputs next to a bare prompt; put them in it.
+    const task: WorkerTaskInput = input.skipPromptEnvelope || !input.untrustedInputs?.length
+      ? input
+      : {
+          ...input,
+          skipPromptEnvelope: true,
+          prompt: wrapWorkerPrompt({
+            runId: input.runId,
+            taskInstruction: input.prompt,
+            allowedMode: effectiveMode,
+            ...(input.worktreeBranch ? { worktreeBranch: input.worktreeBranch } : {}),
+            ...(input.hermesContext ? { hermesContext: input.hermesContext } : {}),
+            ...(input.conversational !== undefined ? { conversational: input.conversational } : {}),
+            untrustedInputs: input.untrustedInputs,
+          }),
+        };
     const conversationId = normalizeConversationId(task.conversationId);
     const disableSlashCommands = task.disableSlashCommands ?? this.disableSlashCommands;
     // Validate effort syntax fail-closed before spawning any subprocess.

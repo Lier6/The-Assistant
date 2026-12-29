@@ -56,6 +56,10 @@ interface ReviewCandidate {
   resolveArg: string;
 }
 
+/** Reviews first whenever it is enabled and has quota, whoever wrote the diff. */
+const PREFERRED_REVIEWER = 'claude-cli';
+
+/** Preferred reviewer, then the CLI that did the task, then the others. */
 function buildReviewCandidates(
   deps: { store: AssistantStore; adapterRegistry: AdapterRegistry },
   primaryWorkerName: string,
@@ -80,26 +84,21 @@ function buildReviewCandidates(
     otherEnabled.push({ key, resolveArg: driver });
   }
 
-  if (otherEnabled.length <= 1 || typeof deps.store.getActiveCooldownGroups !== 'function') {
-    return [primary, ...otherEnabled];
-  }
-
   const cooledDrivers = new Set<string>();
-  for (const cooldown of deps.store.getActiveCooldownGroups(nowMs)) {
+  for (const cooldown of deps.store.getActiveCooldownGroups?.(nowMs) ?? []) {
     if (!QUOTA_COOLDOWN_REASONS.has(cooldown.reason)) continue;
     const key = normalizeDriverKey(cooldown.provider);
     if (key) cooledDrivers.add(key);
   }
 
-  const orderedOthers = [
-    ...otherEnabled.filter((c) => !cooledDrivers.has(c.key)),
-    ...otherEnabled.filter((c) => cooledDrivers.has(c.key)),
-  ];
-  return [primary, ...orderedOthers];
+  const ready = (c: ReviewCandidate) => !cooledDrivers.has(c.key);
+  const ordered = [primary, ...otherEnabled.filter(ready), ...otherEnabled.filter((c) => !ready(c))];
+  const preferred = ordered.find((c) => c.key === PREFERRED_REVIEWER);
+  return preferred && ready(preferred) ? [preferred, ...ordered.filter((c) => c !== preferred)] : ordered;
 }
 
 /** Diff characters sent to the reviewer in one go. */
-const MAX_REVIEW_CHARS = 60_000;
+const MAX_REVIEW_CHARS = 100_000;
 const MAX_REVIEW_REPLY_CHARS = 6_000;
 
 export interface ReviewDeps {
@@ -127,6 +126,18 @@ export function createWorktreeFollowup(deps: ReviewDeps & { linkFor?: (worktreeI
     const { diff } = await readWorktreeDiff(wt);
     await reviewDiffs(deps, { ...input, reviewId: `${input.runId}-review`, cwd: wt.worktreePath, diffs: [{ source: wt.branchName, diff }] });
   };
+}
+
+/** Largest per-diff limit that keeps the total within budget; what short diffs leave goes to the long ones. */
+export function reviewCharLimit(lengths: readonly number[], budget = MAX_REVIEW_CHARS): number {
+  let left = budget;
+  const sorted = [...lengths].sort((a, b) => a - b);
+  for (const [i, length] of sorted.entries()) {
+    const share = Math.floor(left / (sorted.length - i));
+    if (length > share) return share;
+    left -= length;
+  }
+  return budget;
 }
 
 /** Same follow-up for edits made straight in a checkout, or in a repository next to the task's own. */
@@ -176,7 +187,7 @@ async function reviewDiffs(
 ): Promise<void> {
   const diffs = input.diffs.filter((d) => d.diff.trim());
   if (diffs.length === 0) return;
-  const limit = Math.floor(MAX_REVIEW_CHARS / diffs.length);
+  const limit = reviewCharLimit(diffs.map((d) => d.diff.length));
   const cut = diffs.filter((d) => d.diff.length > limit).map((d) => d.source);
 
   const candidates = buildReviewCandidates(deps, input.workerName, (deps.nowFn ?? Date.now)());
