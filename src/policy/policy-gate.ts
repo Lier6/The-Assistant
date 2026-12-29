@@ -57,6 +57,18 @@ const SENSITIVE_COMMAND_PATTERNS: readonly RegExp[] = [
   /\b(id_rsa|id_ed25519|id_ecdsa)\b/i,
 ];
 
+const EXCLUDED_ENV_RE = /\s--exclude(?:=|\s+)(['"]?)\.env[\w.*-]*\1(?=\s|$)/gi;
+/** One plain `diff` call; a parenthesis or backtick could hide another command, so those do not match. */
+const PLAIN_DIFF_RE = /(?:^|[;&|\n])\s*diff\s[^;&|\n()`]*(?=[;&|\n]|$)/g;
+const DIFF_EXCLUDED_ENV_RE = /\s-x\s*(['"]?)\.env[\w.*-]*\1(?=\s|$)/gi;
+
+/** Drops flags that leave `.env` out, e.g. `diff -x .env`: naming a file to skip does not read it. */
+function withoutEnvExcludes(command: string): string {
+  return command
+    .replace(PLAIN_DIFF_RE, (diff) => diff.replace(DIFF_EXCLUDED_ENV_RE, ' '))
+    .replace(EXCLUDED_ENV_RE, ' ');
+}
+
 const DANGEROUS_GIT_PATTERNS: readonly RegExp[] = [
   /\bgit\s+push\b/i,
   /\bgit\s+merge(?!-(?:base|tree)\b)\b.*\b(main|master)\b/i,
@@ -281,8 +293,9 @@ export class PolicyGate {
   ): void {
     const trimmed = cmd.trim();
     if (!trimmed) return;
-    if (matchesAny(trimmed, SENSITIVE_COMMAND_PATTERNS)) {
-      addRule('SENSITIVE_ENV_OR_SECRET', `Command accesses sensitive env/secret: ${trimmed}`);
+    if (matchesAny(withoutEnvExcludes(trimmed), SENSITIVE_COMMAND_PATTERNS)) {
+      // "secret: <command>" would make redaction hide the command's first word on the card.
+      addRule('SENSITIVE_ENV_OR_SECRET', `Command accesses a sensitive env or key file: ${trimmed}`);
     }
     if (matchesAny(trimmed, DANGEROUS_GIT_PATTERNS)) {
       addRule('GIT_DANGEROUS_OP', `Dangerous git command: ${trimmed}`);

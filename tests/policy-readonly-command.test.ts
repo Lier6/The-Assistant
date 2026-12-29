@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { PolicyGate } from '../src/policy/policy-gate.ts';
+import { redactSecrets } from '../src/policy/redact.ts';
 import { isReadOnlyCommand } from '../src/policy/readonly-command.ts';
 
 const decide = (command: string) => new PolicyGate().evaluate({
@@ -79,4 +80,39 @@ test('git merge-base and merge-tree only read; real merges into main still raise
   ]) {
     assert.equal(decide(command), 'HITL_REQUIRED', command);
   }
+});
+
+test('leaving .env out of a command is not reading it', () => {
+  for (const command of [
+    "diff -rq -x .git -x data -x '*.sqlite' -x .env /w/app /opt/app",
+    "cd /w && diff -rq -x '.env.*' -x '.env' a b | head",
+    'grep -rn --exclude=.env --exclude ".env.local" foo src',
+  ]) {
+    assert.equal(decide(command), 'AUTO_APPROVE', command);
+  }
+  for (const command of [
+    'cat .env',
+    'diff .env /opt/app/.env',
+    'diff -x .env a/.env b/.env',
+    'diff -x .env a b; cat .env',
+    'diff -x .env a <(bash -x .env)',
+    'bash -x .env',
+    'grep -x .env file',
+    'grep --exclude=.env x .env.local',
+    'tar --exclude=.env.example -cf a.tar .env',
+    'cat --exclude=.env/../.env',
+  ]) {
+    assert.equal(decide(command), 'HITL_REQUIRED', command);
+  }
+});
+
+test('the card still names the command after redaction', () => {
+  const { reasons } = new PolicyGate().evaluate({
+    handoff: {
+      schemaVersion: 1, source: 'claude-code', status: 'ok', summary: 'checked', verifyStatus: 'PASS',
+      touchedFiles: [], actions: [], commands: ['cat .env'],
+    },
+    consecutiveErrors: 0,
+  });
+  assert.match(redactSecrets(reasons.join('\n')), /cat \.env/);
 });
