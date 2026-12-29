@@ -71,7 +71,9 @@ sudo bash ~/apps/the-assistant/deploy/install-linux.sh
 | Lệnh | Tác dụng |
 | --- | --- |
 | `/project <config\|bind\|forum\|kanban>` | chỉnh cấu hình dự án (`mode`, `isolation`, `busy`), gắn kênh (`bind`), tạo forum (`forum`), hoặc xem bảng Kanban (`kanban`). |
-| `/worktree <list\|inspect\|cleanup\|remove\|prune>` | xem và dọn các nhánh git worktree cô lập. |
+| `/worktree <list\|inspect\|cleanup\|remove\|prune>` | xem và dọn các nhánh git worktree cô lập. `list` mở bảng theo project với trạng thái đọc trực tiếp từ git (đang chạy, chưa lưu, chưa merge, xong, lỗi), menu chọn để xem/xóa, nút **Làm mới** và **Dọn cái đã xong** (chỉ mục nghỉ từ 1 giờ, không còn file riêng). `inspect`/`remove` bỏ trống `target` thì lấy worktree của thread hiện tại. |
+
+Xóa worktree còn file chưa commit, file bị ignore (như `.env`) hoặc commit chưa merge luôn cần xác nhận lần hai (`confirm:<id>` hoặc nút **Xác nhận xóa**). Nếu nhánh được giữ lại hoặc thư mục bị mất, task sau trong cùng thread mở lại đúng nhánh đó.
 
 **Ghi nhớ & Tự học**
 

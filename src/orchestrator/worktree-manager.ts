@@ -80,6 +80,17 @@ export interface WorktreeCleanupOptions {
   deleteBranch?: boolean;
 }
 
+export type WorktreeState = 'running' | 'dirty' | 'unmerged' | 'done' | 'error';
+
+export interface WorktreeStatusEntry {
+  record: WorktreeRecord;
+  state: WorktreeState;
+  /** Uncommitted and untracked paths, from `git status`. */
+  changedFiles: number;
+  /** Commits on the branch that the base branch does not have. */
+  unmergedCommits: number;
+}
+
 export interface WorktreeCleanupResult {
   removed: WorktreeRemoveResult[];
   skippedInUse: Array<{ id: string; branch: string; reason: string }>;
@@ -122,6 +133,7 @@ const DEFAULT_GIT_TIMEOUT_MS = 30_000;
 const DEFAULT_GIT_MAX_BUFFER = 4 * 1024 * 1024;
 const MAX_UNTRACKED_PREVIEW = 5;
 const MAX_DIFF_STAT_CHARS = 1200;
+const STATUS_CONCURRENCY = 4;
 const WINDOWS_REMOVE_RETRIES = 2;
 const WINDOWS_REMOVE_BACKOFF_MS = 250;
 
@@ -663,7 +675,13 @@ export class WorktreeManager {
       }
     }
 
-    // Fail-closed if branch already exists.
+    // A branch this thread left behind (removed but kept, or directory lost) is picked up again.
+    const previous = this.store
+      .listWorktrees({ status: 'all', limit: 500 })
+      // A dry run does not mark a lost directory orphaned, so also accept one that is gone.
+      .find((rec) => (rec.status !== 'active' || !fs.existsSync(rec.worktreePath)) && rec.branchName === branch && rec.repoWorkdir === repo.repoTopLevel);
+
+    // Fail-closed if branch already exists without such a record.
     const refCheck = await this.runGit([
       '-C',
       repo.repoTopLevel,
@@ -672,7 +690,8 @@ export class WorktreeManager {
       '--quiet',
       `refs/heads/${branch}`,
     ]);
-    if (refCheck.exitCode === 0) {
+    const resumed = refCheck.exitCode === 0 ? previous : undefined;
+    if (refCheck.exitCode === 0 && !resumed) {
       throw new WorktreeError(
         'WORKTREE_BRANCH_CONFLICT',
         `Branch "${branch}" already exists in repository "${repo.repoTopLevel}".`,
@@ -686,8 +705,8 @@ export class WorktreeManager {
         worktreePath: targetPath,
         effectiveCwd: repo.relSubdir ? path.join(targetPath, repo.relSubdir) : targetPath,
         branch,
-        baseRef: repo.baseRef,
-        baseSha: repo.baseSha,
+        baseRef: resumed ? resumed.baseRef : repo.baseRef,
+        baseSha: resumed ? resumed.baseSha : repo.baseSha,
         reused: false,
       };
     }
@@ -709,16 +728,15 @@ export class WorktreeManager {
       );
     }
 
+    // A directory deleted by hand stays registered in git and would block the branch.
+    if (resumed) await this.runGit(['-C', repo.repoTopLevel, 'worktree', 'prune']);
+
     const addRes = await this.runGit([
       '-C',
       repo.repoTopLevel,
       'worktree',
       'add',
-      '-b',
-      branch,
-      '--',
-      targetPath,
-      repo.baseSha,
+      ...(resumed ? ['--', targetPath, branch] : ['-b', branch, '--', targetPath, repo.baseSha]),
     ]);
     if (addRes.exitCode !== 0) {
       const detail = redactSecrets((addRes.stderr || addRes.stdout).trim().slice(0, 400));
@@ -756,8 +774,8 @@ export class WorktreeManager {
       repoWorkdir: repo.repoTopLevel,
       worktreePath: realWorktreePath,
       branchName: branch,
-      baseRef: repo.baseRef,
-      baseSha: repo.baseSha,
+      baseRef: resumed ? resumed.baseRef : repo.baseRef,
+      baseSha: resumed ? resumed.baseSha : repo.baseSha,
       status: 'active',
       harness: input.harness ?? null,
       lastUsedAt: new Date(this.nowFn()).toISOString(),
@@ -907,6 +925,54 @@ export class WorktreeManager {
       targetRef,
     ]);
     return res.exitCode === 0;
+  }
+
+  /** Live git state of every active worktree. The DB flags are only as fresh as the last run. */
+  async listStatuses(limit = 200): Promise<WorktreeStatusEntry[]> {
+    const records = this.store.listWorktrees({ status: 'active', limit });
+    const entries: WorktreeStatusEntry[] = new Array(records.length);
+    let next = 0;
+    const worker = async (): Promise<void> => {
+      while (next < records.length) {
+        const index = next++;
+        entries[index] = await this.readStatus(records[index]);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(STATUS_CONCURRENCY, records.length) }, worker));
+    return entries;
+  }
+
+  async readStatus(record: WorktreeRecord): Promise<WorktreeStatusEntry> {
+    const entry: WorktreeStatusEntry = { record, state: 'error', changedFiles: 0, unmergedCommits: 0 };
+    const running = this.store.hasActiveTaskUsingWorktree(record.id);
+    try {
+      const realPath = resolveContainedWorkdir(record.worktreePath, this.workdirPolicy);
+      const root = ensureContainedWorktreeRoot(this.policy.worktreeRoot, this.workdirPolicy);
+      if (isPathInsideRoot(realPath, root)) {
+        const [statusRes, aheadRes] = await Promise.all([
+          this.runGit(['-C', realPath, 'status', '--porcelain=v1']),
+          this.runGit(['-C', realPath, 'rev-list', '--count', `${record.baseSha}..HEAD`]),
+        ]);
+        if (statusRes.exitCode === 0 && aheadRes.exitCode === 0) {
+          const parsed = parsePorcelainStatus(statusRes.stdout);
+          const ahead = Number(aheadRes.stdout.trim()) || 0;
+          entry.changedFiles = statusRes.stdout.split('\n').filter(Boolean).length;
+          const merged = await this.isMergedIntoBase(
+            record.repoWorkdir,
+            record.branchName,
+            record.baseRef,
+            record.baseSha,
+            ahead,
+          );
+          entry.unmergedCommits = merged ? 0 : ahead;
+          entry.state = parsed.dirty ? 'dirty' : merged ? 'done' : 'unmerged';
+        }
+      }
+    } catch {
+      // Missing or escaped directory: stays `error`, never treated as clean.
+    }
+    if (running) entry.state = 'running';
+    return entry;
   }
 
   private async runWorktreeRemoveWithRetry(
@@ -1081,7 +1147,7 @@ export class WorktreeManager {
   }
 
   /** `git worktree remove` silently deletes ignored files, so they count as local work here. */
-  private async hasNoLocalFiles(worktreePath: string): Promise<boolean> {
+  async hasNoLocalFiles(worktreePath: string): Promise<boolean> {
     const res = await this.runGit(['-C', worktreePath, 'status', '--porcelain=v1', '--ignored']);
     if (res.exitCode !== 0) return false;
     const shared = new Set(['node_modules', ...this.linkPaths]);
@@ -1135,7 +1201,9 @@ export class WorktreeManager {
 
       const lastUsedMs = Date.parse(rec.lastUsedAt);
       const isExpired = !Number.isFinite(lastUsedMs) || (nowMs - lastUsedMs) >= ttlMs;
-      if (!opts.allClean && !isExpired) {
+      // `allClean` ignores the TTL but not the idle window: a task may be about to start there.
+      const isIdle = !Number.isFinite(lastUsedMs) || nowMs - lastUsedMs >= RECLAIM_MIN_IDLE_MS;
+      if (opts.allClean ? !isIdle : !isExpired) {
         result.skippedNotExpired.push({
           id: rec.id,
           branch: rec.branchName,
@@ -1145,6 +1213,24 @@ export class WorktreeManager {
       }
 
       try {
+        // Ignored files (`.env`, outputs) vanish with the directory, so only force may drop them.
+        if (!opts.force && !(await this.hasNoLocalFiles(rec.worktreePath))) {
+          const status = await this.readStatus(rec);
+          if (status.state === 'error') {
+            result.errors.push({ id: rec.id, error: 'Git could not read this worktree; kept.' });
+            continue;
+          }
+          result.skippedDirtyOrUnmerged.push({
+            id: rec.id,
+            branch: rec.branchName,
+            dirty: status.state !== 'unmerged',
+            aheadCommits: status.unmergedCommits,
+            reason: status.state === 'unmerged'
+              ? `${status.unmergedCommits} unmerged local commit(s) on ${rec.branchName}`
+              : 'Has local files (uncommitted, untracked or ignored).',
+          });
+          continue;
+        }
         const removed = await this.removeWorktree({
           target: rec.id,
           force: opts.force,

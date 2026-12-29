@@ -585,6 +585,81 @@ test('A full quota reclaims only idle worktrees with nothing to lose, oldest fir
   }
 });
 
+test('listStatuses reads live git state, bulk cleanup keeps local files, and a kept branch is resumed', async () => {
+  const base = makeTempDir('ca-wt-status-');
+  const workspaces = path.join(base, 'workspaces');
+  const repoDir = path.join(workspaces, 'repo');
+  const store = new AssistantStore({ dbPath: ':memory:' });
+  let fakeNow = Date.UTC(2026, 11, 29, 0, 0, 0);
+
+  try {
+    initGitRepo(repoDir);
+    fs.writeFileSync(path.join(repoDir, '.gitignore'), '.env\n', 'utf8');
+    runGitSync(['add', '.gitignore'], repoDir);
+    runGitSync(['commit', '-m', 'chore: ignore'], repoDir);
+    const workdirPolicy = loadWorkdirPolicy({ THE_ASSISTANT_WORKDIR: workspaces }, { requireDefaultWorkdir: true });
+    const worktreePolicy = loadWorktreePolicy(
+      { THE_ASSISTANT_WORKTREE_ROOT: path.join(workspaces, '.worktrees') },
+      workdirPolicy,
+    );
+    const manager = new WorktreeManager({ store, workdirPolicy, worktreePolicy, nowFn: () => fakeNow });
+    const proj = store.upsertProject({ name: 'repo', discordChannelId: '100000000000000001', workdir: repoDir });
+    const add = (threadId: string) => {
+      store.upsertThread({ threadId, projectId: proj.id, title: 'Status thread' });
+      return manager.prepareWorktree({ repoWorkdir: repoDir, projectId: proj.id, projectName: 'repo', threadId });
+    };
+    const commit = (cwd: string, file: string) => {
+      fs.writeFileSync(path.join(cwd, file), 'x\n', 'utf8');
+      runGitSync(['add', file], cwd);
+      runGitSync(['commit', '-m', `feat: ${file}`], cwd);
+    };
+
+    const done = await add('500000000000000001');
+    commit(done.worktreePath, 'merged.txt');
+    runGitSync(['merge', '--ff-only', done.branch], repoDir);
+    const ignored = await add('500000000000000002');
+    fs.writeFileSync(path.join(ignored.worktreePath, '.env'), 'KEEP=1\n', 'utf8');
+    const unmerged = await add('500000000000000003');
+    commit(unmerged.worktreePath, 'wip.txt');
+
+    const states = new Map((await manager.listStatuses()).map((e) => [e.record.id, e]));
+    assert.equal(states.get(done.worktreeId)?.state, 'done');
+    assert.equal(states.get(done.worktreeId)?.unmergedCommits, 0);
+    assert.equal(states.get(unmerged.worktreeId)?.state, 'unmerged');
+    assert.equal(states.get(unmerged.worktreeId)?.unmergedCommits, 1);
+
+    // allClean still leaves recently used worktrees alone.
+    assert.equal((await manager.cleanupWorktrees({ allClean: true })).removed.length, 0);
+    fakeNow += 2 * 3_600_000;
+    const cleanup = await manager.cleanupWorktrees({ allClean: true });
+    assert.deepEqual(cleanup.removed.map((r) => r.id), [done.worktreeId]);
+    assert.equal(fs.readFileSync(path.join(ignored.worktreePath, '.env'), 'utf8'), 'KEEP=1\n');
+
+    // Kept branch (forced removal) and a hand-deleted directory both resume on the same branch.
+    await manager.removeWorktree({ target: unmerged.worktreeId, force: true });
+    const resumed = await add('500000000000000003');
+    assert.equal(resumed.branch, unmerged.branch);
+    assert.equal(resumed.baseSha, unmerged.baseSha);
+    assert.equal(fs.existsSync(path.join(resumed.worktreePath, 'wip.txt')), true);
+
+    fs.rmSync(resumed.worktreePath, { recursive: true, force: true });
+    const again = await add('500000000000000003');
+    assert.equal(again.branch, unmerged.branch);
+    assert.equal(fs.existsSync(path.join(again.worktreePath, 'wip.txt')), true);
+
+    // A branch nobody recorded is still a conflict.
+    const foreign = buildWorktreeBranchName('repo', 't', '500000000000000004');
+    runGitSync(['branch', foreign], repoDir);
+    await assert.rejects(
+      () => add('500000000000000004'),
+      (err: unknown) => err instanceof WorktreeError && err.code === 'WORKTREE_BRANCH_CONFLICT',
+    );
+  } finally {
+    store.close();
+    safeRm(base);
+  }
+});
+
 test('End-to-end TaskQueue + /bind + /mode + /worktree + idempotent SQLite migration from pre-worktree schema', async () => {
   const base = makeTempDir('ca-wt-e2e-');
   const dbPath = path.join(base, 'legacy.sqlite');
@@ -777,10 +852,30 @@ test('End-to-end TaskQueue + /bind + /mode + /worktree + idempotent SQLite migra
         interactionToken: 'tok2',
         applicationId: 'app1',
       });
-      assert.match(listRes.content, /Active Worktrees.*1\/4/);
+      assert.match(listRes.content, /Worktree đang mở.*1\/4/);
+      assert.match(listRes.content, /<#400000000000000001> · 🟡 chưa lưu 1 file/);
 
       const activeWt = store.listWorktrees({ status: 'active' })[0];
       assert.ok(activeWt);
+
+      // The list menu drives view and removal without typing IDs.
+      const panel = (action: string, extra: { target?: string; values?: string[] } = {}) =>
+        queue.handlePanelAction({
+          scope: 'worktree',
+          action,
+          ...extra,
+          channelId: '300000000000000001',
+          userId: 'u1',
+          interactionId: 'p1',
+          interactionToken: 'ptok',
+        });
+      const picked = await panel('pick', { values: [activeWt.id] });
+      assert.match(JSON.stringify(picked.updatedCard), new RegExp(`panel:worktree:remove:${activeWt.id}`));
+      const warned = await panel('remove', { target: activeWt.id });
+      assert.match(JSON.stringify(warned.updatedCard), new RegExp(`panel:worktree:force:${activeWt.id}`));
+      assert.equal(store.countActiveWorktrees(), 1);
+      const refreshed = await panel('cleanup');
+      assert.match(JSON.stringify(refreshed.updatedCard), /Đã dọn 0, giữ lại 1/);
 
       // /worktree remove without confirm is rejected because worker-change.txt is untracked (dirty).
       const rejectRes = await queue.handleSlashCommand({

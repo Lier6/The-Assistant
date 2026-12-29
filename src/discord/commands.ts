@@ -783,10 +783,10 @@ export const SLASH_COMMAND_DEFINITIONS: readonly DiscordSlashCommandDefinition[]
         options: [
           {
             name: 'target',
-            description: 'Worktree ID, branch name, or thread ID.',
-            description_localizations: { vi: 'Mã worktree, tên branch hoặc thread ID.' },
+            description: 'ID, branch, or thread ID (default: this thread).',
+            description_localizations: { vi: 'ID, branch hoặc thread ID (mặc định: thread này).' },
             type: 3,
-            required: true,
+            required: false,
             max_length: 200,
           },
         ],
@@ -805,10 +805,10 @@ export const SLASH_COMMAND_DEFINITIONS: readonly DiscordSlashCommandDefinition[]
         options: [
           {
             name: 'target',
-            description: 'Worktree ID, branch name, or thread ID.',
-            description_localizations: { vi: 'Mã worktree, tên branch hoặc thread ID.' },
+            description: 'ID, branch, or thread ID (default: this thread).',
+            description_localizations: { vi: 'ID, branch hoặc thread ID (mặc định: thread này).' },
             type: 3,
-            required: true,
+            required: false,
             max_length: 200,
           },
           {

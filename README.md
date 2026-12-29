@@ -71,7 +71,9 @@ sudo bash ~/apps/the-assistant/deploy/install-linux.sh
 | Command | What it does |
 | --- | --- |
 | `/project <config\|bind\|forum\|kanban>` | edit project settings (`mode`, `isolation`, `busy`), connect a channel (`bind`), create a forum (`forum`), or open the Kanban board (`kanban`). |
-| `/worktree <list\|inspect\|cleanup\|remove\|prune>` | inspect or clean up isolated git worktree branches. |
+| `/worktree <list\|inspect\|cleanup\|remove\|prune>` | inspect or clean up isolated git worktree branches. `list` groups worktrees by project with a live git status (running, unsaved, unmerged, done, error), a menu to view or remove one, and refresh and clean-up-finished buttons (only entries idle for over an hour with no local files). `inspect`/`remove` without `target` use the current thread's worktree. |
+
+Removing a worktree with uncommitted files, ignored files (such as `.env`) or unmerged commits always needs a second confirmation (`confirm:<id>` or the confirm button). If the branch is kept or the directory is lost, the next task in that thread reopens the same branch.
 
 **Memory & Learning**
 
