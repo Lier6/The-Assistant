@@ -246,7 +246,7 @@ test('Stage 2: end-to-end /skills propose -> card -> button approve/reject, dedu
   const skillsDef = SLASH_COMMAND_DEFINITIONS.find((c) => c.name === 'skills');
   assert.ok(skillsDef);
   const subNames = skillsDef.options?.filter((o) => o.type === 1).map((o) => o.name) ?? [];
-  assert.deepEqual(subNames, ['list', 'candidates', 'propose', 'review', 'preview', 'decide']);
+  assert.deepEqual(subNames, ['list', 'audit', 'candidates', 'propose', 'review', 'preview', 'decide']);
   assert.equal(skillsDef.options?.find((o) => o.name === 'propose')?.options?.find((o) => o.name === 'tag')?.required, false);
 
   const coreCalls: string[][] = [];
@@ -653,12 +653,12 @@ test('Skill impact review (VI): static check, async review button, partial insta
     tags: ['fastify', 'sqlite'],
     skillMarkdown: legacySkillMd,
     existingSkills: [],
-    projects: [{ id: 'proj_1', name: 'my-fastify-app', workdir }],
+    sourceProject: null,
   });
   assert.ok(staticReport.hardcodedPaths.length >= 1);
   assert.ok(staticReport.projectSpecificScore >= 50);
-  assert.equal(staticReport.recommendation, 'merge_project');
-  assert.equal(staticReport.matchedProjects.length, 1);
+  assert.equal(staticReport.recommendation, 'install_partial');
+  assert.equal(staticReport.matchedProjects.length, 0, 'package.json keywords no longer decide the project');
 
   // Fail-closed parser: invalid/injected partialSkillMarkdown must be rejected (null) with warning
   const badParsed = parseSkillImpactReviewOutput(

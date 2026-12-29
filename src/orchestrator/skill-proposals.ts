@@ -1,5 +1,5 @@
 /** Skill candidates proposed from lessons: staging, forum cards, AI review and the approve/merge/reject decisions. */
-import type { CoreCliAdapter } from '../adapters/core-cli-adapter.ts';
+import type { CoreCliAdapter, CoreSkillCandidate } from '../adapters/core-cli-adapter.ts';
 import {
   buildProposalResolvedCardUpdate,
   buildSkillProposalCardPayload,
@@ -14,15 +14,49 @@ import {
   discoverDynamicSkills,
   installApprovedSkill,
   parseSkillImpactReviewOutput,
-  validateSkillCandidatePayload,
   type AiSkillImpactReview,
+  type DiscoverDynamicSkillsOptions,
   type StaticSkillImpactReport,
 } from '../context/index.ts';
 import { redactSecrets } from '../policy/redact.ts';
 import { resolveContainedWorkdir, type WorkdirPolicy } from '../policy/workdir.ts';
 import type { AssistantStore, ProjectRecord, ProposalRecord } from '../store/sqlite-store.ts';
 import type { TaskExecutionEngine } from './execution-engine.ts';
+import { resolveCandidateOrigin, type CandidateOrigin } from './project-origin.ts';
 import type { QueueNotifier, SingleFlightTaskQueueOptions } from './task-queue.ts';
+
+const DISCORD_FORUM_CHANNEL_TYPE = 15;
+
+/** Skills a task may load: the shared ones plus, when the project is known, that project's own. */
+export function skillDiscoveryOptions(
+  contextOptions: SingleFlightTaskQueueOptions['contextOptions'],
+  project: ProjectRecord | null,
+): DiscoverDynamicSkillsOptions {
+  return {
+    extraRoots: contextOptions?.extraSkillRoots,
+    dynamicSkillsDir: contextOptions?.dynamicSkillsDir,
+    geminiConfigDir: contextOptions?.geminiConfigDir,
+    project,
+  };
+}
+
+function readSourceProject(prop: ProposalRecord): { id: string; name: string } | null {
+  const project = (prop.payload as { project?: { id?: unknown; name?: unknown } | null } | null)?.project;
+  return typeof project?.id === 'string' ? { id: project.id, name: String(project.name ?? project.id) } : null;
+}
+
+/** Core prefixes slugs with the lesson scope; swap a worktree folder name there for the project name. */
+function renameWorktreeSlug(
+  candidate: CoreSkillCandidate,
+  origin: CandidateOrigin,
+): { slug: string; skillMarkdown: string } {
+  const skillMarkdown = typeof candidate.skillMarkdown === 'string' ? candidate.skillMarkdown : '';
+  const toPrefix = (s: string): string => `${s.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')}-`;
+  const from = origin.worktreeScope ? toPrefix(origin.worktreeScope.from) : '';
+  if (!from || !candidate.slug.startsWith(from)) return { slug: candidate.slug, skillMarkdown };
+  const slug = `${toPrefix(origin.worktreeScope!.to)}${candidate.slug.slice(from.length)}`.slice(0, 64).replace(/-+$/, '');
+  return { slug, skillMarkdown: skillMarkdown.replaceAll(candidate.slug, slug) };
+}
 
 export interface SkillProposalsDeps {
   store: AssistantStore;
@@ -80,6 +114,7 @@ export class SkillProposals {
 
     return buildSkillProposalCardPayload({
       proposalId: prop.id,
+      projectName: readSourceProject(prop)?.name,
       slug,
       description,
       topicTag,
@@ -163,11 +198,9 @@ export class SkillProposals {
       workdir: p.workdir,
       discordChannelId: p.discordChannelId,
     }));
-    const existingSkills = discoverDynamicSkills({
-      extraRoots: this.deps.contextOptions?.extraSkillRoots,
-      dynamicSkillsDir: this.deps.contextOptions?.dynamicSkillsDir,
-      geminiConfigDir: this.deps.contextOptions?.geminiConfigDir,
-    });
+    const source = readSourceProject(prop);
+    const sourceProject = source ? this.deps.store.getProject(source.id) : null;
+    const existingSkills = discoverDynamicSkills(skillDiscoveryOptions(this.deps.contextOptions, sourceProject));
     const staticImpact = (payload.staticImpact as StaticSkillImpactReport | undefined)
       ?? assessStaticSkillImpact({
         slug,
@@ -176,7 +209,7 @@ export class SkillProposals {
         tags,
         skillMarkdown,
         existingSkills,
-        projects: boundProjects,
+        sourceProject,
       });
 
     const editTargetChannel = channelId ?? prop.discordChannelId ?? undefined;
@@ -191,6 +224,7 @@ export class SkillProposals {
         skillMarkdown,
         staticImpact,
         projects: boundProjects,
+        sourceProject,
       });
 
       const execRes = await this.deps.engine.executeTask({
@@ -280,32 +314,56 @@ export class SkillProposals {
     return this.deps.store.findPendingProposalBySlug('skill_candidate', trimmed);
   }
 
-  async approveSkillProposal(
+  /** Installs for the project the lessons came from, or for everyone when it is unknown or `shared` is asked for. */
+  async installSkillProposal(
     prop: ProposalRecord,
     userId: string,
+    opts: { partial?: boolean; shared?: boolean } = {},
   ): Promise<ProposalDecisionOutcome> {
     if (prop.status !== 'pending') {
       return { accepted: false, reason: `Đề xuất "${prop.id}" đã được xử lý ("${prop.status}").` };
     }
-    const payload = prop.payload as {
+    const payload = (prop.payload && typeof prop.payload === 'object' ? prop.payload : {}) as {
       slug?: unknown;
+      coreSlug?: unknown;
       skillMarkdown?: unknown;
-    } | null;
-    const slug = typeof payload?.slug === 'string' && payload.slug.trim() ? payload.slug.trim() : prop.title;
-    const skillMarkdown = typeof payload?.skillMarkdown === 'string' ? payload.skillMarkdown : '';
+      aiReview?: AiSkillImpactReview | null;
+    };
+    const slug = typeof payload.slug === 'string' && payload.slug.trim() ? payload.slug.trim() : prop.title;
+    const partial = Boolean(opts.partial);
+    const markdown = partial
+      ? (payload.aiReview?.partialSkillMarkdown ?? '')
+      : (typeof payload.skillMarkdown === 'string' ? payload.skillMarkdown : '');
+    if (partial && !markdown.trim()) {
+      return {
+        accepted: false,
+        title: slug,
+        reason: 'Chưa có bản rút gọn — hãy bấm "Thẩm định" trước để Antigravity lọc bỏ chi tiết đặc thù.',
+      };
+    }
+
+    const source = readSourceProject(prop);
+    const project = source && !opts.shared ? this.deps.store.getProject(source.id) : null;
+    if (source && !opts.shared && !project) {
+      return {
+        accepted: false,
+        title: slug,
+        reason: `Project "${source.name}" không còn được gắn với bot. Bấm "Cài chung" nếu vẫn muốn cài.`,
+      };
+    }
 
     // Fail-closed: validate and install to skills directory BEFORE marking proposal approved.
     let installed: { filePath: string; overwritten: boolean; charCount: number };
     try {
-      validateSkillCandidatePayload(slug, skillMarkdown);
       installed = installApprovedSkill({
         slug,
-        content: skillMarkdown,
+        content: markdown,
+        ...(project ? { projectId: project.id } : {}),
         skillsDir: this.deps.contextOptions?.dynamicSkillsDir,
       });
     } catch (err) {
       const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
-      this.deps.onLog('warn', 'skill_proposal_install_failed', `Failed installing skill ${slug} (${prop.id}): ${safeMsg}`);
+      this.deps.onLog('warn', 'skill_proposal_install_failed', `Failed installing skill ${slug} (${prop.id}, partial=${partial}): ${safeMsg}`);
       return {
         accepted: false,
         title: slug,
@@ -317,9 +375,10 @@ export class SkillProposals {
     if (this.deps.coreAdapter) {
       try {
         const res = await this.deps.coreAdapter.approveSkillCandidate({
-          slug,
+          slug: typeof payload.coreSlug === 'string' ? payload.coreSlug : slug,
           by: `discord:${userId}`,
           installedPath: installed.filePath,
+          ...(partial ? { note: 'Cài 1 phần (bản rút gọn tiếng Việt) sau thẩm định.' } : {}),
         });
         const promotedCount = res.promotedLessonIds?.length ?? 0;
         coreSyncNote = `Đã nâng cấp ${promotedCount} bài học trong core.`;
@@ -331,106 +390,31 @@ export class SkillProposals {
     }
 
     const resolvedNote = [
-      `Đã cài vào \`${installed.filePath}\` (${installed.charCount} ký tự${installed.overwritten ? ', cập nhật' : ''}).`,
+      `Đã cài ${partial ? 'bản rút gọn (1 phần) ' : ''}${project ? `cho project **${project.name}**` : 'chung cho mọi project'} vào \`${installed.filePath}\` (${installed.charCount} ký tự${installed.overwritten ? ', cập nhật' : ''}).`,
       coreSyncNote,
     ]
       .filter(Boolean)
       .join(' ');
 
+    // Kept for `/skills audit`: a skill shared on purpose must not be reported as misplaced.
+    this.deps.store.updateProposalPayload(prop.id, { ...payload, installScope: project ? 'project' : 'shared' });
     this.deps.store.resolveProposal(prop.id, 'approved', `discord:${userId}`, resolvedNote);
-    this.deps.onLog('info', 'skill_proposal_approved', `Approved & installed skill ${slug} (${prop.id}) by ${userId}.`);
+    this.deps.onLog(
+      'info',
+      'skill_proposal_approved',
+      `Approved & installed skill ${slug} (${prop.id}, partial=${partial}, scope=${project?.id ?? 'shared'}) by ${userId}.`,
+    );
 
+    const decision = partial ? 'partial_approved' : 'approved';
     return {
       accepted: true,
-      decision: 'approved',
+      decision,
       title: slug,
       reason: resolvedNote,
       updatedCard: buildProposalResolvedCardUpdate({
         proposalId: prop.id,
         title: slug,
-        decision: 'approved',
-        decidedBy: userId,
-        note: resolvedNote,
-      }),
-    };
-  }
-
-  async approvePartialSkillProposal(
-    prop: ProposalRecord,
-    userId: string,
-  ): Promise<ProposalDecisionOutcome> {
-    if (prop.status !== 'pending') {
-      return { accepted: false, reason: `Đề xuất "${prop.id}" đã được xử lý ("${prop.status}").` };
-    }
-    const payload = prop.payload as {
-      slug?: unknown;
-      aiReview?: AiSkillImpactReview | null;
-    } | null;
-    const slug = typeof payload?.slug === 'string' && payload.slug.trim() ? payload.slug.trim() : prop.title;
-    const partialMarkdown = payload?.aiReview?.partialSkillMarkdown ?? '';
-    if (!partialMarkdown.trim()) {
-      return {
-        accepted: false,
-        title: slug,
-        reason: 'Chưa có bản rút gọn — hãy bấm "Thẩm định" trước để Antigravity lọc bỏ chi tiết đặc thù.',
-      };
-    }
-
-    let installed: { filePath: string; overwritten: boolean; charCount: number };
-    try {
-      validateSkillCandidatePayload(slug, partialMarkdown);
-      installed = installApprovedSkill({
-        slug,
-        content: partialMarkdown,
-        skillsDir: this.deps.contextOptions?.dynamicSkillsDir,
-      });
-    } catch (err) {
-      const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
-      this.deps.onLog('warn', 'skill_proposal_partial_install_failed', `Failed installing partial skill ${slug} (${prop.id}): ${safeMsg}`);
-      return {
-        accepted: false,
-        title: slug,
-        reason: safeMsg,
-      };
-    }
-
-    let coreSyncNote = '';
-    if (this.deps.coreAdapter) {
-      try {
-        const res = await this.deps.coreAdapter.approveSkillCandidate({
-          slug,
-          by: `discord:${userId}`,
-          installedPath: installed.filePath,
-          note: 'Cài 1 phần (bản rút gọn tiếng Việt) sau thẩm định.',
-        });
-        const promotedCount = res.promotedLessonIds?.length ?? 0;
-        coreSyncNote = `Đã nâng cấp ${promotedCount} bài học trong core.`;
-      } catch (err) {
-        const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
-        this.deps.onLog('warn', 'skill_proposal_core_sync_failed', `Installed partial ${slug} but core approve failed: ${safeMsg}`);
-        coreSyncNote = `Đã cài local; cảnh báo đồng bộ core: ${safeMsg}`;
-      }
-    }
-
-    const resolvedNote = [
-      `Đã cài bản rút gọn (1 phần) vào \`${installed.filePath}\` (${installed.charCount} ký tự${installed.overwritten ? ', cập nhật' : ''}).`,
-      coreSyncNote,
-    ]
-      .filter(Boolean)
-      .join(' ');
-
-    this.deps.store.resolveProposal(prop.id, 'approved', `discord:${userId}`, resolvedNote);
-    this.deps.onLog('info', 'skill_proposal_partial_approved', `Approved & installed partial skill ${slug} (${prop.id}) by ${userId}.`);
-
-    return {
-      accepted: true,
-      decision: 'partial_approved',
-      title: slug,
-      reason: resolvedNote,
-      updatedCard: buildProposalResolvedCardUpdate({
-        proposalId: prop.id,
-        title: slug,
-        decision: 'partial_approved',
+        decision,
         decidedBy: userId,
         note: resolvedNote,
       }),
@@ -447,24 +431,29 @@ export class SkillProposals {
     }
     const payload = prop.payload as {
       slug?: unknown;
+      coreSlug?: unknown;
       skillMarkdown?: unknown;
-      staticImpact?: StaticSkillImpactReport | null;
       aiReview?: AiSkillImpactReview | null;
     } | null;
     const slug = typeof payload?.slug === 'string' && payload.slug.trim() ? payload.slug.trim() : prop.title;
     const skillMarkdown = typeof payload?.skillMarkdown === 'string' ? payload.skillMarkdown : '';
     const projects = this.deps.store.listProjects(50);
 
-    let targetProject: ProjectRecord | null = null;
+    const source = readSourceProject(prop);
+    let targetProject: ProjectRecord | null = source ? this.deps.store.getProject(source.id) : null;
+    if (source && !targetProject) {
+      return {
+        accepted: false,
+        title: slug,
+        reason: `Project "${source.name}" không còn được gắn với bot nên không thể gộp. Bấm "Cài chung" hoặc "Từ chối".`,
+      };
+    }
+    // Source unknown: use the project the review named (shown on the card), but only on an exact match.
     const aiTargetName = payload?.aiReview?.targetProject?.trim().toLowerCase() ?? '';
-    if (aiTargetName) {
+    if (!targetProject && aiTargetName) {
       targetProject = projects.find(
         (p) => p.name.trim().toLowerCase() === aiTargetName || p.id.toLowerCase() === aiTargetName,
-      ) ?? projects.find((p) => p.name.toLowerCase().includes(aiTargetName)) ?? null;
-    }
-    if (!targetProject && payload?.staticImpact?.matchedProjects?.length) {
-      const firstId = payload.staticImpact.matchedProjects[0].id;
-      targetProject = projects.find((p) => p.id === firstId) ?? null;
+      ) ?? null;
     }
     if (!targetProject) {
       targetProject = this.deps.store.getProjectByChannelId(channelId);
@@ -509,7 +498,7 @@ export class SkillProposals {
     if (this.deps.coreAdapter) {
       try {
         await this.deps.coreAdapter.rejectSkillCandidate({
-          slug,
+          slug: typeof payload?.coreSlug === 'string' ? payload.coreSlug : slug,
           by: `discord:${userId}`,
           note: `Gộp ý tưởng vào project (${projectName}, task ${task.id}); không cài global skill.`,
         });
@@ -553,7 +542,7 @@ export class SkillProposals {
     if (prop.status !== 'pending') {
       return { accepted: false, reason: `Đề xuất "${prop.id}" đã được xử lý ("${prop.status}").` };
     }
-    const payload = prop.payload as { slug?: unknown } | null;
+    const payload = prop.payload as { slug?: unknown; coreSlug?: unknown } | null;
     const slug = typeof payload?.slug === 'string' && payload.slug.trim() ? payload.slug.trim() : prop.title;
 
     const resolved = this.deps.store.resolveProposal(prop.id, 'rejected', `discord:${userId}`, 'Đã bỏ qua bởi người dùng.');
@@ -565,7 +554,7 @@ export class SkillProposals {
     if (this.deps.coreAdapter) {
       try {
         await this.deps.coreAdapter.rejectSkillCandidate({
-          slug,
+          slug: typeof payload?.coreSlug === 'string' ? payload.coreSlug : slug,
           by: `discord:${userId}`,
           note: 'Đã bỏ qua qua the-assistant.',
         });
@@ -685,7 +674,8 @@ export class SkillProposals {
     dedupedCount: number;
     cardErrors: number;
     stagedSlugs: string[];
-    postedForumId: string | null;
+    /** Channels or Forums that received a card. */
+    postedChannelIds: string[];
   }> {
     if (!this.deps.coreAdapter) {
       return {
@@ -695,7 +685,7 @@ export class SkillProposals {
         dedupedCount: 0,
         cardErrors: 0,
         stagedSlugs: [],
-        postedForumId: null,
+        postedChannelIds: [],
       };
     }
 
@@ -708,42 +698,31 @@ export class SkillProposals {
       lang: 'vi',
     });
     const candidatePool = Array.isArray(res.candidates) ? res.candidates : [];
-    const existingSkills = discoverDynamicSkills({
-      extraRoots: this.deps.contextOptions?.extraSkillRoots,
-      dynamicSkillsDir: this.deps.contextOptions?.dynamicSkillsDir,
-      geminiConfigDir: this.deps.contextOptions?.geminiConfigDir,
-    });
-    const boundProjects = this.deps.store.listProjects(50).map((p) => ({
-      id: p.id,
-      name: p.name,
-      workdir: p.workdir,
-      discordChannelId: p.discordChannelId,
-    }));
-
     const pendingToStage = candidatePool.filter((c) => c.status === 'pending');
-    let forumId: string | null = null;
-    if (opts.useSkillForum && pendingToStage.length > 0 && this.deps.notifier?.createForumPost) {
-      forumId = await this.resolveSkillForumChannelId(opts.guildId);
-    }
-
     let stagedCount = 0;
     let dedupedCount = 0;
     let cardErrors = 0;
-    let postedForumId: string | null = null;
+    const postedChannelIds = new Set<string>();
     const stagedSlugs: string[] = [];
 
     for (const candidate of pendingToStage) {
-      const existingPending = this.deps.store.findPendingProposalBySlug('skill_candidate', candidate.slug);
-      const existingPayload = existingPending?.payload as { fingerprint?: unknown; description?: unknown } | null;
+      const origin = resolveCandidateOrigin(this.deps.store, candidate);
+      const project = origin.project;
+      const { slug, skillMarkdown } = renameWorktreeSlug(candidate, origin);
+
+      const existingPending = this.deps.store.findPendingProposalBySlug('skill_candidate', slug)
+        ?? this.deps.store.findPendingProposalBySlug('skill_candidate', candidate.slug);
+      const existingPayload = existingPending?.payload as { fingerprint?: unknown; project?: unknown; description?: unknown } | null;
       const unchanged = typeof existingPayload?.fingerprint === 'string'
         && existingPayload.fingerprint === candidate.fingerprint;
       const redescribed = existingPayload?.description !== candidate.description;
-      if (existingPending && unchanged && !(redescribed && candidate.skillMarkdown?.trim())) {
+      // Cards made before proposals recorded their project get the right one now, and new text replaces the old.
+      const outdated = unchanged && (existingPayload?.project === undefined || redescribed);
+      if (existingPending && unchanged && !(outdated && skillMarkdown.trim())) {
         dedupedCount += 1;
         continue;
       }
 
-      const skillMarkdown = typeof candidate.skillMarkdown === 'string' ? candidate.skillMarkdown : '';
       if (!skillMarkdown.trim()) {
         cardErrors += 1;
         this.deps.onLog('warn', 'skill_proposal_missing_markdown', `Candidate ${candidate.slug} omitted skillMarkdown.`);
@@ -751,76 +730,56 @@ export class SkillProposals {
       }
 
       const staticImpact = assessStaticSkillImpact({
-        slug: candidate.slug,
+        slug,
         description: candidate.description,
         topicTag: candidate.topicTag,
         tags: candidate.tags ?? [],
         skillMarkdown,
-        existingSkills,
-        projects: boundProjects,
+        existingSkills: discoverDynamicSkills(skillDiscoveryOptions(this.deps.contextOptions, project)),
+        sourceProject: project,
         coreImpactSignals: candidate.impactSignals,
       });
-
+      const lessonCount = candidate.lessonCount ?? (candidate.sourceLessonIds?.length ?? 0);
       const payload = {
-        slug: candidate.slug,
+        slug,
+        coreSlug: candidate.slug,
         title: candidate.title,
         topicTag: candidate.topicTag,
         tags: candidate.tags ?? [],
         description: candidate.description,
         fingerprint: candidate.fingerprint,
         sourceLessonIds: candidate.sourceLessonIds ?? [],
-        lessonCount: candidate.lessonCount ?? (candidate.sourceLessonIds?.length ?? 0),
+        lessonCount,
         checklist: candidate.checklist,
         skillMarkdown,
+        project: project ? { id: project.id, name: project.name } : null,
         staticImpact,
         reviewState: 'idle',
       };
 
-      if (existingPending && unchanged) {
+      if (existingPending && outdated) {
         dedupedCount += 1;
-        await this.refreshProposalCard(existingPending, payload);
+        // A finished review stays valid unless the skill was renamed or rewritten.
+        const old = existingPending.payload as { slug?: unknown; aiReview?: unknown; reviewState?: unknown };
+        await this.refreshProposalCard(existingPending, old.slug === slug && !redescribed && old.aiReview
+          ? { ...payload, aiReview: old.aiReview, reviewState: old.reviewState }
+          : payload);
         continue;
       }
 
       const prop = this.deps.store.createProposal({
         kind: 'skill_candidate',
-        title: candidate.slug,
+        title: slug,
         payload,
         source: opts.source,
-        reason: `Đề xuất từ ${candidate.lessonCount ?? (candidate.sourceLessonIds?.length ?? 0)} bài học đã xác minh.`,
+        reason: `Đề xuất từ ${lessonCount} bài học đã xác minh.`,
       });
       stagedCount += 1;
-      stagedSlugs.push(`${candidate.slug} (\`${prop.id}\`)`);
+      stagedSlugs.push(`${slug} (\`${prop.id}\`)`);
 
-      const card = this.buildSkillProposalCardFromRecord(prop);
-      let posted = false;
-
-      if (forumId && this.deps.notifier?.createForumPost) {
-        try {
-          const postTitle = truncate(`${candidate.slug} — ${candidate.title || 'Đề xuất skill'}`, 100);
-          const post = await this.deps.notifier.createForumPost(forumId, postTitle, card);
-          this.deps.store.attachProposalDiscordMessage(prop.id, post.threadId, post.messageId);
-          postedForumId = forumId;
-          posted = true;
-        } catch (err) {
-          const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
-          this.deps.onLog('warn', 'skill_forum_post_failed', `Failed posting ${prop.id} to Forum ${forumId}: ${safeMsg}`);
-          this.resolvedSkillForumId = null;
-          this.deps.store.setSkillForumChannelId(null);
-          forumId = null;
-        }
-      }
-
-      if (!posted && opts.fallbackChannelId && this.deps.notifier?.sendMessageToChannel) {
-        try {
-          const sent = await this.deps.notifier.sendMessageToChannel(opts.fallbackChannelId, card);
-          this.deps.store.attachProposalDiscordMessage(prop.id, sent.channelId, sent.messageId);
-        } catch (err) {
-          cardErrors += 1;
-          const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
-          this.deps.onLog('warn', 'skill_proposal_card_failed', `Failed to post card for ${prop.id}: ${safeMsg}`);
-        }
-      }
+      const postedTo = await this.postProposalCard(prop, candidate.title, project, opts);
+      if (postedTo) postedChannelIds.add(postedTo);
+      else if (postedTo === null) cardErrors += 1;
     }
 
     return {
@@ -830,7 +789,7 @@ export class SkillProposals {
       dedupedCount,
       cardErrors,
       stagedSlugs,
-      postedForumId,
+      postedChannelIds: [...postedChannelIds],
     };
   }
 
@@ -847,6 +806,59 @@ export class SkillProposals {
       const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
       this.deps.onLog('warn', 'skill_proposal_card_failed', `Failed to refresh card for ${prop.id}: ${safeMsg}`);
     }
+  }
+
+  /**
+   * Posts to the source project's channel, then the skill Forum, then the fallback channel.
+   * Returns the channel used, null when every target failed, undefined when there was none to try.
+   */
+  private async postProposalCard(
+    prop: ProposalRecord,
+    title: string,
+    project: ProjectRecord | null,
+    opts: { fallbackChannelId?: string; guildId?: string; useSkillForum: boolean },
+  ): Promise<string | null | undefined> {
+    const notifier = this.deps.notifier;
+    const card = this.buildSkillProposalCardFromRecord(prop);
+    const postTitle = truncate(`${prop.title} — ${title || 'Đề xuất skill'}`, 100);
+    let failed = false;
+
+    const tryPost = async (channelId: string, asForumPost: boolean): Promise<boolean> => {
+      try {
+        if (asForumPost) {
+          if (!notifier?.createForumPost) return false;
+          const post = await notifier.createForumPost(channelId, postTitle, card);
+          this.deps.store.attachProposalDiscordMessage(prop.id, post.threadId, post.messageId);
+        } else {
+          if (!notifier?.sendMessageToChannel) return false;
+          const sent = await notifier.sendMessageToChannel(channelId, card);
+          this.deps.store.attachProposalDiscordMessage(prop.id, sent.channelId, sent.messageId);
+        }
+        return true;
+      } catch (err) {
+        failed = true;
+        const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+        this.deps.onLog('warn', asForumPost ? 'skill_forum_post_failed' : 'skill_proposal_card_failed', `Failed posting ${prop.id} to ${channelId}: ${safeMsg}`);
+        return false;
+      }
+    };
+
+    if (project) {
+      const info = await notifier?.getChannelInfo?.(project.discordChannelId).catch(() => null);
+      if (await tryPost(project.discordChannelId, info?.type === DISCORD_FORUM_CHANNEL_TYPE)) {
+        return project.discordChannelId;
+      }
+    }
+    if (opts.useSkillForum && notifier?.createForumPost) {
+      const forumId = await this.resolveSkillForumChannelId(opts.guildId);
+      if (forumId) {
+        if (await tryPost(forumId, true)) return forumId;
+        this.resolvedSkillForumId = null;
+        this.deps.store.setSkillForumChannelId(null);
+      }
+    }
+    if (opts.fallbackChannelId && await tryPost(opts.fallbackChannelId, false)) return opts.fallbackChannelId;
+    return failed ? null : undefined;
   }
 
   scheduleAutoSkillProposeIfEligible(input: {
@@ -908,7 +920,7 @@ export class SkillProposals {
         this.deps.onLog(
           'info',
           'auto_skill_propose_completed',
-          `Auto-propose completed: staged=${res.stagedCount}, deduped=${res.dedupedCount}, skipped=${res.skippedCount}, errors=${res.cardErrors}${res.postedForumId ? `, forum=${res.postedForumId}` : ''}.`,
+          `Auto-propose completed: staged=${res.stagedCount}, deduped=${res.dedupedCount}, skipped=${res.skippedCount}, errors=${res.cardErrors}${res.postedChannelIds.length > 0 ? `, channels=${res.postedChannelIds.join(',')}` : ''}.`,
         );
       } catch (err) {
         const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));

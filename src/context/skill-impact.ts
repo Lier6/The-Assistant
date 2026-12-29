@@ -1,11 +1,14 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import { redactSecrets } from '../policy/redact.ts';
-import type { DynamicSkillEntry } from './context-builder.ts';
+import {
+  formatSkillsSection,
+  MAX_SKILLS_IN_PROMPT,
+  MAX_SKILLS_SECTION_CHARS,
+  type DynamicSkillEntry,
+} from './context-builder.ts';
 import { validateSkillCandidatePayload } from './skill-installer.ts';
 
-export const HUB_MAX_SKILLS = 40;
-export const HUB_MAX_CHARS = 2800;
+export const HUB_MAX_SKILLS = MAX_SKILLS_IN_PROMPT;
+export const HUB_MAX_CHARS = MAX_SKILLS_SECTION_CHARS;
 
 export type SkillRecommendation =
   | 'install_full'
@@ -51,7 +54,8 @@ export interface StaticSkillImpactReport {
   hubMaxChars: number;
   estimatedPromptDeltaChars: number;
   overlappingSkills: Array<{ slug: string; reason: string }>;
-  matchedProjects: Array<{ id: string; name: string; workdir: string; matchedKeywords: string[] }>;
+  /** The project the source lessons came from, or empty when unknown. */
+  matchedProjects: Array<{ id: string; name: string; workdir: string }>;
   hardcodedPaths: string[];
   hostOrPortRefs: string[];
   projectSpecificScore: number;
@@ -81,12 +85,9 @@ export interface AssessStaticSkillImpactInput {
   tags?: readonly string[];
   skillMarkdown: string;
   existingSkills: readonly DynamicSkillEntry[];
-  projects: readonly BoundProjectSummary[];
+  sourceProject?: BoundProjectSummary | null;
   coreImpactSignals?: SkillImpactSignalsInput;
 }
-
-const SENSITIVE_NAME_RE =
-  /(^|[\\/])(\.env(\..+)?|id_rsa|id_ed25519|id_ecdsa|credentials\.json|secrets?\.(json|ya?ml|toml)|.*\.(pem|key|p12|pfx|jks))$/i;
 
 const HARDCODED_PATH_RE =
   /(?:[A-Za-z]:\\[^\s`'"),;]+|\/(?:home|Users|srv|opt|var|mnt)\/[^\s`'"),;]+)/g;
@@ -124,20 +125,6 @@ function truncateCompact(text: string, maxLen: number): string {
   if (clean.length <= maxLen) return clean;
   if (maxLen <= 3) return clean.slice(0, maxLen);
   return `${clean.slice(0, maxLen - 3)}...`;
-}
-
-function estimateHubUsage(existingSkills: readonly DynamicSkillEntry[]): number {
-  let usedChars = '### Available Skills Hub'.length;
-  let shown = 0;
-  for (const skill of existingSkills) {
-    if (shown >= HUB_MAX_SKILLS) break;
-    const desc = skill.description ? `: ${truncateCompact(skill.description, 90)}` : '';
-    const line = `- ${skill.slug}${desc} (${skill.filePath})`;
-    if (usedChars + line.length + 1 > HUB_MAX_CHARS) break;
-    usedChars += line.length + 1;
-    shown += 1;
-  }
-  return usedChars;
 }
 
 function extractLocalSpecificitySignals(skillMarkdown: string): {
@@ -188,50 +175,6 @@ function extractLocalSpecificitySignals(skillMarkdown: string): {
   };
 }
 
-function readProjectKeywords(project: BoundProjectSummary): Set<string> {
-  const tokens = new Set<string>();
-  const addTextTokens = (text: string): void => {
-    for (const raw of text.toLowerCase().split(/[^a-z0-9-]+/)) {
-      const t = raw.trim();
-      if (t.length >= 2) tokens.add(t);
-    }
-  };
-
-  addTextTokens(project.name);
-  addTextTokens(path.basename(project.workdir));
-
-  const pkgPath = path.join(project.workdir, 'package.json');
-  if (SENSITIVE_NAME_RE.test(pkgPath)) return tokens;
-  try {
-    const realRoot = fs.realpathSync(project.workdir);
-    const lstat = fs.lstatSync(pkgPath);
-    if (lstat.isSymbolicLink()) return tokens;
-    const realPkg = fs.realpathSync(pkgPath);
-    const rel = path.relative(realRoot, realPkg);
-    if (rel.startsWith('..') || path.isAbsolute(rel)) return tokens;
-    const stat = fs.statSync(realPkg);
-    if (!stat.isFile() || stat.size > 64 * 1024) return tokens;
-
-    const raw = fs.readFileSync(realPkg, 'utf8');
-    const pkg = JSON.parse(raw) as {
-      name?: unknown;
-      dependencies?: Record<string, unknown>;
-      devDependencies?: Record<string, unknown>;
-      scripts?: Record<string, unknown>;
-    };
-    if (typeof pkg.name === 'string') addTextTokens(pkg.name);
-    for (const key of Object.keys(pkg.dependencies ?? {})) addTextTokens(key);
-    for (const key of Object.keys(pkg.devDependencies ?? {})) addTextTokens(key);
-    for (const [k, v] of Object.entries(pkg.scripts ?? {})) {
-      addTextTokens(k);
-      if (typeof v === 'string') addTextTokens(v.slice(0, 120));
-    }
-  } catch {
-    // Missing or unreadable project workdir/package.json — skip silently.
-  }
-  return tokens;
-}
-
 export function assessStaticSkillImpact(input: AssessStaticSkillImpactInput): StaticSkillImpactReport {
   const slugLower = input.slug.trim().toLowerCase();
   const topicLower = (input.topicTag ?? '').trim().toLowerCase();
@@ -246,9 +189,17 @@ export function assessStaticSkillImpact(input: AssessStaticSkillImpactInput): St
   }
 
   const hubSkillCount = input.existingSkills.length;
-  const hubUsedChars = estimateHubUsage(input.existingSkills);
-  const sampleDesc = input.description ? `: ${truncateCompact(input.description, 90)}` : '';
-  const estimatedPromptDeltaChars = `- ${input.slug}${sampleDesc} (~/.the-assistant/skills/${input.slug}/SKILL.md)`.length + 1;
+  const hubUsedChars = formatSkillsSection(input.existingSkills).length;
+  const sampleDesc = input.description ? `: ${truncateCompact(input.description, 70)}` : '';
+  const estimatedPromptDeltaChars = `- ${input.slug}${sampleDesc}`.length + 1;
+  const sourceProject = input.sourceProject ?? null;
+  const matchedProjects: StaticSkillImpactReport['matchedProjects'] = sourceProject
+    ? [{
+        id: sourceProject.id,
+        name: redactSecrets(sourceProject.name),
+        workdir: redactSecrets(sourceProject.workdir),
+      }]
+    : [];
 
   // Check overlapping skills in Dynamic Skills Hub
   const overlappingSkills: Array<{ slug: string; reason: string }> = [];
@@ -279,27 +230,6 @@ export function assessStaticSkillImpact(input: AssessStaticSkillImpactInput): St
     if (overlappingSkills.length >= 5) break;
   }
 
-  // Match bound projects safely
-  const matchedProjects: StaticSkillImpactReport['matchedProjects'] = [];
-  for (const project of input.projects) {
-    const projectTokens = readProjectKeywords(project);
-    const matchedKeywords = [...specificKeywords].filter((kw) => {
-      if (projectTokens.has(kw)) return true;
-      for (const tok of projectTokens) {
-        if (kw.length >= 4 && tok.includes(kw)) return true;
-      }
-      return false;
-    });
-    if (matchedKeywords.length > 0) {
-      matchedProjects.push({
-        id: project.id,
-        name: redactSecrets(project.name),
-        workdir: redactSecrets(project.workdir),
-        matchedKeywords: matchedKeywords.slice(0, 5),
-      });
-    }
-  }
-
   // Merge core impactSignals with local fallback scan
   const localSignals = extractLocalSpecificitySignals(input.skillMarkdown);
   const pathSet = new Set<string>([
@@ -323,7 +253,7 @@ export function assessStaticSkillImpact(input: AssessStaticSkillImpactInput): St
   }
   if (hardcodedPaths.length > 0 && ![...warningSet].some((w) => w.includes('đường dẫn cứng'))) {
     warningSet.add(
-      `Chứa đường dẫn cứng của dự án cũ (${hardcodedPaths.length} vị trí) — nên lọc bỏ trước khi cài toàn cục.`,
+      `Chứa đường dẫn cứng của dự án cũ (${hardcodedPaths.length} vị trí) — nên lọc bỏ trước khi cài chung.`,
     );
   }
   if (hostOrPortRefs.length > 0 && ![...warningSet].some((w) => w.includes('domain/port/route'))) {
@@ -336,23 +266,22 @@ export function assessStaticSkillImpact(input: AssessStaticSkillImpactInput): St
   }
   if (hubSkillCount >= HUB_MAX_SKILLS - 2 || hubUsedChars + estimatedPromptDeltaChars > HUB_MAX_CHARS - 100) {
     warningSet.add(
-      `Ngân sách Skills Hub gần đầy (${hubSkillCount}/${HUB_MAX_SKILLS} skills, ~${hubUsedChars}/${HUB_MAX_CHARS} ký tự) — cân nhắc gộp ý tưởng vào project thay vì cài toàn cục.`,
+      `Ngân sách Skills Hub gần đầy (${hubSkillCount}/${HUB_MAX_SKILLS} skills, ~${hubUsedChars}/${HUB_MAX_CHARS} ký tự) — cân nhắc gộp ý tưởng vào project thay vì cài thêm.`,
     );
   }
-  if (matchedProjects.length === 0 && input.projects.length > 0 && projectSpecificScore >= 35) {
+  if (!sourceProject && projectSpecificScore >= 35) {
     warningSet.add(
-      'Chưa thấy project đang bind nào khớp stack — cài toàn cục sẽ tốn ngữ cảnh cho các project không liên quan.',
+      'Chưa rõ project nguồn — cài chung sẽ tốn ngữ cảnh cho các project không liên quan.',
     );
   }
   const riskWarnings = [...warningSet].slice(0, 6);
 
   let recommendation: SkillRecommendation = 'install_full';
-  if (projectSpecificScore >= 50 && matchedProjects.length > 0) {
-    recommendation = 'merge_project';
-  } else if (projectSpecificScore >= 35 || hardcodedPaths.length > 0 || exactSlugOverlap) {
+  // Project-specific details are fine in a skill that only its own project loads.
+  if (exactSlugOverlap || (!sourceProject && (projectSpecificScore >= 35 || hardcodedPaths.length > 0))) {
     recommendation = 'install_partial';
   } else if (hubSkillCount >= HUB_MAX_SKILLS - 2 || hubUsedChars + estimatedPromptDeltaChars > HUB_MAX_CHARS - 100) {
-    recommendation = matchedProjects.length > 0 ? 'merge_project' : 'install_partial';
+    recommendation = sourceProject ? 'merge_project' : 'install_partial';
   }
 
   const recommendationLabelVi = SKILL_RECOMMENDATION_LABELS_VI[recommendation];
@@ -364,11 +293,7 @@ export function assessStaticSkillImpact(input: AssessStaticSkillImpactInput): St
   } else {
     summaryParts.push('Không trùng trực tiếp skill đang cài.');
   }
-  if (matchedProjects.length > 0) {
-    summaryParts.push(`Project khớp: ${matchedProjects.map((p) => p.name).slice(0, 3).join(', ')}.`);
-  } else if (input.projects.length > 0) {
-    summaryParts.push(`Không có project đang bind nào khớp rõ (${input.projects.length} project).`);
-  }
+  summaryParts.push(sourceProject ? `Project nguồn: ${matchedProjects[0]!.name}.` : 'Chưa rõ project nguồn.');
   if (projectSpecificScore > 0) {
     summaryParts.push(`Độ đặc thù repo cũ: ${projectSpecificScore}/100.`);
   }
@@ -399,6 +324,7 @@ export function buildSkillImpactReviewPrompt(input: {
   skillMarkdown: string;
   staticImpact: StaticSkillImpactReport;
   projects: readonly BoundProjectSummary[];
+  sourceProject?: Pick<BoundProjectSummary, 'name'> | null;
 }): string {
   const overlapText = input.staticImpact.overlappingSkills.length > 0
     ? input.staticImpact.overlappingSkills.map((o) => `- ${o.slug}: ${o.reason}`).join('\n')
@@ -412,15 +338,16 @@ export function buildSkillImpactReviewPrompt(input: {
 
   return redactSecrets([
     'Bạn là kỹ sư thẩm định skill cho hệ thống Antigravity.',
-    'NHIỆM VỤ: Chỉ đọc và phân tích (KHÔNG sửa bất kỳ file nào). Đánh giá xem có nên cài đề xuất skill dưới đây vào Dynamic Skills Hub toàn cục (~/.the-assistant/skills/) hay không, ảnh hưởng thế nào đến các project khác, và trả về kết quả 100% bằng TIẾNG VIỆT (giữ nguyên thuật ngữ kỹ thuật như Fastify, SQLite, D1, Worker, YAML frontmatter).',
+    'NHIỆM VỤ: Chỉ đọc và phân tích (KHÔNG sửa bất kỳ file nào). Đánh giá xem có nên cài đề xuất skill dưới đây hay không (mặc định chỉ cài cho project nguồn; chưa rõ project nguồn thì cài chung cho mọi project), ảnh hưởng thế nào, và trả về kết quả 100% bằng TIẾNG VIỆT (giữ nguyên thuật ngữ kỹ thuật như Fastify, SQLite, D1, Worker, YAML frontmatter).',
     '',
     `## Đề xuất skill: \`${input.slug}\``,
     `- Mô tả: ${input.description}`,
+    `- Project nguồn: ${input.sourceProject?.name ?? 'chưa rõ'}`,
     `- Tags: ${input.tags.join(', ') || 'không có'}`,
     `- Bài học nguồn: ${input.sourceLessonIds.join(', ') || 'không có'}`,
     '',
     '## Kiểm tra tĩnh hiện tại (0 quota)',
-    `- Skills Hub: ${input.staticImpact.hubSkillCount}/${input.staticImpact.hubMaxSkills} skills (~${input.staticImpact.hubUsedChars}/${input.staticImpact.hubMaxChars} ký tự; thêm skill này tốn ~${input.staticImpact.estimatedPromptDeltaChars} ký tự ở MỌI project).`,
+    `- Skills Hub: ${input.staticImpact.hubSkillCount}/${input.staticImpact.hubMaxSkills} skills (~${input.staticImpact.hubUsedChars}/${input.staticImpact.hubMaxChars} ký tự; thêm skill này tốn ~${input.staticImpact.estimatedPromptDeltaChars} ký tự ở ${input.sourceProject ? 'project nguồn' : 'MỌI project'}).`,
     `- Độ đặc thù repo cũ: ${input.staticImpact.projectSpecificScore}/100`,
     '- Skill gần/trùng:',
     overlapText,

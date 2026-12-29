@@ -2,17 +2,23 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { redactSecrets } from '../policy/redact.ts';
+import { resolveProjectSkillsDir } from './skill-installer.ts';
 
 export interface DynamicSkillEntry {
   slug: string;
   name: string;
   description: string;
-  source: 'dynamic' | 'gemini' | 'plugin' | 'extra';
+  /** `project` = installed by the bot for one project, `repo` = the project's own `skills/` folder; the rest are shared. */
+  source: 'project' | 'repo' | 'dynamic' | 'gemini' | 'plugin' | 'extra';
   pluginName?: string;
   filePath: string;
 }
 
 export interface DiscoverDynamicSkillsOptions {
+  /** Adds this project's own skills. Without it only shared skills are returned. */
+  project?: { id: string; workdir: string } | null;
+  /** Also return skills hidden by a higher-priority one with the same slug. */
+  includeShadowed?: boolean;
   extraRoots?: readonly string[];
   dynamicSkillsDir?: string;
   geminiConfigDir?: string;
@@ -45,8 +51,9 @@ const MAX_SOUL_CHARS = 3500;
 const MAX_USER_PROFILE_SECTION_CHARS = 1400;
 const MAX_PERSONAL_MEMORY_SECTION_CHARS = 2250;
 const MAX_SKILL_FILE_BYTES = 128 * 1024;
-const MAX_SKILLS_IN_PROMPT = 40;
-const MAX_SKILLS_SECTION_CHARS = 2800;
+export const MAX_SKILLS_IN_PROMPT = 40;
+export const MAX_SKILLS_SECTION_CHARS = 2800;
+const MAX_SKILL_DESC_CHARS = 70;
 const MAX_CORE_HANDOFF_CHARS = 1800;
 const DISCORD_FILES_RULE =
   'Sending files on Discord: write [[file:/absolute/path]] in the reply to send a file of any type from the workspace. '
@@ -77,7 +84,8 @@ function parseSimpleFrontmatter(raw: string): {
     if (endIdx !== -1) {
       const block = normalized.slice(4, endIdx);
       body = normalized.slice(endIdx + 5).trim();
-      for (const line of block.split('\n')) {
+      const lines = block.split('\n');
+      for (const [idx, line] of lines.entries()) {
         const trimmed = line.trim();
         if (!trimmed || trimmed.startsWith('#')) continue;
         const colonIdx = trimmed.indexOf(':');
@@ -90,8 +98,13 @@ function parseSimpleFrontmatter(raw: string): {
             (val.startsWith("'") && val.endsWith("'")))
         ) {
           val = val.slice(1, -1);
+        } else if (/^[|>][+-]?$/.test(val)) {
+          // YAML block text: the value is the indented lines below the key.
+          const rest = lines.slice(idx + 1);
+          const end = rest.findIndex((l) => l.trim() !== '' && !/^\s/.test(l));
+          val = (end === -1 ? rest : rest.slice(0, end)).map((l) => l.trim()).join(' ').trim();
         }
-        if (key) frontmatter[key] = val;
+        if (key && !/^\s/.test(line)) frontmatter[key] = val;
       }
     }
   }
@@ -176,7 +189,7 @@ function readDisabledPlugins(geminiConfigDir: string): Set<string> {
 function scanSkillsRoot(
   rootDir: string,
   source: DynamicSkillEntry['source'],
-  seen: Set<string>,
+  seen: Set<string> | null,
   out: DynamicSkillEntry[],
   pluginName?: string,
 ): void {
@@ -203,7 +216,7 @@ function scanSkillsRoot(
     if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
     const slug = entry.name;
     if (!VALID_SLUG_RE.test(slug)) continue;
-    if (seen.has(slug.toLowerCase())) continue;
+    if (seen?.has(slug.toLowerCase())) continue;
 
     const skillFile = path.join(rootDir, slug, 'SKILL.md');
     if (SENSITIVE_NAME_RE.test(skillFile)) continue;
@@ -226,7 +239,7 @@ function scanSkillsRoot(
       || '';
     const description = redactSecrets(truncateText(rawDesc, 160));
 
-    seen.add(slug.toLowerCase());
+    seen?.add(slug.toLowerCase());
     out.push({
       slug,
       name,
@@ -235,6 +248,21 @@ function scanSkillsRoot(
       ...(pluginName ? { pluginName } : {}),
       filePath: path.resolve(skillFile),
     });
+  }
+}
+
+export function isProjectSkill(skill: Pick<DynamicSkillEntry, 'source'>): boolean {
+  return skill.source === 'project' || skill.source === 'repo';
+}
+
+/** `<project>/skills`, unless it is a symlink leading out of the project. */
+function resolveRepoSkillsDir(workdir: string): string | null {
+  const dir = path.join(workdir, 'skills');
+  try {
+    const rel = path.relative(fs.realpathSync(workdir), fs.realpathSync(dir));
+    return rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? dir : null;
+  } catch {
+    return null;
   }
 }
 
@@ -283,10 +311,22 @@ export function discoverDynamicSkills(
     ? expandHome(options.geminiConfigDir, homeDir)
     : path.join(homeDir, '.gemini', 'config');
 
-  const seen = new Set<string>();
+  const seen = options.includeShadowed ? null : new Set<string>();
   const skills: DynamicSkillEntry[] = [];
 
-  // 1. Extra explicit roots (highest priority)
+  // 0. The current project's skills win over shared ones: bot-installed first, then the repo's own.
+  if (options.project) {
+    try {
+      const dir = resolveProjectSkillsDir(options.project.id, dynamicSkillsDir, { homeDir, env });
+      scanSkillsRoot(dir, 'project', seen, skills);
+    } catch {
+      // An unusable id or path only means there is nothing installed for this project.
+    }
+    const repoSkills = resolveRepoSkillsDir(options.project.workdir);
+    if (repoSkills) scanSkillsRoot(repoSkills, 'repo', seen, skills);
+  }
+
+  // 1. Extra explicit roots
   for (const rawRoot of options.extraRoots ?? []) {
     scanSkillsRoot(expandHome(rawRoot, homeDir), 'extra', seen, skills);
   }
@@ -331,8 +371,8 @@ export function discoverDynamicSkills(
   return skills.filter((skill) => {
     const slugLower = skill.slug.toLowerCase();
     if (disabledSet?.has(slugLower)) return false;
-    // Keep newly approved dynamic skills hub skills automatically unless explicitly disabled.
-    if (allowedSet && skill.source !== 'dynamic' && !allowedSet.has(slugLower)) return false;
+    // Keep newly approved dynamic hub skills and project skills automatically unless explicitly disabled.
+    if (allowedSet && skill.source !== 'dynamic' && !isProjectSkill(skill) && !allowedSet.has(slugLower)) return false;
     return true;
   });
 }
@@ -348,23 +388,42 @@ function formatSkillNames(skills: readonly DynamicSkillEntry[], limit: number): 
   return text;
 }
 
-/** When `maxChars` is short, descriptions are dropped before whole skills are. */
-export function formatSkillsSection(skills: readonly DynamicSkillEntry[], maxChars: number): string {
+/**
+ * Skills grouped by folder, so the long path is written once per group instead of on every line.
+ * When `maxChars` is short, shared descriptions go first, then all descriptions, then whole skills.
+ */
+export function formatSkillsSection(
+  skills: readonly DynamicSkillEntry[],
+  homeDir = os.homedir(),
+  maxChars = MAX_SKILLS_SECTION_CHARS,
+): string {
   if (skills.length === 0) return '';
   const limit = Math.min(maxChars, MAX_SKILLS_SECTION_CHARS);
-  const render = (describe: boolean): { text: string; shown: number } => {
-    const lines: string[] = ['### Available Skills Hub'];
-    let usedChars = lines[0].length;
+  const wanted = Math.min(skills.length, MAX_SKILLS_IN_PROMPT);
+  const render = (describe: (skill: DynamicSkillEntry) => boolean): { text: string; shown: number } => {
+    const lines = ['### Available Skills Hub', 'Before a matching task, read <folder>/<name>/SKILL.md.'];
+    let usedChars = lines.join('\n').length;
     let shown = 0;
+    let currentRoot = '';
     const moreLine = (n: number): string => `- ... (+${n} more skills available via /skills)`;
     for (const skill of skills) {
       if (shown >= MAX_SKILLS_IN_PROMPT) break;
-      const desc = describe && skill.description ? `: ${truncateText(skill.description, 90)}` : '';
-      const line = `- ${skill.slug}${desc} (${skill.filePath})`;
+      const root = path.dirname(path.dirname(skill.filePath));
+      const added: string[] = [];
+      if (root !== currentRoot) {
+        const label = root.startsWith(`${homeDir}${path.sep}`) ? `~${root.slice(homeDir.length)}` : root;
+        added.push(`${isProjectSkill(skill) ? 'This project' : 'Shared'} (${label}):`);
+      }
+      const desc = skill.description && describe(skill)
+        ? `: ${truncateText(skill.description, MAX_SKILL_DESC_CHARS)}`
+        : '';
+      added.push(`- ${skill.slug}${desc}`);
+      const cost = added.join('\n').length + 1;
       const left = skills.length - shown - 1;
-      if (usedChars + line.length + 1 + (left > 0 ? moreLine(left).length + 1 : 0) > limit) break;
-      lines.push(line);
-      usedChars += line.length + 1;
+      if (usedChars + cost + (left > 0 ? moreLine(left).length + 1 : 0) > limit) break;
+      lines.push(...added);
+      usedChars += cost;
+      currentRoot = root;
       shown++;
     }
     const remaining = skills.length - shown;
@@ -373,10 +432,11 @@ export function formatSkillsSection(skills: readonly DynamicSkillEntry[], maxCha
     return { text: text.length <= limit ? text : '', shown };
   };
 
-  let best = render(true);
-  if (best.shown < Math.min(skills.length, MAX_SKILLS_IN_PROMPT)) {
-    const compact = render(false);
-    if (compact.shown > best.shown) best = compact;
+  let best = render(() => true);
+  for (const describe of [isProjectSkill, () => false]) {
+    if (best.shown >= wanted) break;
+    const next = render(describe);
+    if (next.shown > best.shown) best = next;
   }
   return best.shown > 0 ? best.text : formatSkillNames(skills, limit);
 }
@@ -425,7 +485,7 @@ export function formatAssistantContextBlock(input: FormatAssistantContextInput):
   }
 
   const room = maxTotal - sections.join('\n\n').length - 2;
-  const skillsSection = formatSkillsSection(input.skills, room);
+  const skillsSection = formatSkillsSection(input.skills, os.homedir(), room);
   if (skillsSection) sections.splice(skillsIndex, 0, skillsSection);
 
   const combined = sections.join('\n\n').trim();

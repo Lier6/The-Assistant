@@ -855,6 +855,12 @@ export const SLASH_COMMAND_DEFINITIONS: readonly DiscordSlashCommandDefinition[]
         type: 1,
       },
       {
+        name: 'audit',
+        description: 'List duplicate or misplaced skills (read-only).',
+        description_localizations: { vi: 'Liệt kê skill trùng hoặc nên chuyển về project (chỉ đọc).' },
+        type: 1,
+      },
+      {
         name: 'candidates',
         description: 'List pending skill proposals.',
         description_localizations: { vi: 'Xem các đề xuất skill đang chờ duyệt.' },
@@ -934,6 +940,17 @@ export const SLASH_COMMAND_DEFINITIONS: readonly DiscordSlashCommandDefinition[]
             type: 3,
             required: true,
             max_length: 200,
+          },
+          {
+            name: 'scope',
+            description: 'Install for the source project (default) or for every project.',
+            description_localizations: { vi: 'Cài cho project nguồn (mặc định) hoặc cài chung.' },
+            type: 3,
+            required: false,
+            choices: [
+              { name: 'project — Source project only', name_localizations: { vi: 'project — Chỉ project nguồn' }, value: 'project' },
+              { name: 'shared — Every project', name_localizations: { vi: 'shared — Cài chung mọi project' }, value: 'shared' },
+            ],
           },
         ],
       },

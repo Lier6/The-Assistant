@@ -10,7 +10,9 @@ export type HitlButtonAction = 'approve' | 'reject' | 'pause';
 export type ProposalButtonAction =
   | 'review'
   | 'approve'
+  | 'approve_shared'
   | 'partial'
+  | 'partial_shared'
   | 'merge'
   | 'idea'
   | 'benchmark'
@@ -113,6 +115,8 @@ export interface HandoffCardInput {
 
 export interface SkillProposalCardInput {
   proposalId: string;
+  /** Project the source lessons came from; omit when unknown. */
+  projectName?: string;
   slug: string;
   description: string;
   topicTag?: string;
@@ -271,7 +275,9 @@ const VALID_ACTIONS = new Set<HitlButtonAction>(['approve', 'reject', 'pause']);
 const VALID_PROPOSAL_ACTIONS = new Set<ProposalButtonAction>([
   'review',
   'approve',
+  'approve_shared',
   'partial',
+  'partial_shared',
   'merge',
   'idea',
   'benchmark',
@@ -805,9 +811,13 @@ export function buildSkillProposalCardPayload(input: SkillProposalCardInput): Di
   const staticImpact = input.staticImpact ?? null;
   const hasValidPartial = Boolean(aiReview?.partialSkillMarkdown && aiReview.partialSkillMarkdown.trim());
 
+  const installLabel = input.projectName ? 'Cài cho project này' : 'Cài chung';
+  const buttonLabel = (rec: keyof typeof SKILL_RECOMMENDATION_BUTTON_LABELS_VI): string =>
+    rec === 'install_full' ? installLabel : SKILL_RECOMMENDATION_BUTTON_LABELS_VI[rec];
+
   const recLabel = aiReview
     ? (() => {
-        const btn = SKILL_RECOMMENDATION_BUTTON_LABELS_VI[aiReview.recommendation];
+        const btn = buttonLabel(aiReview.recommendation);
         const hint = aiReview.recommendation === 'install_partial' && !hasValidPartial
           ? '→ Bấm **Thẩm định lại** để tạo bản rút gọn'
           : `→ Bấm **${btn}**`;
@@ -815,7 +825,7 @@ export function buildSkillProposalCardPayload(input: SkillProposalCardInput): Di
       })()
     : staticImpact
       ? (() => {
-          const btn = SKILL_RECOMMENDATION_BUTTON_LABELS_VI[staticImpact.recommendation];
+          const btn = buttonLabel(staticImpact.recommendation);
           const hint = staticImpact.recommendation === 'install_partial'
             ? '→ Bấm **Thẩm định** trước, rồi **Cài 1 phần**'
             : `→ Bấm **${btn}**`;
@@ -832,6 +842,7 @@ export function buildSkillProposalCardPayload(input: SkillProposalCardInput): Di
 
   const fields: DiscordEmbedField[] = [
     { name: 'Mã đề xuất', value: truncate(input.proposalId, 100), inline: true },
+    { name: 'Project', value: truncate(input.projectName ?? 'Chưa rõ', 100), inline: true },
     { name: 'Kiểm tra an toàn', value: truncate(checklistLine, 120), inline: true },
     { name: 'Khuyến nghị', value: truncate(recLabel, 120), inline: true },
   ];
@@ -846,11 +857,6 @@ export function buildSkillProposalCardPayload(input: SkillProposalCardInput): Di
       );
     } else {
       impactLines.push('Trùng lặp: Không trùng trực tiếp skill đang cài');
-    }
-    if (staticImpact.matchedProjects.length > 0) {
-      impactLines.push(
-        `Project khớp: ${staticImpact.matchedProjects.slice(0, 3).map((p) => `**${p.name}**`).join(', ')}`,
-      );
     }
     if (staticImpact.riskWarnings.length > 0) {
       impactLines.push(...staticImpact.riskWarnings.slice(0, 3).map((w) => `⚠️ ${w}`));
@@ -946,7 +952,7 @@ export function buildSkillProposalCardPayload(input: SkillProposalCardInput): Di
           {
             type: 2,
             style: 3,
-            label: 'Cài toàn bộ',
+            label: installLabel,
             custom_id: buildProposalCustomId('approve', input.proposalId),
           },
           {
@@ -970,6 +976,26 @@ export function buildSkillProposalCardPayload(input: SkillProposalCardInput): Di
           },
         ],
       },
+      ...(input.projectName
+        ? [{
+            type: 1 as const,
+            components: [
+              {
+                type: 2 as const,
+                style: 2 as const,
+                label: 'Cài chung mọi project',
+                custom_id: buildProposalCustomId('approve_shared', input.proposalId),
+              },
+              {
+                type: 2 as const,
+                style: 2 as const,
+                label: 'Cài chung 1 phần',
+                custom_id: buildProposalCustomId('partial_shared', input.proposalId),
+                disabled: !hasValidPartial,
+              },
+            ],
+          }]
+        : []),
     ],
   };
 }
@@ -2169,7 +2195,7 @@ export function buildHelpEmbed(topic?: string, brandLabel = 'the Assistant'): Re
         {
           name: 'Subcommand `/skills`',
           value:
-            '`/skills list` • `/skills candidates` • `/skills propose` • `/skills review` • `/skills preview` • `/skills decide`',
+            '`/skills list` • `/skills audit` • `/skills candidates` • `/skills propose` • `/skills review` • `/skills preview` • `/skills decide`',
         },
       ],
       footer: { text: 'Gợi ý: /learn • /memory view • /skills candidates' },

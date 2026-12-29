@@ -3370,6 +3370,27 @@ export class AssistantStore {
     return this.resolveHitl(hitlId, 'expired', 'system:timeout', reason);
   }
 
+  /** Remember which project a core lesson was learned in. */
+  setLessonProject(lessonId: string, projectId: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO lesson_projects (lesson_id, project_id, created_at) VALUES (?, ?, ?)
+         ON CONFLICT(lesson_id) DO UPDATE SET project_id = excluded.project_id`,
+      )
+      .run(lessonId.trim(), projectId, nowIso());
+  }
+
+  /** Lesson id -> project id; lessons without a recorded project are left out. */
+  getLessonProjects(lessonIds: readonly string[]): Map<string, string> {
+    const stmt = this.db.prepare('SELECT project_id FROM lesson_projects WHERE lesson_id = ?');
+    const out = new Map<string, string>();
+    for (const id of lessonIds) {
+      const row = stmt.get(id.trim()) as { project_id: string } | undefined;
+      if (row) out.set(id, row.project_id);
+    }
+    return out;
+  }
+
   createProposal(input: CreateProposalInput): ProposalRecord {
     if (!VALID_PROPOSAL_KINDS.has(input.kind)) {
       throw new Error(`Invalid proposal kind: ${String(input.kind)}`);

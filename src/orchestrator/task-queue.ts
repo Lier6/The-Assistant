@@ -78,7 +78,10 @@ import {
   addPersonalMemoryEntry,
   addUserProfileEntry,
   compactPersonalMemory,
+  auditSkills,
   discoverDynamicSkills,
+  formatSkillAudit,
+  isProjectSkill,
   formatAssistantContextBlock,
   inspectPersonalMemoryHealth,
   loadPersonalMemory,
@@ -173,7 +176,8 @@ import {
   rememberDiscordLocale,
   resolveRadarLang,
 } from './radar-localize.ts';
-import { SkillProposals } from './skill-proposals.ts';
+import { SkillProposals, skillDiscoveryOptions } from './skill-proposals.ts';
+import { findProjectByWorkdir, projectMemoryScope, resolveCandidateOrigin, resolveTaskProject } from './project-origin.ts';
 
 function applyWorkflowPrompt(rawPrompt: string, workflow?: NaturalWorkflow): string {
   if (!rawPrompt.trim()) return '';
@@ -1217,31 +1221,6 @@ export class SingleFlightTaskQueue {
     return prop;
   }
 
-  private findProjectByWorkdir(workdir: string): ProjectRecord | null {
-    const raw = workdir.trim();
-    if (!raw) return null;
-    let targetReal: string;
-    try {
-      targetReal = fs.realpathSync(path.resolve(raw));
-    } catch {
-      targetReal = path.resolve(raw);
-    }
-    const targetKey = process.platform === 'win32' ? targetReal.toLowerCase() : targetReal;
-    for (const proj of this.store.listProjects(100)) {
-      let projReal: string;
-      try {
-        projReal = fs.realpathSync(path.resolve(proj.workdir));
-      } catch {
-        projReal = path.resolve(proj.workdir);
-      }
-      const projKey = process.platform === 'win32' ? projReal.toLowerCase() : projReal;
-      if (projKey === targetKey) {
-        return proj;
-      }
-    }
-    return null;
-  }
-
   private resolveRadarChatWorkdir(
     prop: ProposalRecord,
   ): { workdir: string; location: 'sandbox' | 'worktree' | 'project' | 'default' } {
@@ -2162,6 +2141,51 @@ export class SingleFlightTaskQueue {
     return { project: null, thread: null };
   }
 
+  private async formatSkillAuditReport(): Promise<string> {
+    const discover = (project: ProjectRecord | null) =>
+      discoverDynamicSkills({ ...skillDiscoveryOptions(this.contextOptions, project), includeShadowed: true });
+    const shared = discover(null);
+    const projects = this.store.listProjects(100).map((p) => ({
+      id: p.id,
+      name: p.name,
+      workdir: p.workdir,
+      skills: discover(p).filter(isProjectSkill),
+    }));
+
+    const origins = new Map<string, string>();
+    const keptShared = new Set<string>();
+    const addOrigin = (slug: string, candidate: { scope?: string; sourceLessonIds?: readonly string[] }): void => {
+      const project = resolveCandidateOrigin(this.store, candidate).project;
+      if (project) origins.set(slug.toLowerCase(), project.id);
+    };
+    if (this.coreAdapter) {
+      try {
+        const res = await this.coreAdapter.listSkillCandidates({ status: 'approved' });
+        for (const c of res.candidates ?? []) addOrigin(c.slug, c);
+      } catch (err) {
+        const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+        this.onLog('warn', 'skill_audit_core_skipped', `Skill audit without core candidates: ${safeMsg}`);
+      }
+    }
+    for (const prop of this.store.listProposals({ status: 'approved', kind: 'skill_candidate', limit: 500 })) {
+      const payload = prop.payload as {
+        slug?: string;
+        installScope?: string;
+        project?: { id?: string } | null;
+        sourceLessonIds?: string[];
+      } | null;
+      const slug = payload?.slug ?? prop.title;
+      if (payload?.project?.id) origins.set(slug.toLowerCase(), payload.project.id);
+      else if (payload?.sourceLessonIds) addOrigin(slug, { sourceLessonIds: payload.sourceLessonIds });
+      if (payload?.installScope === 'shared' && payload.project) keptShared.add(slug.toLowerCase());
+    }
+
+    const findings = auditSkills({ shared, projects, origins })
+      // The owner chose "install for every project" for these.
+      .filter((f) => f.kind !== 'move' || !keptShared.has(f.slug.toLowerCase()));
+    return formatSkillAudit(findings, shared.length + projects.reduce((n, p) => n + p.skills.length, 0));
+  }
+
   private async buildAssistantContext(input: {
     task: TaskQueueRecord;
     project: ProjectRecord | null;
@@ -2170,21 +2194,8 @@ export class SingleFlightTaskQueue {
     const soul = loadSoulDocument(this.contextOptions?.soulPath);
     const userProfile = loadUserProfile(this.contextOptions?.userProfilePath);
     const personalMemory = loadPersonalMemory(this.contextOptions?.personalMemoryPath);
-    const skills = discoverDynamicSkills({
-      extraRoots: this.contextOptions?.extraSkillRoots,
-      dynamicSkillsDir: this.contextOptions?.dynamicSkillsDir,
-      geminiConfigDir: this.contextOptions?.geminiConfigDir,
-    });
-    const projectScope = input.project
-      ? (() => {
-          const slug = input.project.name
-            .toLowerCase()
-            .replace(/[^a-z0-9._-]+/g, '-')
-            .replace(/^-+|-+$/g, '')
-            .slice(0, 64);
-          return slug ? `project:${slug}` : undefined;
-        })()
-      : undefined;
+    const skills = discoverDynamicSkills(skillDiscoveryOptions(this.contextOptions, input.project));
+    const projectScope = input.project ? projectMemoryScope(input.project) : undefined;
     let coreHandoffText: string | null = null;
     if (this.coreAdapter) {
       try {
@@ -3216,11 +3227,8 @@ export class SingleFlightTaskQueue {
       const target = (event.options.target ?? event.options.tag ?? '').trim();
 
       if (action === 'list') {
-        const skills = discoverDynamicSkills({
-          extraRoots: this.contextOptions?.extraSkillRoots,
-          dynamicSkillsDir: this.contextOptions?.dynamicSkillsDir,
-          geminiConfigDir: this.contextOptions?.geminiConfigDir,
-        });
+        const { project } = await this.resolveProjectForChannelAsync(event.channelId);
+        const skills = discoverDynamicSkills(skillDiscoveryOptions(this.contextOptions, project));
         const pendingCount = this.store.listProposals({ status: 'pending', kind: 'skill_candidate', limit: 200 }).length;
         let pendingSuffix = '';
         if (pendingCount > 0) {
@@ -3248,13 +3256,17 @@ export class SingleFlightTaskQueue {
         const summary = [...bySource.entries()].map(([k, v]) => `${k}=${v}`).join(', ');
         const list = skills
           .slice(0, 40)
-          .map((s) => `- \`${s.slug}\`${s.pluginName ? ` *(\`${s.pluginName}\`)*` : ''}`)
+          .map((s) => `- \`${s.slug}\`${s.pluginName ? ` *(\`${s.pluginName}\`)*` : isProjectSkill(s) ? ` *(riêng ${project!.name})*` : ''}`)
           .join('\n');
         const more = skills.length > 40 ? `\n... (+${skills.length - 40} skill khác)` : '';
         return {
           content: redactSecrets(`**Dynamic Skills Hub** (${skills.length} skills — ${summary})\n${list}${more}${pendingSuffix}`),
           ephemeral: true,
         };
+      }
+
+      if (action === 'audit') {
+        return { content: await this.formatSkillAuditReport(), ephemeral: true };
       }
 
       if (action === 'propose') {
@@ -3292,7 +3304,9 @@ export class SingleFlightTaskQueue {
             };
           }
 
-          const destNote = staged.postedForumId ? ` tại forum <#${staged.postedForumId}>` : '';
+          const destNote = staged.postedChannelIds.length > 0
+            ? ` tại ${staged.postedChannelIds.map((id) => `<#${id}>`).join(', ')}`
+            : '';
           const parts = [
             `Đã tạo **${staged.stagedCount}** đề xuất skill${destNote} (không chặn task)${staged.stagedSlugs.length > 0 ? `: ${staged.stagedSlugs.join(', ')}` : ''}.`,
           ];
@@ -3457,13 +3471,14 @@ export class SingleFlightTaskQueue {
         if (!prop) {
           return { content: `Không tìm thấy đề xuất skill \`${target}\`.`, ephemeral: true };
         }
-        const outcome = action === 'approve'
-          ? await this.skillProposals.approveSkillProposal(prop, event.userId)
-          : action === 'partial'
-            ? await this.skillProposals.approvePartialSkillProposal(prop, event.userId)
-            : action === 'merge'
-              ? await this.skillProposals.mergeSkillProposalIntoProject(prop, event.userId, event.channelId)
-              : await this.skillProposals.rejectSkillProposal(prop, event.userId);
+        const outcome = action === 'approve' || action === 'partial'
+          ? await this.skillProposals.installSkillProposal(prop, event.userId, {
+              partial: action === 'partial',
+              shared: event.options.scope === 'shared',
+            })
+          : action === 'merge'
+            ? await this.skillProposals.mergeSkillProposalIntoProject(prop, event.userId, event.channelId)
+            : await this.skillProposals.rejectSkillProposal(prop, event.userId);
         if (!outcome.accepted) {
           return {
             content: redactSecrets(`Từ chối \`/skills action:${action}\`: ${outcome.reason ?? 'thao tác thất bại.'}`),
@@ -3489,7 +3504,7 @@ export class SingleFlightTaskQueue {
       }
 
       return {
-        content: `Hành động /skills "${action}" không hợp lệ. Hỗ trợ: list, propose, candidates, review, preview, approve, partial, merge, reject.`,
+        content: `Hành động /skills "${action}" không hợp lệ. Hỗ trợ: list, audit, propose, candidates, review, preview, approve, partial, merge, reject.`,
         ephemeral: true,
       };
     }
@@ -4889,7 +4904,7 @@ export class SingleFlightTaskQueue {
     const project = (thread
       ? this.store.getProject(thread.projectId)
       : (task.channelId ? this.store.getProjectByChannelId(task.channelId) : null))
-      ?? this.findProjectByWorkdir(task.workdir);
+      ?? findProjectByWorkdir(this.store, task.workdir);
     return buildTaskLock({
       threadId: task.threadId,
       workdir: task.workdir,
@@ -4969,7 +4984,7 @@ export class SingleFlightTaskQueue {
       const matchedByChannel = threadRecord
         ? this.store.getProject(threadRecord.projectId)
         : (task.channelId ? this.store.getProjectByChannelId(task.channelId) : null);
-      const projectRecord = matchedByChannel ?? this.findProjectByWorkdir(task.workdir);
+      const projectRecord = matchedByChannel ?? findProjectByWorkdir(this.store, task.workdir);
       const effectiveTier: ProjectDefaultTier = task.requestedTier ?? projectRecord?.defaultTier ?? 'medium';
       const effectiveHarness: ProjectHarness = task.harness ?? projectRecord?.defaultHarness ?? 'auto';
       const effectivePreferredModel = task.preferredModel
@@ -5041,7 +5056,7 @@ export class SingleFlightTaskQueue {
         other.peakConcurrency = Math.max(other.peakConcurrency, this.activeTasks.size);
       }
       const contextBlock = !effectiveConversationId
-        ? await this.buildAssistantContext({ task, project: projectRecord, tier: effectiveTier })
+        ? await this.buildAssistantContext({ task, project: resolveTaskProject(this.store, task), tier: effectiveTier })
         : undefined;
 
       const targetChannelId = task.threadId ?? task.channelId;
@@ -6696,14 +6711,19 @@ export class SingleFlightTaskQueue {
             notes.push('Core adapter chưa bật nên không lưu được bài học.');
           }
         } else {
+          const project = bundle.projectId ? this.store.getProject(bundle.projectId) : null;
           for (const lesson of bundle.lessonItems) {
             try {
-              await this.coreAdapter.recordLearning({
+              const saved = await this.coreAdapter.recordLearning({
                 title: lesson.title,
                 content: lesson.content,
                 tags: lesson.tags,
                 verified: lesson.verified,
+                ...(project ? { scope: projectMemoryScope(project) } : {}),
               });
+              if (project && saved.saved !== false && saved.entry?.id) {
+                this.store.setLessonProject(saved.entry.id, project.id);
+              }
               savedLessons += 1;
             } catch (err) {
               notes.push(`Lesson "${lesson.title}" lỗi: ${redactSecrets(err instanceof Error ? err.message : String(err))}`);
@@ -6841,11 +6861,14 @@ export class SingleFlightTaskQueue {
         event.messageId ?? prop.discordMessageId ?? undefined,
       );
     }
-    if (event.action === 'approve') {
-      return this.skillProposals.approveSkillProposal(prop, event.userId);
-    }
-    if (event.action === 'partial') {
-      return this.skillProposals.approvePartialSkillProposal(prop, event.userId);
+    if (
+      event.action === 'approve' || event.action === 'approve_shared'
+      || event.action === 'partial' || event.action === 'partial_shared'
+    ) {
+      return this.skillProposals.installSkillProposal(prop, event.userId, {
+        partial: event.action.startsWith('partial'),
+        shared: event.action.endsWith('_shared'),
+      });
     }
     if (event.action === 'merge') {
       return this.skillProposals.mergeSkillProposalIntoProject(prop, event.userId, event.channelId);

@@ -22,6 +22,7 @@ import type { PolicyGate } from '../policy/policy-gate.ts';
 import { redactSecrets } from '../policy/redact.ts';
 import type { AssistantStore } from '../store/sqlite-store.ts';
 import { TRUSTED_HEADER, wrapWorkerPrompt } from './prompt-envelope.ts';
+import { resolveRunOrigin } from './project-origin.ts';
 import { DefaultHandoffReviewer, type HandoffReviewer } from './reviewer.ts';
 
 export const MAX_LESSONS_PER_SESSION = 2;
@@ -42,6 +43,8 @@ export interface RecordSessionLessonsOptions {
   verifyStatus?: WorkerHandoff['verifyStatus'];
   hitlApproved?: boolean;
   projectScope?: string;
+  /** Project the run belongs to; saved with each lesson so skill proposals know their source. */
+  projectId?: string;
 }
 
 export interface OrchestratorOptions {
@@ -341,18 +344,12 @@ export class TheAssistantOrchestrator {
         | { newlySavedCount: number; verifiedSavedCount: number; recordedIds: string[] }
         | undefined;
       if (!input.deferLessonPersistence && this.coreAdapter && handoffLessons.length > 0) {
-        const stepCwd = input.task.cwd;
-        const inferredScope = stepCwd
-          ? (() => {
-              const base = stepCwd.replace(/[\\/]+$/, '').split(/[\\/]/).pop()?.toLowerCase() ?? '';
-              const slug = base.replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64);
-              return slug ? `project:${slug}` : undefined;
-            })()
-          : undefined;
         try {
+          const origin = resolveRunOrigin(this.store, run.id, input.task.cwd);
           const learningRes = await this.recordSessionLessons(run.id, handoffLessons, {
             verifyStatus: handoff.verifyStatus,
-            ...(inferredScope ? { projectScope: inferredScope } : {}),
+            ...(origin.scope ? { projectScope: origin.scope } : {}),
+            ...(origin.project ? { projectId: origin.project.id } : {}),
           });
           learningSummary = {
             newlySavedCount: learningRes.newlySavedCount,
@@ -582,10 +579,14 @@ export class TheAssistantOrchestrator {
       }
 
       const source = opts.hitlApproved ? 'the-assistant:hitl' : 'the-assistant';
-      const resolvedScope =
-        typeof (rawLesson as { scope?: unknown }).scope === 'string' && (rawLesson as { scope?: string }).scope!.trim()
+      const claimedScope =
+        typeof (rawLesson as { scope?: unknown }).scope === 'string'
           ? (rawLesson as { scope?: string }).scope!.trim()
-          : (opts.projectScope?.trim() || undefined);
+          : '';
+      // A worker may mark a lesson global, but cannot assign it to another project.
+      const resolvedScope = claimedScope.toLowerCase() === 'global'
+        ? 'global'
+        : (opts.projectScope?.trim() || undefined);
       try {
         const res = await this.coreAdapter.recordLearning({
           title: validated.title,
@@ -631,6 +632,7 @@ export class TheAssistantOrchestrator {
           }
           if (typeof res.entry?.id === 'string' && res.entry.id.trim()) {
             recordedIds.push(res.entry.id.trim());
+            if (opts.projectId) this.store.setLessonProject(res.entry.id, opts.projectId);
           }
           remainingBudget -= 1;
           this.logEvent(
@@ -689,9 +691,12 @@ export class TheAssistantOrchestrator {
         rawVerify === 'PASS' || rawVerify === 'FAIL' || rawVerify === 'SKIPPED' || rawVerify === 'UNKNOWN'
           ? rawVerify
           : undefined;
+      const origin = resolveRunOrigin(this.store, runId);
       return await this.recordSessionLessons(runId, lessons, {
         verifyStatus,
         hitlApproved: true,
+        ...(origin.scope ? { projectScope: origin.scope } : {}),
+        ...(origin.project ? { projectId: origin.project.id } : {}),
       });
     } catch (err) {
       const msg = redactSecrets(err instanceof Error ? err.message : String(err));

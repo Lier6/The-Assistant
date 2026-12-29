@@ -10,7 +10,6 @@ import {
   PersonalMemoryError,
   addPersonalMemoryEntry,
   formatAssistantContextBlock,
-  formatSkillsSection,
   loadPersonalMemory,
   patchPersonalMemoryEntry,
   removePersonalMemoryEntry,
@@ -150,31 +149,4 @@ test('normalizeHandoffObject separates personal memoryProposals from scoped code
   );
   assert.deepEqual(handoff.memoryProposals, ['User deploys Linux services on Sunday evenings.']);
   assert.equal(handoff.lessons?.[0]?.scope, 'project:demo-app');
-});
-
-test('Context block: skills only use the room other sections leave', () => {
-  const skills = Array.from({ length: 20 }, (_, i) => ({
-    slug: `skill-${i}`,
-    name: `skill-${i}`,
-    description: 'Long description '.repeat(6),
-    source: 'dynamic' as const,
-    filePath: `/s/skill-${i}/SKILL.md`,
-  }));
-  const block = formatAssistantContextBlock({
-    projectName: 'demo', mode: 'turbo', tier: 'high',
-    soul: 's'.repeat(3500), userProfile: 'u'.repeat(1400), personalMemory: 'm'.repeat(2250),
-    skills, coreHandoffText: `${'h'.repeat(1788)}END_OF_CORE`,
-  });
-  assert.ok(block.length <= 9600, `${block.length}`);
-  assert.ok(block.endsWith('END_OF_CORE'), 'core lessons are not cut');
-  assert.match(block, /### Available Skills Hub.*\n- skill-0/, 'the skill list is still there');
-
-  assert.match(formatSkillsSection(skills, 2800), /- skill-0: Long description/);
-  const compact = formatSkillsSection(skills, 900);
-  assert.ok(compact.length <= 900);
-  assert.ok(!compact.includes('Long description'), 'descriptions go before skills');
-  assert.ok(compact.includes('- skill-19 ') && !compact.includes('more skills'), 'every skill still listed');
-  assert.match(formatSkillsSection(skills, 200), /\+\d+ more skills/);
-  assert.equal(formatSkillsSection(skills, 50), '### Available Skills Hub: 20 via /skills\n- skill-0');
-  assert.equal(formatSkillsSection(skills, 20), '');
 });

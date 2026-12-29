@@ -205,6 +205,8 @@ export interface CoreSkillCandidate {
   tags: string[];
   description: string;
   lang?: 'vi' | 'en';
+  /** `project:<slug>` when every source lesson has that scope; absent for global or mixed lessons. */
+  scope?: string;
   status: CoreSkillCandidateStatus;
   fingerprint: string;
   sourceLessonIds: string[];
