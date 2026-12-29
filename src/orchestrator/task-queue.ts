@@ -125,7 +125,7 @@ import {
 import type { DaemonAssistantOptions } from './daemon.ts';
 import type { TaskExecutionEngine, StepUsageInfo } from './execution-engine.ts';
 import type { SessionLearningResult } from './orchestrator.ts';
-import type { RadarSchedulerConfig } from './radar-scheduler.ts';
+import { DEFAULT_RADAR_INTERVAL_HOURS, type RadarSchedulerConfig } from './radar-scheduler.ts';
 import type { WorktreeManager, WorktreeSummary } from './worktree-manager.ts';
 import {
   parseNaturalLanguageIntent,
@@ -4336,7 +4336,7 @@ export class SingleFlightTaskQueue {
           return {
             content: [
               `📡 **Hot-Repo Radar**`,
-              `• Trạng thái: ${cfg?.enabled ? 'BẬT' : 'TẮT'} (chu kỳ: ${cfg?.intervalHours ?? 168}h, tối đa: ${cfg?.maxItems ?? 5} repo/lượt)`,
+              `• Trạng thái: ${cfg?.enabled ? 'BẬT' : 'TẮT'} (chu kỳ: ${cfg?.intervalHours ?? DEFAULT_RADAR_INTERVAL_HOURS}h, tối đa: ${cfg?.maxItems ?? 5} repo/lượt)`,
               `• Lần quét chung gần nhất (thủ công): ${lastScanMs > 0 ? new Date(lastScanMs).toISOString() : 'chưa có'}`,
               `• Project đang bật (mặc định tắt): ${projectLines.length}`,
               ...projectLines.slice(0, 15),
@@ -6850,7 +6850,7 @@ export class SingleFlightTaskQueue {
       throw new Error('Project has no approved radar profile.');
     }
     const nowMs = opts.nowMs ?? this.nowFn();
-    const intervalMs = this.radarOptions?.intervalMs ?? 168 * 3_600_000;
+    const intervalMs = this.radarOptions?.intervalMs ?? DEFAULT_RADAR_INTERVAL_HOURS * 3_600_000;
     // Re-read before writing: the owner may disable the project or approve a new profile during a scan.
     const schedule = (delayMs: number, rejected: readonly string[] = []) => {
       if (opts.dryRun) return;

@@ -1,7 +1,7 @@
 import { redactSecrets } from '../policy/redact.ts';
 import type { AssistantStore } from '../store/sqlite-store.ts';
 
-export const DEFAULT_RADAR_INTERVAL_HOURS = 168; // 7 days
+export const DEFAULT_RADAR_INTERVAL_HOURS = 72; // 3 days
 export const DEFAULT_RADAR_CHECK_INTERVAL_SEC = 3600; // 1 hour
 export const DEFAULT_RADAR_FORUM_NAME = 'radar';
 export const DEFAULT_RADAR_MAX_ITEMS = 5;
@@ -74,7 +74,7 @@ function parseOptionalSnowflake(raw: string | undefined, key: string): string | 
 export function parseRadarSchedulerConfig(
   env: Record<string, string | undefined>,
 ): RadarSchedulerConfig {
-  const enabled = parseBoolEnv(env.THE_ASSISTANT_RADAR_ENABLED, false, 'THE_ASSISTANT_RADAR_ENABLED');
+  const enabled = parseBoolEnv(env.THE_ASSISTANT_RADAR_ENABLED, true, 'THE_ASSISTANT_RADAR_ENABLED');
   const intervalHours = parseBoundedIntEnv(
     env.THE_ASSISTANT_RADAR_INTERVAL_HOURS,
     DEFAULT_RADAR_INTERVAL_HOURS,

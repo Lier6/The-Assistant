@@ -189,10 +189,11 @@ function makeMockCoreRunner(handlers: {
   };
 }
 
-test('Stage 3 Radar: parseRadarSchedulerConfig defaults to opt-in disabled and validates bounds fail-closed', () => {
+test('Stage 3 Radar: parseRadarSchedulerConfig defaults to on every 72h, can be turned off, and validates bounds fail-closed', () => {
   const def = parseRadarSchedulerConfig({});
-  assert.equal(def.enabled, false);
-  assert.equal(def.intervalHours, 168);
+  assert.equal(def.enabled, true);
+  assert.equal(def.intervalHours, 72);
+  assert.equal(parseRadarSchedulerConfig({ THE_ASSISTANT_RADAR_ENABLED: 'false' }).enabled, false);
   assert.equal(def.checkIntervalSec, 3600);
   assert.equal(def.forumName, 'radar');
   assert.equal(def.maxItems, 5);
@@ -743,8 +744,8 @@ test('Stage 3 Radar: CLI check-env parses radar defaults and rejects invalid val
   assert.equal(okRes.status, 0, okRes.stdout + okRes.stderr);
   const parsed = JSON.parse(okRes.stdout) as { ok: boolean; radar: { enabled: boolean; intervalHours: number; forumName: string } };
   assert.equal(parsed.ok, true);
-  assert.equal(parsed.radar.enabled, false);
-  assert.equal(parsed.radar.intervalHours, 168);
+  assert.equal(parsed.radar.enabled, true);
+  assert.equal(parsed.radar.intervalHours, 72);
   assert.equal(parsed.radar.forumName, 'radar');
 
   const badRes = spawnSync(process.execPath, [path.join(PROJECT_ROOT, 'bin', 'the-assistant.ts'), 'check-env', '--json'], {

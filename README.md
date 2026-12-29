@@ -79,7 +79,7 @@ sudo bash ~/apps/the-assistant/deploy/install-linux.sh
 | `/learn [focus]` | pull helpful personal notes, habits, and technical lessons from the thread into an approval card before saving. |
 | `/memory <view\|add\|edit\|find\|profile\|maintain>` | manage personal `MEMORY.md`, search past chats (`find`), edit `USER.md` (`profile`), or tidy **the Core** lessons (`maintain`). |
 | `/skills <list\|candidates\|propose\|review\|preview\|decide>` | review and approve reusable AI skill guides. |
-| `/radar <profile\|enable\|disable\|status\|scan\|list\|reset\|cleanup>` | find useful open-source repositories per project, read-only (optional, [see below](#radar-per-project)). |
+| `/radar <profile\|enable\|disable\|status\|scan\|list\|reset\|cleanup>` | find useful open-source repositories per project, read-only ([see below](#radar-per-project)). |
 
 **Monitoring**
 
@@ -198,7 +198,7 @@ Copy `the-core/config/routing.preset.agy-claude.example.json` to `the-core/confi
 
 ## Radar per Project
 
-Radar looks for repositories that may help each bound project. It is **off** by default.
+Radar looks for repositories that may help each bound project. The schedule is **on** by default (every 3 days), but a project is only scanned after you approve its profile.
 
 1. In the project channel, run `/radar profile`. The bot reads `README.md` and `package.json` locally and proposes topics (with the README section behind each), keywords, languages and things to avoid.
 2. Press **Duyệt và bật** (Approve and enable), **Chỉ duyệt** (Approve only) or **Bỏ** (Discard). Nothing is scanned before approval.
@@ -207,7 +207,7 @@ Radar looks for repositories that may help each bound project. It is **off** by 
 - **Privacy:** only approved topics (up to 3) are sent to GitHub. Terms that equal or contain a project, package or folder name are blocked (names under 4 characters: blocked when they are a whole segment, like `k7q` in `k7q-server`). Proposals come from a list of common technologies plus the `keywords` in `package.json`, so read them before approving.
 - **Limits:** each scan searches up to 3 topics (up to 2 more pages each when page one has too few new repos), reads 5 READMEs and posts 2 cards. Repos that already have a card (even a rejected one) are skipped; repos that do not fit the project are skipped for 30 days or until you approve a new profile. If nothing fits, nothing is posted.
 - **Cards:** posted in the project's forum (or in the channel itself if it is not a forum), with what the repo may help, its license and last update. Chat in a card thread is always read-only.
-- **Schedule:** set `THE_ASSISTANT_RADAR_ENABLED=true` to scan automatically. Each tick scans one due project, every `THE_ASSISTANT_RADAR_INTERVAL_HOURS` (default 168). Failures retry after 24 hours.
+- **Schedule:** each approved and enabled project is scanned every `THE_ASSISTANT_RADAR_INTERVAL_HOURS` (default 72), one due project per tick. Set `THE_ASSISTANT_RADAR_ENABLED=false` to stop scheduled scans. Failures retry after 24 hours.
 - `/radar scan` outside a project channel, or with `topic`, still runs a shared scan from `radar.*.json` and posts to the `radar` forum. The automatic shared schedule is gone.
 
 ---
