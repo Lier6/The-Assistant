@@ -1024,6 +1024,8 @@ export interface ThreadTurnRecord {
   conversationId: string | null;
   lastError: string | null;
   reply: string | null;
+  /** Where the turn's diff is and what auto-review said about it, posted after the reply. */
+  review?: string | null;
 }
 
 export class AssistantStore {
@@ -1172,6 +1174,7 @@ export class AssistantStore {
       'requested_tier',
       'preferred_model',
       'split_strategy',
+      'review',
     ] as const;
     for (const columnName of requiredNullableColumns) {
       if (!existing.has(columnName)) {
@@ -1668,6 +1671,13 @@ export class AssistantStore {
     return rows.map(mapTask);
   }
 
+  /** Keeps a review posted after the run, so later turns of the thread can refer to it. */
+  appendTaskReview(runId: string, text: string): void {
+    this.db
+      .prepare("UPDATE task_queue SET review = CASE WHEN review IS NULL THEN ? ELSE review || char(10) || ? END WHERE run_id = ?")
+      .run(text, text, runId);
+  }
+
   /** Finished turns of a thread, newest first, with the reply from each run's last handoff. */
   listThreadTurns(
     threadId: string,
@@ -1689,7 +1699,7 @@ export class AssistantStore {
     params.push(limit);
     const rows = this.db
       .prepare(
-        `SELECT t.prompt, t.status, t.conversation_id, t.last_error,
+        `SELECT t.prompt, t.status, t.conversation_id, t.last_error, t.review,
            (SELECT h.payload_json FROM handoffs h WHERE h.run_id = t.run_id ORDER BY h.step_index DESC LIMIT 1) AS payload_json
          FROM task_queue t
          WHERE ${clauses.join(' AND ')}
@@ -1700,6 +1710,7 @@ export class AssistantStore {
         status: string;
         conversation_id: string | null;
         last_error: string | null;
+        review: string | null;
         payload_json: string | null;
       }>;
     return rows.map((row) => {
@@ -1717,6 +1728,7 @@ export class AssistantStore {
         conversationId: row.conversation_id,
         lastError: row.last_error,
         reply,
+        review: row.review,
       };
     });
   }

@@ -31,7 +31,7 @@ import type {
 } from '../store/sqlite-store.ts';
 import type { TheAssistantOrchestrator, StepOutcome } from './orchestrator.ts';
 import type { PreparedWorktree, WorktreeManager, WorktreeSummary } from './worktree-manager.ts';
-import { buildThreadHistory, THREAD_HISTORY_NOTE } from './thread-history.ts';
+import { buildThreadHistory, threadHistoryNote } from './thread-history.ts';
 
 export type TaskTier = 'auto' | 'fast' | 'low' | 'medium' | 'high';
 export type ConcreteTaskTier = 'fast' | 'low' | 'medium' | 'high';
@@ -1330,7 +1330,7 @@ export class TaskExecutionEngine {
       const stepPrompt = overrides?.prompt ?? prompt;
       return {
         runId: runId!,
-        prompt: history ? `${stepPrompt}\n\n${THREAD_HISTORY_NOTE}` : stepPrompt,
+        prompt: history ? `${stepPrompt}\n\n${threadHistoryNote(history)}` : stepPrompt,
         ...(history ? { untrustedInputs: [history] } : {}),
         cwd: effectiveCwd,
         ...(preparedWorktree ? { worktreeBranch: preparedWorktree.branch } : {}),

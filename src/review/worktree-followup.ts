@@ -122,6 +122,7 @@ export function createWorktreeFollowup(deps: ReviewDeps & { linkFor?: (worktreeI
     const wt = deps.store.getWorktree(input.worktreeId);
     if (!wt) return;
     if (deps.linkFor) await deps.send(input.channelId, `🔎 Review diff: <${deps.linkFor(wt.id)}>`);
+    deps.store.appendTaskReview(input.runId, `Diff: \`git diff ${wt.baseSha}\` in ${wt.worktreePath} (branch ${wt.branchName})`);
     if (!deps.autoReview) return;
     const { diff } = await readWorktreeDiff(wt);
     await reviewDiffs(deps, { ...input, reviewId: `${input.runId}-review`, cwd: wt.worktreePath, diffs: [{ source: wt.branchName, diff }] });
@@ -179,6 +180,7 @@ export function createRepoFollowup(deps: ReviewDeps & {
         }
       }
       if (changes.length === 0) return;
+      deps.store.appendTaskReview(input.runId, `Diff: changes of this turn in ${changes.map((c) => c.repo).join(', ')}`);
       if (deps.linkFor) {
         const links = changes.map((c) => `🔎 Review diff \`${c.name}\`: <${deps.linkFor!(c)}>`);
         await deps.send(input.channelId, links.join('\n').slice(0, 1900));
@@ -282,6 +284,8 @@ async function reviewDiffs(
     ? ` *(${result.adapter} — tự chuyển sau khi ${failedQuotaDrivers.join(', ')} hết quota)*`
     : ` *(${result.adapter})*`;
   const note = cut.length > 0 ? `\n⚠️ Diff dài, mới soát phần đầu của: ${cut.join(', ')}.` : '';
+  // Before sending: a Discord error must not hide the findings from the next turn.
+  deps.store.appendTaskReview(input.runId, `Auto-review (${result.adapter}):${note}\n${review.slice(0, MAX_REVIEW_REPLY_CHARS)}`);
   const text = `🧐 **Auto-review**${via}${note}\n${review.slice(0, MAX_REVIEW_REPLY_CHARS)}`;
   for (const part of splitDiscordMarkdown(text)) await deps.send(input.channelId, part);
 }

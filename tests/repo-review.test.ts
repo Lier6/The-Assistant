@@ -8,7 +8,10 @@ import test from 'node:test';
 import { AgyCliAdapter } from '../src/adapters/agy-cli-adapter.ts';
 import { AdapterRegistry } from '../src/adapters/registry.ts';
 import type { WorkerTaskInput } from '../src/adapters/types.ts';
+import { TaskExecutionEngine } from '../src/orchestrator/execution-engine.ts';
+import { TheAssistantOrchestrator } from '../src/orchestrator/orchestrator.ts';
 import { SingleFlightTaskQueue } from '../src/orchestrator/task-queue.ts';
+import { PolicyGate } from '../src/policy/policy-gate.ts';
 import { loadWorkdirPolicy } from '../src/policy/workdir.ts';
 import { findRepos, readRepoChange, snapshotRepos } from '../src/review/repo-changes.ts';
 import { ReviewServer } from '../src/review/review-server.ts';
@@ -282,6 +285,71 @@ test('commits of a task running alongside are left to that task', async () => {
     assert.match(reviewed[0]!, /\+from mine/);
     assert.match(reviewed[0]!, /\+continued/);
     assert.doesNotMatch(reviewed[0]!, /from parallel/);
+  } finally {
+    store.close();
+    ws.cleanup();
+  }
+});
+
+test('"Fix" in the same thread reaches the resumed session with the review of the turn before', async () => {
+  const ws = makeWorkspace();
+  const store = new AssistantStore({ dbPath: ':memory:' });
+  const policy = loadWorkdirPolicy({ THE_ASSISTANT_WORKDIR: ws.root });
+  const worked: WorkerTaskInput[] = [];
+  const agy = {
+    name: 'agy-cli',
+    async execute(task: WorkerTaskInput) {
+      worked.push(task);
+      if (worked.length === 1) ws.one.write('a.txt', 'changed\n');
+      return { ...reply('done'), adapter: 'agy-cli', conversationId: 'conv-1' };
+    },
+  };
+  const reviewer = { name: 'claude-code-cli', execute: async () => reply('VERDICT: PASS\n- a.txt loses its first line') };
+  const queue = new SingleFlightTaskQueue({
+    store,
+    engine: new TaskExecutionEngine({
+      store,
+      orchestrator: new TheAssistantOrchestrator({
+        store,
+        policyGate: new PolicyGate({ maxConsecutiveErrors: 2 }),
+        hitlNotifier: { sendHandoffCard: async () => ({ channelId: 'c', messageId: 'h' }) },
+      }),
+      adapterRegistry: new AdapterRegistry({ adapters: { agy } }),
+      workdirPolicy: policy,
+      agyCliBin: 'agy',
+      skipBinaryExistsCheck: true,
+    }),
+    workdirPolicy: policy,
+    notifier: { sendMessageToChannel: async () => ({ messageId: 'm' }) } as never,
+    repoFollowup: createRepoFollowup({
+      store,
+      adapterRegistry: new AdapterRegistry({ adapters: { agy, 'claude-cli': reviewer } }),
+      autoReview: true,
+      roots: policy.allowedRoots,
+      send: async () => { throw new Error('Discord is down'); },
+    }),
+  });
+  try {
+    const project = store.upsertProject({ name: 'P', workdir: ws.root, discordChannelId: 'c' });
+    store.upsertThread({ threadId: 't', projectId: project.id });
+    const enqueue = (prompt: string) => queue.enqueueFromCommand({
+      prompt, workdir: ws.root, mode: 'turbo', source: 'discord:thread', requestedBy: 'u', channelId: 'c', threadId: 't',
+    });
+    // Queued together: the second turn must still wait for the review of the first.
+    const ids = [enqueue('Edit a.txt').id, enqueue('Fix').id];
+    queue.start();
+    for (let i = 0; i < 400 && !ids.every((id) => ['completed', 'failed'].includes(store.getTask(id)!.status)); i += 1) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    await queue.stop();
+    assert.equal(worked.length, 2, store.getTask(ids[1]!)!.lastError ?? '');
+    const fix = worked[1]!;
+    assert.equal(fix.conversationId, 'conv-1');
+    const history = fix.untrustedInputs!.find((u) => u.label === 'thread_history')!.content;
+    assert.match(history, /a\.txt loses its first line/);
+    assert.ok(history.includes(ws.one.dir), 'says where the diff is');
+    assert.doesNotMatch(history, /User: Edit/, 'the session already has its own turn');
+    assert.match(fix.prompt, /newest review/);
   } finally {
     store.close();
     ws.cleanup();

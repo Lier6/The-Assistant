@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildThreadHistory } from '../src/orchestrator/thread-history.ts';
+import { buildThreadHistory, threadHistoryNote } from '../src/orchestrator/thread-history.ts';
 import type { AssistantStore, ThreadTurnRecord } from '../src/store/sqlite-store.ts';
 
 const turn = (prompt: string, conversationId: string, status = 'completed'): ThreadTurnRecord => ({
@@ -37,4 +37,36 @@ test('buildThreadHistory keeps the reply of a failed turn when there is one', ()
     }) as unknown as AssistantStore;
   assert.match(buildThreadHistory(failed('the work'), 't1', undefined, undefined)!.content, /turn failed: quota\)\nthe work$/);
   assert.match(buildThreadHistory(failed(null), 't1', undefined, undefined)!.content, /turn failed: quota\)$/);
+});
+
+test('buildThreadHistory shows a resumed session the review posted after its own last turn', () => {
+  const review = 'Auto-review (claude-code-cli):\nVERDICT: PASS\n- check.py crashes on a missing file';
+  const reviewed = (compactSummary: string | null) =>
+    ({
+      getThread: () => ({ compactSummary, compactedAt: null }),
+      listThreadTurns: () => [
+        { ...turn('second', 'claude-1'), review },
+        { ...turn('first', 'claude-1'), review: `Auto-review (old):\n${'x'.repeat(3000)}` },
+      ],
+    }) as unknown as AssistantStore;
+
+  const resumed = buildThreadHistory(reviewed(null), 't1', undefined, 'claude-1')!;
+  assert.match(resumed.content, /check\.py crashes/);
+  assert.doesNotMatch(resumed.content, /User: |Auto-review \(old\)/);
+  assert.match(threadHistoryNote(resumed), /newest review/);
+  assert.doesNotMatch(threadHistoryNote(buildThreadHistory(store, 't1', undefined, undefined)!), /newest review/);
+
+  const fresh = buildThreadHistory(reviewed(null), 't1', undefined, undefined)!.content;
+  assert.match(fresh, /User: second\nAssistant: re second\nReview posted after this turn:\nAuto-review \(claude/);
+  assert.ok(fresh.length < 1500, 'older reviews are shortened');
+});
+
+test('buildThreadHistory shortens a long review instead of dropping its turn', () => {
+  const long = {
+    getThread: () => ({ compactSummary: 'c'.repeat(3000), compactedAt: null }),
+    listThreadTurns: () => [{ ...turn('p'.repeat(600), 'agy-1'), reply: 'r'.repeat(1500), review: `Auto-review (x):\n${'v'.repeat(6000)}` }],
+  } as unknown as AssistantStore;
+  const { content } = buildThreadHistory(long, 't1', undefined, undefined)!;
+  assert.match(content, /p{600}[^]*r{1500}[^]*Auto-review \(x\)/);
+  assert.ok(content.length <= 8100);
 });
