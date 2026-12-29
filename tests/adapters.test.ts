@@ -9,8 +9,6 @@ import {
   AdapterError,
   AdapterRegistry,
   AgyCliAdapter,
-  ClaudeCodeCliAdapter,
-  CodexCliAdapter,
   CoreCliAdapter,
   buildAgyPlanHeadlessSettingsJson,
   buildSanitizedAgyEnv,
@@ -200,22 +198,6 @@ test('AgyCliAdapter supports acp JSON-RPC mode and fails closed on JSON-RPC erro
   await assert.rejects(
     () => errorAdapter.execute({ runId: 'run_acp_err', prompt: 'x' }),
     (err: unknown) => err instanceof AdapterError && err.code === 'CLI_FAILED',
-  );
-});
-
-test('Future CLI stubs fail closed with NOT_IMPLEMENTED', async () => {
-  const claude = new ClaudeCodeCliAdapter();
-  const codex = new CodexCliAdapter();
-  assert.equal(claude.status, 'stub');
-  assert.equal(codex.status, 'stub');
-
-  await assert.rejects(
-    () => claude.execute({ runId: 'r1', prompt: 'p' }),
-    (err: unknown) => err instanceof AdapterError && err.code === 'NOT_IMPLEMENTED',
-  );
-  await assert.rejects(
-    () => codex.execute({ runId: 'r2', prompt: 'p' }),
-    (err: unknown) => err instanceof AdapterError && err.code === 'NOT_IMPLEMENTED',
   );
 });
 
@@ -565,79 +547,49 @@ test('config templates declare AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true and AGY_CLI
   assert.match(systemdUnit, /^Environment=AGY_CLI_DISABLE_AUTO_UPDATE=true\r?$/m);
 });
 
-test('AgyCliAdapter parses agy v1.6.1 result.response valid WorkerHandoff JSON', async () => {
-  const handoffJson = JSON.stringify({
-    status: 'ok',
-    summary: 'Platform check complete (read-only)',
-    touchedFiles: [],
-    commands: [],
-    actions: [],
-    verifyStatus: 'PASS',
-    done: true,
-  });
-  const ndjson = [
-    JSON.stringify({ event: 'init', conversation_id: 'conv_1' }),
-    JSON.stringify({
-      event: 'result',
-      result: {
-        conversation_id: 'conv_1',
-        status: 'SUCCESS',
-        response: handoffJson,
-        duration_seconds: 2.1,
-        num_turns: 1,
-        usage: { input_tokens: 100, output_tokens: 50, total_tokens: 150 },
-      },
-    }),
-  ].join('\n');
+test('AgyCliAdapter parses agy v1.6.1 result.response as bare or single-fenced WorkerHandoff JSON', async () => {
+  const cases = [
+    { label: 'bare', summary: 'Platform check complete (read-only)', wrap: (json: string) => json },
+    { label: 'fenced', summary: 'Fenced handoff parsed cleanly', wrap: (json: string) => ['```json', json, '```'].join('\n') },
+  ];
 
-  const adapter = new AgyCliAdapter({
-    protocol: 'stream-json',
-    preflightUsage: false,
-    runner: mockRunner(() => ({ exitCode: 0, stdout: ndjson, stderr: '' })).runner,
-  });
-  const res = await adapter.execute({ runId: 'run_v161_ok', prompt: 'onlyread check platform' });
-
-  assert.equal(res.handoff.status, 'ok');
-  assert.equal(res.handoff.summary, 'Platform check complete (read-only)');
-  assert.equal(res.handoff.verifyStatus, 'PASS');
-  assert.equal(res.handoff.done, true);
-});
-
-test('AgyCliAdapter strips a single outermost markdown fence from agy v1.6.1 result.response', async () => {
-  const fenced = [
-    '```json',
-    JSON.stringify({
+  for (const { label, summary, wrap } of cases) {
+    const handoffJson = JSON.stringify({
       status: 'ok',
-      summary: 'Fenced handoff parsed cleanly',
+      summary,
       touchedFiles: [],
       commands: [],
       actions: [],
       verifyStatus: 'PASS',
       done: true,
-    }),
-    '```',
-  ].join('\n');
-  const ndjson = JSON.stringify({
-    event: 'result',
-    result: {
-      conversation_id: 'conv_2',
-      status: 'SUCCESS',
-      response: fenced,
-      duration_seconds: 1.5,
-      num_turns: 1,
-    },
-  });
+    });
+    const ndjson = [
+      JSON.stringify({ event: 'init', conversation_id: 'conv_1' }),
+      JSON.stringify({
+        event: 'result',
+        result: {
+          conversation_id: 'conv_1',
+          status: 'SUCCESS',
+          response: wrap(handoffJson),
+          duration_seconds: 2.1,
+          num_turns: 1,
+          usage: { input_tokens: 100, output_tokens: 50, total_tokens: 150 },
+        },
+      }),
+    ].join('\n');
 
-  const adapter = new AgyCliAdapter({
-    protocol: 'stream-json',
-    preflightUsage: false,
-    runner: mockRunner(() => ({ exitCode: 0, stdout: ndjson, stderr: '' })).runner,
-  });
-  const res = await adapter.execute({ runId: 'run_v161_fenced', prompt: 'onlyread check platform' });
+    const adapter = new AgyCliAdapter({
+      protocol: 'stream-json',
+      preflightUsage: false,
+      runner: mockRunner(() => ({ exitCode: 0, stdout: ndjson, stderr: '' })).runner,
+    });
+    const res = await adapter.execute({ runId: `run_v161_${label}`, prompt: 'onlyread check platform' });
 
-  assert.equal(res.handoff.status, 'ok');
-  assert.equal(res.handoff.summary, 'Fenced handoff parsed cleanly');
-  assert.equal(res.handoff.verifyStatus, 'PASS');
+    assert.equal(res.handoff.status, 'ok', label);
+    assert.equal(res.handoff.summary, summary, label);
+    assert.equal(res.handoff.verifyStatus, 'PASS', label);
+    assert.equal(res.handoff.done, true, label);
+  }
 });
 
 test('AgyCliAdapter fails closed when agy v1.6.1 result.response is plain text', async () => {

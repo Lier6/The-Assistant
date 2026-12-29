@@ -363,6 +363,8 @@ test('AdapterRegistry resolves agy, stub fail-closed claude/codex, and rejects u
   assert.ok(registry.resolve('agy-cli') instanceof AgyCliAdapter);
   assert.ok(registry.resolve('claude-cli') instanceof ClaudeCodeCliAdapter);
   assert.ok(registry.resolve('codex-cli') instanceof CodexCliAdapter);
+  assert.equal(registry.resolve('claude-cli').status, 'stub');
+  assert.equal(registry.resolve('codex-cli').status, 'stub');
 
   await assert.rejects(
     () => registry.resolve('claude-cli').execute({ runId: 'r1', prompt: 'hi' }),
@@ -449,40 +451,46 @@ test('AssistantStore enables busy_timeout + WAL, manages group_cooldowns, and Co
       const exclIdx = args.indexOf('--exclude-groups');
       assert.ok(exclIdx !== -1);
       assert.equal(args[exclIdx + 1], 'heavy-high,heavy-medium');
-
-      // Real offline 3-layer integration test against the-core CLI if present
-      const siblingCoreEntry = path.resolve(
-        import.meta.dirname,
-        '..',
-        '..',
-        'the-core',
-        'bin',
-        'the-core.ts',
-      );
-      if (fs.existsSync(siblingCoreEntry)) {
-        const realCore = new CoreCliAdapter({
-          coreEntryPath: siblingCoreEntry,
-          coreRootDir: path.dirname(path.dirname(siblingCoreEntry)),
-          cooldownStore: customStore,
-        });
-        const realRoute = (await realCore.route('high', {
-          excludeGroups: ['heavy-medium'],
-          nowMs: t0 + 40_000,
-        })) as {
-          ok: boolean;
-          effectiveTier: string;
-          groupId: string;
-          excludedGroups: string[];
-        };
-        assert.equal(realRoute.ok, true);
-        assert.equal(realRoute.effectiveTier, 'medium');
-        assert.equal(realRoute.groupId, 'light-low');
-        assert.deepEqual(realRoute.excludedGroups, ['heavy-high', 'heavy-medium']);
-      }
     } finally {
       customStore.close();
     }
   } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('CoreCliAdapter.route honours cooldown groups against the real the-core CLI', async (t) => {
+  const siblingCoreEntry = path.resolve(import.meta.dirname, '..', '..', 'the-core', 'bin', 'the-core.ts');
+  if (!fs.existsSync(siblingCoreEntry)) {
+    t.skip('Sibling the-core repo not present.');
+    return;
+  }
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ca-real-core-'));
+  const store = new AssistantStore({ dbPath: path.join(tempDir, 'state.sqlite') });
+  try {
+    const t0 = 1_760_000_000_000;
+    store.setCooldown({
+      groupId: 'heavy-high',
+      provider: 'agy-cli',
+      reason: 'quota_exhausted',
+      cooldownUntilMs: t0 + 180_000,
+      nowMs: t0,
+    });
+    const realCore = new CoreCliAdapter({
+      coreEntryPath: siblingCoreEntry,
+      coreRootDir: path.dirname(path.dirname(siblingCoreEntry)),
+      cooldownStore: store,
+    });
+    const realRoute = (await realCore.route('high', {
+      excludeGroups: ['heavy-medium'],
+      nowMs: t0 + 40_000,
+    })) as { ok: boolean; effectiveTier: string; groupId: string; excludedGroups: string[] };
+    assert.equal(realRoute.ok, true);
+    assert.equal(realRoute.effectiveTier, 'medium');
+    assert.equal(realRoute.groupId, 'light-low');
+    assert.deepEqual(realRoute.excludedGroups, ['heavy-high', 'heavy-medium']);
+  } finally {
+    store.close();
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
 });

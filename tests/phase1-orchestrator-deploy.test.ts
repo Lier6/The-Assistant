@@ -220,10 +220,7 @@ test('Orchestrator enforces hard cap of 2 lessons recorded per session via CoreC
   }
 });
 
-test('deploy/windows/register-task.ps1 passes PowerShell AST validation with -LogonType Password/S4U and Get-Credential', () => {
-  if (process.platform !== 'win32') {
-    return;
-  }
+test('deploy/windows/register-task.ps1 passes PowerShell AST validation with -LogonType Password/S4U and Get-Credential', { skip: process.platform !== 'win32' && 'needs Windows PowerShell' }, () => {
   const scriptPath = path.resolve(import.meta.dirname, '..', 'deploy', 'windows', 'register-task.ps1');
   const psCommand = [
     '$tokens = $null; $errors = $null;',

@@ -232,7 +232,7 @@ Radar tìm repo theo từng project đã gắn kênh, lịch tự quét mặc đ
 - **Repo đi kèm:** **the Core** (`bin/the-core.ts`), giao tiếp hoàn toàn qua CLI `--json`.
 - **Lưu ý `.env`:** `bin/the-assistant.ts` không tự nạp `.env`; khi chạy tay hãy truyền `node --env-file=/duong/dan/the-assistant.env bin/the-assistant.ts ...`, còn khi chạy systemd thì dùng `EnvironmentFile=` trong `deploy/systemd/the-assistant.service`.
 - **Lịch sử thread & Claude:** khi được phép sửa, route Opus lập kế hoạch rồi giao Sonnet/Haiku thi công (trừ khi ghim `strict`/`split:single`). Lượt mới trong thread kèm tối đa 8 lượt gần nhất / 8000 ký tự dưới dạng dữ liệu không tin cậy.
-- **Kiểm thử:** `npm test` (`node:test`).
+- **Kiểm thử:** `npm test` chạy toàn bộ (`node:test`). Khi đang sửa một mảng, chạy nhanh `npm run test:radar`, `test:discord` hoặc `test:policy`; trước khi commit vẫn chạy `npm test`.
 
 <details>
 <summary><b>Module (`src/`)</b></summary>

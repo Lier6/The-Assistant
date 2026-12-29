@@ -232,7 +232,7 @@ Radar looks for repositories that may help each bound project. The schedule is *
 - **Companion repo:** **the Core** (`bin/the-core.ts`), invoked strictly via CLI `--json`.
 - **Note on `.env`:** `bin/the-assistant.ts` does not auto-load `.env` files. Pass `node --env-file=/path/to/the-assistant.env bin/the-assistant.ts ...` when running manually, or let `deploy/systemd/the-assistant.service` load it via `EnvironmentFile=`.
 - **Claude & thread history:** when edits are allowed, Opus plans first and delegates edits to Sonnet/Haiku (unless `strict` or `split:single` is pinned). Thread turns carry recent history (up to 8 turns / 8000 chars) as untrusted data across CLI switches.
-- **Verification:** `npm test` (native `node:test`).
+- **Verification:** `npm test` runs the whole suite (`node:test`). While working on one area, `npm run test:radar`, `test:discord` or `test:policy` run a quick subset; still run `npm test` before committing.
 
 <details>
 <summary><b>Modules (`src/`)</b></summary>

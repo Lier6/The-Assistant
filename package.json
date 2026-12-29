@@ -15,6 +15,9 @@
     "check:env": "node bin/the-assistant.ts check-env --json",
     "status": "node bin/the-assistant.ts status --json",
     "smoke:hitl": "node bin/the-assistant.ts smoke-hitl",
-    "test": "node --test tests/*.test.ts"
+    "test": "node --test tests/*.test.ts",
+    "test:radar": "node --test tests/*radar*.test.ts",
+    "test:discord": "node --test tests/*discord*.test.ts tests/slash-*.test.ts tests/c4-*.test.ts",
+    "test:policy": "node --test tests/policy-*.test.ts tests/*hitl*.test.ts tests/quota-*.test.ts tests/workdir-containment.test.ts"
   }
 }
