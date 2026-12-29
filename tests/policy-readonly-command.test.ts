@@ -61,3 +61,22 @@ test('read-only commands that touch secret files still raise a card', () => {
   assert.equal(decide('cat .env'), 'HITL_REQUIRED');
   assert.equal(decide('grep sudo certs/server.key'), 'HITL_REQUIRED');
 });
+
+test('git merge-base and merge-tree only read; real merges into main still raise a card', () => {
+  for (const command of [
+    'git log --oneline -n 15 main && echo "---MERGE-BASE---" && git merge-base main HEAD',
+    'git merge-base --is-ancestor HEAD main',
+    'git merge-tree --write-tree main HEAD',
+  ]) {
+    assert.equal(decide(command), 'AUTO_APPROVE', command);
+  }
+  for (const command of [
+    'git merge main',
+    'git merge --no-ff feature && git log main',
+    'git merge-base main HEAD && git merge main',
+    'git merge-base main HEAD; git push origin main',
+    'git merge-index git-merge-one-file -a main',
+  ]) {
+    assert.equal(decide(command), 'HITL_REQUIRED', command);
+  }
+});

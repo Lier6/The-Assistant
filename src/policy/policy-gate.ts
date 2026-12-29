@@ -59,7 +59,7 @@ const SENSITIVE_COMMAND_PATTERNS: readonly RegExp[] = [
 
 const DANGEROUS_GIT_PATTERNS: readonly RegExp[] = [
   /\bgit\s+push\b/i,
-  /\bgit\s+merge\b.*\b(main|master)\b/i,
+  /\bgit\s+merge(?!-(?:base|tree)\b)\b.*\b(main|master)\b/i,
   /\bgit\s+rebase\b.*\b(main|master)\b/i,
   /\bgit\s+reset\s+--hard\b/i,
   /\bgit\s+clean\s+-[a-z]*f/i,
@@ -251,7 +251,7 @@ export class PolicyGate {
 
     if (handoff.targetBranch && PROTECTED_BRANCHES.has(handoff.targetBranch.toLowerCase())) {
       const hasGitAction = actions.some((a) => a.kind === 'git')
-        || commands.some((c) => /\bgit\s+(merge|push|rebase|commit)\b/i.test(c))
+        || commands.some((c) => /\bgit\s+(merge(?!-(?:base|tree)\b)|push|rebase|commit)\b/i.test(c))
         || /\b(merge|push|rebase)\b/i.test(summary);
       if (hasGitAction) {
         addRule('GIT_DANGEROUS_OP', `Targets protected branch: ${handoff.targetBranch}`);
