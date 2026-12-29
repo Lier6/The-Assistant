@@ -19,6 +19,9 @@ import {
 } from '../policy/worktree.ts';
 import type { AssistantStore, WorktreeRecord } from '../store/sqlite-store.ts';
 
+/** A worktree must be unused this long before a full quota may reclaim it. */
+const RECLAIM_MIN_IDLE_MS = 3_600_000;
+
 export interface ValidatedGitRepo {
   repoWorkdir: string;
   repoTopLevel: string;
@@ -596,11 +599,14 @@ export class WorktreeManager {
     }
 
     // 2. Hard quota check against both DB and live worktrees under worktreeRoot.
-    const activeCount = await this.countLiveManagedWorktrees(worktreeRootReal, repo.repoTopLevel);
+    let activeCount = await this.countLiveManagedWorktrees(worktreeRootReal, repo.repoTopLevel);
+    if (activeCount >= this.policy.maxActiveWorktrees && !input.dryRun) {
+      activeCount = await this.reclaimFinishedWorktrees(worktreeRootReal, repo.repoTopLevel, activeCount);
+    }
     if (activeCount >= this.policy.maxActiveWorktrees) {
       throw new WorktreeError(
         'WORKTREE_QUOTA_EXCEEDED',
-        `Active worktree limit reached (${activeCount}/${this.policy.maxActiveWorktrees}). Run /worktree action:cleanup or remove unused worktrees first.`,
+        `Active worktree limit reached (${activeCount}/${this.policy.maxActiveWorktrees}). None could be freed automatically: each one is in use, was used in the last hour, or holds unsaved or unmerged work. Run /worktree action:list, merge or save what you need, then /worktree action:remove target:<id>.`,
       );
     }
 
@@ -1034,6 +1040,55 @@ export class WorktreeManager {
       worktreePath: resolvedRecordPath,
       branchDeleted,
     };
+  }
+
+  /**
+   * Free slots when the quota is full, oldest first, stopping as soon as one is available.
+   * Only touches worktrees with nothing to lose: idle, no uncommitted, untracked or ignored
+   * files, and every commit already in the base branch. Never forces a removal.
+   */
+  private async reclaimFinishedWorktrees(
+    worktreeRootReal: string,
+    repoTopLevel: string,
+    initialCount: number,
+  ): Promise<number> {
+    let activeCount = initialCount;
+    const candidates = this.store
+      .listWorktrees({ status: 'active', limit: 200 })
+      // The idle window also covers worktrees just prepared for a task that is not marked running yet.
+      .filter((rec) => this.nowFn() - Date.parse(rec.lastUsedAt) >= RECLAIM_MIN_IDLE_MS)
+      .sort((a, b) => Date.parse(a.lastUsedAt) - Date.parse(b.lastUsedAt));
+
+    for (const rec of candidates) {
+      if (activeCount < this.policy.maxActiveWorktrees) break;
+      if (this.store.hasActiveTaskUsingWorktree(rec.id)) continue;
+      try {
+        if (fs.existsSync(rec.worktreePath) && !(await this.hasNoLocalFiles(rec.worktreePath))) continue;
+        await this.removeWorktree({ target: rec.id, force: false });
+      } catch (err) {
+        if (!(err instanceof WorktreeError && err.code === 'WORKTREE_DIRTY_OR_UNMERGED')) {
+          this.onLog(
+            'warn',
+            'worktree_reclaim_failed',
+            redactSecrets(`${rec.id}: ${err instanceof Error ? err.message : String(err)}`),
+          );
+        }
+        continue;
+      }
+      activeCount = await this.countLiveManagedWorktrees(worktreeRootReal, repoTopLevel);
+    }
+    return activeCount;
+  }
+
+  /** `git worktree remove` silently deletes ignored files, so they count as local work here. */
+  private async hasNoLocalFiles(worktreePath: string): Promise<boolean> {
+    const res = await this.runGit(['-C', worktreePath, 'status', '--porcelain=v1', '--ignored']);
+    if (res.exitCode !== 0) return false;
+    const shared = new Set(['node_modules', ...this.linkPaths]);
+    return res.stdout
+      .split('\n')
+      .filter(Boolean)
+      .every((line) => line.startsWith('!! ') && shared.has(line.slice(3).replace(/\/$/, '')));
   }
 
   async cleanupWorktrees(opts: WorktreeCleanupOptions = {}): Promise<WorktreeCleanupResult> {

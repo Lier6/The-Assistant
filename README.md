@@ -140,7 +140,7 @@ Inside any project-bound channel or thread, you can type plain English or Vietna
 
 **Key behaviors at a glance:**
 
-- **Worktrees & parallelism:** shared threads/directories stay sequential; isolated worktree runs from `harness:all` (`discord:fanout`) and `workflow:decompose` (`discord:subtask`) run truly in parallel up to `THE_ASSISTANT_MAX_CONCURRENT_TASKS`.
+- **Worktrees & parallelism:** shared threads/directories stay sequential; isolated worktree runs from `harness:all` (`discord:fanout`) and `workflow:decompose` (`discord:subtask`) run truly in parallel up to `THE_ASSISTANT_MAX_CONCURRENT_TASKS`. When `THE_ASSISTANT_WORKTREE_MAX_ACTIVE` worktrees exist (default 8), the bot reclaims the oldest one that is merged, holds no local files and has been idle for over an hour; worktrees with unsaved or unmerged work are always kept.
 - **Out-of-quota auto-resume:** when every model is exhausted, the task re-queues and runs after the reset (up to 3 times, surviving restarts; press Stop to cancel). A `turbo` task that already started is never rerun so changes are not duplicated.
 - **Review anywhere & notifications:** tasks editing the main checkout, a plain parent folder, or another workspace repo also get a read-only diff link and auto-review. The bot `@mention`s your User ID when waiting on HITL, pre-run approval, `decompose`, or `grill`, and clears stale buttons on timeout/cancel.
 - **CI failures & PR comments:** feedback arrives as one card in the original thread with **Chạy sửa** (Run) / **Bỏ qua** (Skip) buttons; review-page comments use the same card. Agents never push by themselves.

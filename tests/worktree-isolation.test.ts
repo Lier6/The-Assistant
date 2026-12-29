@@ -506,6 +506,85 @@ test('Safe cleanup & removal protect in-use, dirty, and unmerged worktrees; forc
   }
 });
 
+test('A full quota reclaims only idle worktrees with nothing to lose, oldest first', async () => {
+  const base = makeTempDir('ta-wt-reclaim-');
+  const workspaces = path.join(base, 'workspaces');
+  const wtRoot = path.join(workspaces, '.worktrees');
+  const repoDir = path.join(workspaces, 'repo');
+  const store = new AssistantStore({ dbPath: ':memory:' });
+  let fakeNow = Date.UTC(2026, 11, 29, 0, 0, 0);
+
+  try {
+    initGitRepo(repoDir);
+    fs.writeFileSync(path.join(repoDir, '.gitignore'), 'out/\n.env\n', 'utf8');
+    runGitSync(['add', '.gitignore'], repoDir);
+    runGitSync(['commit', '-m', 'chore: ignore'], repoDir);
+    const workdirPolicy = loadWorkdirPolicy({ THE_ASSISTANT_WORKDIR: workspaces }, { requireDefaultWorkdir: true });
+    const worktreePolicy = loadWorktreePolicy(
+      { THE_ASSISTANT_WORKTREE_ROOT: wtRoot, THE_ASSISTANT_WORKTREE_MAX_ACTIVE: '7' },
+      workdirPolicy,
+    );
+    const manager = new WorktreeManager({ store, workdirPolicy, worktreePolicy, nowFn: () => fakeNow });
+    const add = async (taskId: string) => {
+      fakeNow += 60_000;
+      return manager.prepareWorktree({ repoWorkdir: repoDir, taskId });
+    };
+    const isActive = (wt: { worktreeId: string; worktreePath: string }) =>
+      store.getWorktree(wt.worktreeId)?.status === 'active' && fs.existsSync(wt.worktreePath);
+
+    const inUse = await add('inuse');
+    const running = store.enqueueTask({
+      prompt: 'Busy', workdir: repoDir, source: 'test', requestedBy: 'u1', worktreeId: inUse.worktreeId,
+    });
+    store.claimNextQueuedTask(running.id);
+    const dirty = await add('dirty');
+    fs.writeFileSync(path.join(dirty.worktreePath, 'README.md'), 'wip\n', 'utf8');
+    const ignored = await add('ignored');
+    fs.writeFileSync(path.join(ignored.worktreePath, '.env'), 'KEEP=1\n', 'utf8');
+    const unmerged = await add('unmerged');
+    fs.writeFileSync(path.join(unmerged.worktreePath, 'a.txt'), 'a\n', 'utf8');
+    runGitSync(['add', '.'], unmerged.worktreePath);
+    runGitSync(['commit', '-m', 'feat: unmerged'], unmerged.worktreePath);
+    const merged = await add('merged');
+    fs.writeFileSync(path.join(merged.worktreePath, 'b.txt'), 'b\n', 'utf8');
+    runGitSync(['add', '.'], merged.worktreePath);
+    runGitSync(['commit', '-m', 'feat: merged'], merged.worktreePath);
+    runGitSync(['merge', '--ff-only', merged.branch], repoDir);
+    const clean = await add('clean');
+    const broken = await add('broken');
+    fs.writeFileSync(path.join(broken.worktreePath, '.git'), 'gitdir: /nonexistent\n', 'utf8');
+    const kept = [inUse, dirty, ignored, unmerged, broken];
+
+    // Everything was used within the last hour: nothing may be reclaimed yet.
+    await assert.rejects(
+      () => add('too-early'),
+      (err: unknown) => err instanceof WorktreeError && err.code === 'WORKTREE_QUOTA_EXCEEDED' && !/action:cleanup/.test(err.message),
+    );
+    assert.ok([...kept, merged, clean].every(isActive));
+
+    // One slot is needed, so only the oldest finished worktree goes.
+    fakeNow += 2 * 3_600_000;
+    const first = await add('new1');
+    assert.equal(isActive(merged), false);
+    assert.equal(runGitSync(['branch', '--list', merged.branch], repoDir), '');
+    assert.ok([...kept, clean, first].every(isActive));
+
+    const second = await add('new2');
+    assert.equal(isActive(clean), false);
+
+    // Only worktrees with something to lose (or fresh ones) remain: refuse and keep them all.
+    await assert.rejects(
+      () => add('new3'),
+      (err: unknown) => err instanceof WorktreeError && err.code === 'WORKTREE_QUOTA_EXCEEDED',
+    );
+    assert.ok([...kept, first, second].every(isActive));
+    assert.equal(fs.readFileSync(path.join(ignored.worktreePath, '.env'), 'utf8'), 'KEEP=1\n');
+  } finally {
+    store.close();
+    safeRm(base);
+  }
+});
+
 test('End-to-end TaskQueue + /bind + /mode + /worktree + idempotent SQLite migration from pre-worktree schema', async () => {
   const base = makeTempDir('ca-wt-e2e-');
   const dbPath = path.join(base, 'legacy.sqlite');

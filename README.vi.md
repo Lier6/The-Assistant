@@ -140,7 +140,7 @@ Trong kênh hoặc thread đã gắn project, bạn có thể nhắn tiếng Vi�
 
 **Các hành vi chính cần nắm:**
 
-- **Worktree & song song:** cùng thread/thư mục chạy tuần tự; riêng `harness:all` (`discord:fanout`) và subtask `workflow:decompose` (`discord:subtask`) dùng worktree riêng chạy song song tối đa `THE_ASSISTANT_MAX_CONCURRENT_TASKS`.
+- **Worktree & song song:** cùng thread/thư mục chạy tuần tự; riêng `harness:all` (`discord:fanout`) và subtask `workflow:decompose` (`discord:subtask`) dùng worktree riêng chạy song song tối đa `THE_ASSISTANT_MAX_CONCURRENT_TASKS`. Khi đủ `THE_ASSISTANT_WORKTREE_MAX_ACTIVE` worktree (mặc định 8), bot tự dọn cái cũ nhất đã merge, không còn file riêng và không dùng quá 1 giờ; worktree còn code chưa lưu hoặc chưa merge luôn được giữ.
 - **Hết quota tự chạy lại:** khi mọi model hết lượt, task quay lại hàng chờ và tự chạy sau khi quota reset (tối đa 3 lần, giữ sau khi restart bot; bấm Stop để hủy). Task `turbo` đã bắt đầu chạy thì không tự chạy lại, tránh lặp thay đổi.
 - **Review mọi nơi & thông báo:** task sửa ở checkout chính, thư mục cha không phải git hay repo khác trong workspace đều có link diff (chỉ xem) và auto-review. Bot `@mention` User ID khi chờ duyệt (HITL, pre-exec, `decompose`, hoặc `grill`) và tự đóng nút duyệt cũ khi hết giờ/hủy.
 - **Lỗi CI & comment PR:** phản hồi được gom thành một thẻ trong thread cũ kèm nút **Chạy sửa** / **Bỏ qua**; comment từ trang review cũng dùng thẻ này. Agent được dặn không tự push.
