@@ -1,5 +1,6 @@
 import { redactSecrets } from '../policy/redact.ts';
 import type { AssistantStore } from '../store/sqlite-store.ts';
+import { RADAR_LANG_RE } from './radar-localize.ts';
 
 export const DEFAULT_RADAR_INTERVAL_HOURS = 72; // 3 days
 export const DEFAULT_RADAR_CHECK_INTERVAL_SEC = 3600; // 1 hour
@@ -29,6 +30,8 @@ export interface RadarSchedulerConfig {
   fallbackChannelId?: string;
   configPath?: string;
   maxItems: number;
+  /** Card language; unset follows the owner's Discord language. */
+  lang?: string;
   sandboxEnabled: boolean;
   sandboxRoot?: string;
   sandboxMaxCount: number;
@@ -106,6 +109,10 @@ export function parseRadarSchedulerConfig(
     'THE_ASSISTANT_RADAR_FALLBACK_CHANNEL_ID',
   );
   const configPath = env.THE_ASSISTANT_RADAR_CONFIG_PATH?.trim() || undefined;
+  const lang = env.THE_ASSISTANT_RADAR_LANG?.trim() || undefined;
+  if (lang && !RADAR_LANG_RE.test(lang)) {
+    throw new RadarConfigError(`THE_ASSISTANT_RADAR_LANG must be a language tag such as vi, en or ja, got "${lang}".`);
+  }
   const sandboxEnabled = parseBoolEnv(
     env.THE_ASSISTANT_RADAR_SANDBOX_ENABLED,
     DEFAULT_RADAR_SANDBOX_ENABLED,
@@ -141,6 +148,7 @@ export function parseRadarSchedulerConfig(
     ...(fallbackChannelId ? { fallbackChannelId } : {}),
     ...(configPath ? { configPath } : {}),
     maxItems,
+    ...(lang ? { lang } : {}),
     sandboxEnabled,
     ...(rawSandboxRoot ? { sandboxRoot: rawSandboxRoot } : {}),
     sandboxMaxCount,

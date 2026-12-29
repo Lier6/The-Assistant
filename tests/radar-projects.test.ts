@@ -18,6 +18,7 @@ import {
   proposeProjectRadarProfile,
   selectProjectRadarPicks,
 } from '../src/orchestrator/radar-projects.ts';
+import { localizeRadarItems } from '../src/orchestrator/radar-localize.ts';
 import { loadWorkdirPolicy } from '../src/policy/index.ts';
 
 const ENV = {
@@ -101,30 +102,27 @@ test('selection keeps at most two related, safe, unseen repos', () => {
   const profile = {
     topics: [{ term: 'sqlite', section: 'Storage' }, { term: 'discord-bot', section: 'Bot' }],
     keywords: [],
-    languages: ['TypeScript'],
     avoid: ['tutorial'],
   };
   const { picks, rejected } = selectProjectRadarPicks('p', profile, [
     item('a/seen'),
     item('a/unsafe', { safety: { passed: false, injectionFlags: ['x'], secretFlags: [], warnings: [] } }),
     item('a/avoid', { description: 'sqlite discord-bot tutorial' }),
-    item('a/lang', { language: 'PHP' }),
     item('a/weak', { topics: ['sqlite'], description: 'db' }),
     item('a/one', { score: 3 }),
-    item('a/two', { score: 2 }),
+    item('a/two', { score: 2, language: 'PHP' }),
     item('a/three', { score: 1 }),
   ], new Set(['a/seen']));
   assert.deepEqual(picks.map((p) => p.repoFullName), ['a/one', 'a/two']);
   assert.match(picks[0].helps, /"Storage", "Bot" của p/);
   // a/three fits but missed the top two: it stays available for the next scan.
-  assert.deepEqual(rejected, ['a/unsafe', 'a/avoid', 'a/lang', 'a/weak']);
+  assert.deepEqual(rejected, ['a/unsafe', 'a/avoid', 'a/weak']);
 });
 
 test('keywords match descriptions written with spaces, underscores or plurals', () => {
   const profile = {
     topics: ['discord-bot', 'ai-agent', '3d-printing'].map((term) => ({ term, section: 'S' })),
     keywords: [],
-    languages: [],
     avoid: ['awesome-list'],
   };
   const pick = (description: string) =>
@@ -139,6 +137,26 @@ test('short private names are blocked as segments without blocking public vocabu
   const names = ['k7q', '3d', 'myx'];
   for (const term of ['k7q', 'k7q-server', 'my_k7q.tool', 'my-x-server']) assert.equal(isPrivateTerm(term, names), true, term);
   for (const term of ['ak7qb', '3d-printing', 'sqlite']) assert.equal(isPrivateTerm(term, names), false, term);
+});
+
+test('card translation is validated, redacted and skipped when it is not needed', async () => {
+  const items = [item('a/one'), item('a/unsafe', { safety: { passed: false, injectionFlags: ['x'], secretFlags: [], warnings: [] } })];
+  const prompts: string[] = [];
+  const answer = (rows: unknown) => async (prompt: string) => { prompts.push(prompt); return `Sure:\n${JSON.stringify({ items: rows })}`; };
+  const [one, unsafe] = await localizeRadarItems(items, 'ja', answer([{ description: 'データ ghp_1234567890abcdefghij1234567890abcd', learnings: ['一'] }]));
+  assert.match(one.description, /^データ/);
+  assert.doesNotMatch(one.description, /ghp_1234567890/);
+  assert.deepEqual([one.learnings, one.whyItMatters], [['一'], 'why']);
+  assert.equal(unsafe, items[1]);
+  assert.match(prompts[0], /into Japanese \(ja\)/);
+  await assert.rejects(localizeRadarItems(items, 'ja', answer([])), /matching translation/);
+
+  prompts.length = 0;
+  assert.deepEqual(await localizeRadarItems(items, 'en-US', answer([])), items);
+  assert.equal(prompts.length, 0);
+
+  assert.equal(parseRadarSchedulerConfig({ THE_ASSISTANT_RADAR_LANG: 'ja' }).lang, 'ja');
+  assert.throws(() => parseRadarSchedulerConfig({ THE_ASSISTANT_RADAR_LANG: 'tiếng Việt' }), /RADAR_LANG/);
 });
 
 test('scheduler project tick reports due and idle ticks and never runs the global scan', async () => {
@@ -172,6 +190,8 @@ test('per-project radar: approval, opt-in, private config, own forum, dedupe, si
   let failScan = false;
   let failPost = false;
   const scans: Array<{ args: string[]; config: Record<string, unknown>; mode: number; file: string }> = [];
+  const translations: string[] = [];
+  let breakTranslation = false;
   const workerTasks: Array<{ mode: string; allowEdits: boolean }> = [];
 
   const reply = (value: unknown) => ({
@@ -232,13 +252,23 @@ test('per-project radar: approval, opt-in, private config, own forum, dedupe, si
   const worker: WorkerAdapter = {
     name: 'agy-cli',
     async execute(task) {
-      workerTasks.push({ mode: task.mode ?? '', allowEdits: Boolean(task.allowEdits) });
+      const translating = task.prompt.includes('Translate every string value');
+      if (translating) {
+        translations.push(task.prompt);
+        assert.deepEqual([task.mode, Boolean(task.allowEdits)], ['plan', false]);
+      } else {
+        workerTasks.push({ mode: task.mode ?? '', allowEdits: Boolean(task.allowEdits) });
+      }
+      const count = task.prompt.split('"whyItMatters":"why"').length - 1;
+      const reply = translating && !breakTranslation
+        ? JSON.stringify({ items: Array.from({ length: count }, (_, i) => ({ description: `Bản dịch ${i + 1}`, learnings: ['x'], whyItMatters: 'y' })) })
+        : 'r';
       return {
         adapter: 'agy-cli',
         exitCode: 0,
         durationMs: 1,
         handoff: {
-          schemaVersion: 1, source: 'agy-cli', status: 'ok', summary: 's', reply: 'r',
+          schemaVersion: 1, source: 'agy-cli', status: 'ok', summary: 's', reply,
           touchedFiles: [], commands: [], actions: [], verifyStatus: 'PASS', done: true,
         },
       };
@@ -306,7 +336,12 @@ test('per-project radar: approval, opt-in, private config, own forum, dedupe, si
     assert.equal(fs.existsSync(scans[0].file), false);
     assert.ok((scans[0].config.profiles as unknown[]).length <= 3);
     assert.equal(scans[0].config.maxResults, 5);
-    assert.deepEqual((scans[0].config.profiles as Array<{ languages: string[] }>)[0].languages, ['TypeScript', 'JavaScript']);
+    assert.doesNotMatch(JSON.stringify(scans[0].config), /languages/);
+    // The summary is translated in one read-only call; the lone reply that is not JSON keeps the original.
+    assert.equal(translations.length, 1);
+    assert.match(translations[0], /into Vietnamese \(vi\)/);
+    assert.match(forumPosts[0].body, /Bản dịch 1/);
+    assert.match(forumPosts[1].body, /Bản dịch 2/);
     assert.ok(scans[0].args.includes('--no-state') && scans[0].args.includes('--include-seen'));
     assert.doesNotMatch(JSON.stringify(scans[0].config), /zebra|yak|secret|Storage/i);
     assert.equal(await queue.runDueProjectRadarScan(), false);
@@ -357,6 +392,19 @@ test('per-project radar: approval, opt-in, private config, own forum, dedupe, si
     assert.equal(excluded().length, 5);
     await queue.runProjectRadarScan(beta, { nowMs: Date.now() + 31 * 86_400_000 });
     assert.equal(excluded().length, 0);
+
+    // The owner's Discord language decides the card language; a broken translation still posts the card.
+    breakTranslation = true;
+    scanItems = [item('acme/english', { description: '用于 Discord bot 的 sqlite' })];
+    await queue.handleSlashCommand({
+      commandName: 'radar', subcommand: 'scan', options: {}, channelId: TEXT, locale: 'en-US',
+      guildId: ENV.DISCORD_GUILD_ID, userId: USER, interactionId: 'i', interactionToken: 't', applicationId: 'a',
+    });
+    assert.equal(scans.at(-1)!.config.lang, 'en');
+    assert.match(translations.at(-1)!, /into American English \(en-US\)/);
+    assert.match(messages.at(-1)!.body, /用于 Discord bot.*How it may help/s);
+    assert.doesNotMatch(messages.at(-1)!.body, /Giúp được gì|Bỏ qua/);
+    breakTranslation = false;
 
     // Unknown channel type: plain message, never a forum post.
     const gammaDir = path.join(ws, 'gnufolder');

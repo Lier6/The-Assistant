@@ -9,6 +9,7 @@ import path from 'node:path';
 import type { CoreCliAdapter, CoreRadarItem } from '../adapters/core-cli-adapter.ts';
 import { redactSecrets } from '../policy/redact.ts';
 import type { AssistantStore, ProjectRecord } from '../store/sqlite-store.ts';
+import { DEFAULT_RADAR_LANG, isVietnamese } from './radar-localize.ts';
 
 export const RADAR_PROJECT_MAX_TOPICS = 3; // one GitHub search per topic, up to three pages
 export const RADAR_PROJECT_MAX_READMES = 5;
@@ -70,7 +71,6 @@ export interface RadarSearchTopic {
 export interface ProjectRadarProfile {
   topics: RadarSearchTopic[];
   keywords: string[];
-  languages: string[];
   avoid: string[];
 }
 
@@ -188,7 +188,6 @@ export function sanitizeProfile(profile: ProjectRadarProfile, privateNames: read
   return {
     topics: profile.topics.filter((t) => safe(t.term)).slice(0, RADAR_PROJECT_MAX_TOPICS),
     keywords: profile.keywords.filter(safe).slice(0, MAX_KEYWORDS),
-    languages: profile.languages,
     avoid: profile.avoid,
   };
 }
@@ -218,20 +217,10 @@ export function proposeProjectRadarProfile(workdir: string, privateNames: readon
     .filter(([term]) => TERM_RE.test(term) && !isPrivateTerm(term, privateNames))
     .sort((a, b) => b[1].score - a[1].score || a[0].localeCompare(b[0]));
 
-  const has = (name: string) => fs.existsSync(path.join(workdir, name));
-  const languages = [
-    // JS and TS libraries are interchangeable for a Node project.
-    ...(has('package.json') || has('tsconfig.json') ? ['TypeScript', 'JavaScript'] : []),
-    ...(has('pyproject.toml') || has('requirements.txt') ? ['Python'] : []),
-    ...(has('go.mod') ? ['Go'] : []),
-    ...(has('Cargo.toml') ? ['Rust'] : []),
-  ];
-
   return sanitizeProfile(
     {
       topics: ranked.slice(0, RADAR_PROJECT_MAX_TOPICS).map(([term, v]) => ({ term, section: v.section })),
       keywords: ranked.slice(RADAR_PROJECT_MAX_TOPICS).map(([term]) => term),
-      languages,
       avoid: [...DEFAULT_AVOID],
     },
     privateNames,
@@ -248,7 +237,6 @@ export function formatProjectRadarProfile(projectName: string, profile: ProjectR
     '**Chủ đề** (chỉ những từ này được gửi lên GitHub):',
     ...profile.topics.map((t) => `• \`${t.term}\` — phần "${t.section}"`),
     `**Từ khoá** (lọc tại máy): ${profile.keywords.map((k) => `\`${k}\``).join(', ') || 'không có'}`,
-    `**Ngôn ngữ**: ${profile.languages.join(', ') || 'mọi ngôn ngữ'}`,
     `**Tránh**: ${profile.avoid.join(', ') || 'không có'}`,
   ].join('\n');
 }
@@ -268,10 +256,10 @@ export function selectProjectRadarPicks(
   profile: ProjectRadarProfile,
   items: readonly CoreRadarItem[],
   knownRepos: ReadonlySet<string>,
+  lang: string = DEFAULT_RADAR_LANG,
 ): { picks: ProjectRadarPick[]; rejected: string[] } {
   const terms = [...profile.topics.map((t) => t.term), ...profile.keywords];
   const needed = Math.min(2, terms.length);
-  const languages = profile.languages.map((l) => l.toLowerCase());
   const scored: Array<{ item: ProjectRadarPick; hits: number }> = [];
   const rejected: string[] = [];
   for (const item of items) {
@@ -281,7 +269,6 @@ export function selectProjectRadarPicks(
     const matched = terms.filter((term) => mentions(text, term));
     if (
       !item.safety?.passed
-      || (languages.length > 0 && item.language && !languages.includes(item.language.toLowerCase()))
       || profile.avoid.some((a) => mentions(text, a.toLowerCase()))
       || matched.length < needed
     ) {
@@ -295,7 +282,9 @@ export function selectProjectRadarPicks(
       item: {
         ...item,
         matchedProfiles: matched,
-        helps: `Có thể giúp phần ${sections.join(', ')} của ${projectName} (khớp: ${matched.join(', ')}).`,
+        helps: isVietnamese(lang)
+          ? `Có thể giúp phần ${sections.join(', ')} của ${projectName} (khớp: ${matched.join(', ')}).`
+          : `May help ${sections.join(', ')} in ${projectName} (matches: ${matched.join(', ')}).`,
       },
     });
   }
@@ -328,8 +317,10 @@ export async function scanWithProfile(input: {
   skipRepos: Iterable<string>;
   baseConfigPath?: string;
   dryRun?: boolean;
+  lang?: string;
 }): Promise<{ items: CoreRadarItem[]; candidatesEvaluated: number; warnings: string[] }> {
   const base = readBaseRadarConfig(input.baseConfigPath);
+  const lang = isVietnamese(input.lang ?? DEFAULT_RADAR_LANG) ? 'vi' : 'en';
   const config = {
     schemaVersion: 1,
     source: 'github',
@@ -339,14 +330,13 @@ export async function scanWithProfile(input: {
     maxResults: RADAR_PROJECT_MAX_READMES,
     fetchReadme: true,
     seenTtlDays: 0,
-    lang: 'vi',
+    lang,
     // Excluded before the core picks its top repos, so old cards and rejects don't crowd out new ones.
     excludeRepos: [...new Set([...base.excludeRepos, ...input.skipRepos])].filter((r) => REPO_NAME_RE.test(r)),
     profiles: input.profile.topics.map((t, i) => ({
       id: `t${i + 1}`,
       label: t.term,
       topics: [t.term],
-      ...(input.profile.languages.length > 0 ? { languages: input.profile.languages } : {}),
     })),
   };
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ca-radar-profile-'));
@@ -356,7 +346,7 @@ export async function scanWithProfile(input: {
     const res = await input.coreAdapter.scanHotRepos({
       configPath,
       limit: RADAR_PROJECT_MAX_READMES,
-      lang: 'vi',
+      lang,
       noState: true,
       includeSeen: true,
       ...(input.dryRun ? { dryRun: true } : {}),

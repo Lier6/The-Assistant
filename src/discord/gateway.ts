@@ -74,6 +74,8 @@ export interface ProposalDecisionOutcome {
 }
 
 export interface PanelActionEvent {
+  /** Discord language of the user, e.g. `vi` or `en-US`. */
+  locale?: string;
   scope: PanelScope;
   action: string;
   target?: string;
@@ -93,6 +95,8 @@ export interface PanelActionOutcome {
 }
 
 export interface SlashCommandEvent {
+  /** Discord language of the user, e.g. `vi` or `en-US`. */
+  locale?: string;
   commandName: SlashCommandName;
   subcommand?: string;
   options: Record<string, string>;
@@ -1643,6 +1647,7 @@ export class DiscordGatewayClient implements HitlNotifier {
 
       const actionPromise = Promise.resolve(this.onPanelAction({
         scope: parsedPanel.scope,
+        ...(typeof interaction.locale === 'string' ? { locale: interaction.locale } : {}),
         action: parsedPanel.action,
         ...(parsedPanel.target ? { target: parsedPanel.target } : {}),
         ...(values && values.length > 0 ? { values } : {}),
@@ -2188,6 +2193,7 @@ export class DiscordGatewayClient implements HitlNotifier {
 
     const event: SlashCommandEvent = {
       commandName: rawName as SlashCommandName,
+      ...(typeof interaction.locale === 'string' ? { locale: interaction.locale } : {}),
       ...(subcommand ? { subcommand } : {}),
       options: parsedOptions,
       guildId,

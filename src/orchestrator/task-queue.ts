@@ -161,6 +161,13 @@ import {
   scanWithProfile,
   selectProjectRadarPicks,
 } from './radar-projects.ts';
+import {
+  isVietnamese,
+  localizeRadarItems,
+  RADAR_TRANSLATE_TIMEOUT_MS,
+  rememberDiscordLocale,
+  resolveRadarLang,
+} from './radar-localize.ts';
 import { SkillProposals } from './skill-proposals.ts';
 
 function applyWorkflowPrompt(rawPrompt: string, workflow?: NaturalWorkflow): string {
@@ -2413,6 +2420,7 @@ export class SingleFlightTaskQueue {
   }
 
   async handleSlashCommand(event: SlashCommandEvent): Promise<SlashCommandResponse> {
+    rememberDiscordLocale(this.store, event.locale);
     const cmd = event.commandName as string;
     const sub = event.subcommand?.trim().toLowerCase();
 
@@ -6145,6 +6153,7 @@ export class SingleFlightTaskQueue {
   }
 
   async handlePanelAction(event: PanelActionEvent): Promise<PanelActionOutcome> {
+    rememberDiscordLocale(this.store, event.locale);
     if (event.scope === 'radar') {
       return this.handleProjectRadarPanel(event);
     }
@@ -6870,7 +6879,9 @@ export class SingleFlightTaskQueue {
       if (profile.topics.length === 0) {
         throw new Error('Approved radar profile has no publishable topic; run /radar profile again.');
       }
+      const lang = resolveRadarLang(this.store, this.radarOptions?.lang);
       const res = await scanWithProfile({
+        lang,
         coreAdapter: this.coreAdapter,
         profile,
         skipRepos: [...this.store.listHotRepoFullNames(), ...Object.keys(activeRejectedRepos(startState, nowMs))],
@@ -6881,15 +6892,15 @@ export class SingleFlightTaskQueue {
       let cardErrors = 0;
       // Read the known set again after the await, so a concurrent scan cannot produce a second card.
       const { picks, rejected } = selectProjectRadarPicks(
-        project.name, profile, res.items, this.store.listHotRepoFullNames(),
+        project.name, profile, res.items, this.store.listHotRepoFullNames(), lang,
       );
-      for (const item of picks) {
+      for (const item of opts.dryRun ? picks : await this.localizeRadarItemsSafely(picks, lang)) {
         if (opts.dryRun) {
           repoNames.push(item.repoFullName);
           continue;
         }
         if (this.store.findProposalByRepoFullName(item.repoFullName)) continue;
-        if (await this.postProjectRadarCard(project, item)) {
+        if (await this.postProjectRadarCard(project, item, lang)) {
           repoNames.push(item.repoFullName);
         } else {
           cardErrors += 1;
@@ -6908,17 +6919,49 @@ export class SingleFlightTaskQueue {
     }
   }
 
+  /** Card text in the chosen language. A failed translation must not cost the card, so it falls back to the original. */
+  private async localizeRadarItemsSafely<T extends CoreRadarItem>(items: readonly T[], lang: string): Promise<T[]> {
+    try {
+      return await localizeRadarItems(items, lang, async (prompt) => {
+        const res = await this.engine.executeTask({
+          prompt,
+          workdir: this.workdirPolicy.defaultWorkdir ?? undefined,
+          mode: 'plan',
+          allowEdits: false,
+          isolation: 'none',
+          tier: 'low',
+          splitStrategy: 'single',
+          disableSlashCommands: true,
+          conversational: true,
+          allowPlainTextChatFallback: true,
+          deferLessonPersistence: true,
+          signal: AbortSignal.timeout(RADAR_TRANSLATE_TIMEOUT_MS),
+        });
+        const step = res.stepOutcome;
+        if (!step || step.outcome === 'step_failed' || step.outcome === 'cancelled') {
+          throw new Error(step?.outcome === 'step_failed' ? step.error : 'Translation was cancelled or returned nothing.');
+        }
+        return step.reply ?? step.summary ?? '';
+      });
+    } catch (err) {
+      const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+      this.onLog('warn', 'radar_translate_failed', `Posting radar cards untranslated (${lang}): ${safeMsg}`);
+      return [...items];
+    }
+  }
+
   /** Card goes to the project's own forum (or channel); never to the shared radar forum. */
-  private async postProjectRadarCard(project: ProjectRecord, item: ProjectRadarPick): Promise<boolean> {
+  private async postProjectRadarCard(project: ProjectRecord, item: ProjectRadarPick, lang: string): Promise<boolean> {
     const prop = this.store.createProposal({
       kind: 'hot_repo',
       title: item.repoFullName,
-      payload: { ...item, radarProjectId: project.id, selectedProjectId: project.id },
+      payload: { ...item, lang, radarProjectId: project.id, selectedProjectId: project.id },
       source: `radar-project:${project.id}`,
       reason: item.whyItMatters,
     });
     const card = buildHotRepoProposalCardPayload({
       ...item,
+      lang,
       proposalId: prop.id,
       safetyPassed: Boolean(item.safety?.passed),
       safetyWarnings: item.safety?.warnings,
@@ -6976,12 +7019,13 @@ export class SingleFlightTaskQueue {
     }
 
     const dryRun = Boolean(opts.dryRun);
+    const lang = resolveRadarLang(this.store, this.radarOptions?.lang);
     const res = await this.coreAdapter.scanHotRepos({
       ...(this.radarOptions?.configPath ? { configPath: this.radarOptions.configPath } : {}),
       ...(opts.topicIds && opts.topicIds.length > 0 ? { topicIds: opts.topicIds } : {}),
       ...(opts.windowDays !== undefined ? { windowDays: opts.windowDays } : {}),
       limit: opts.limit ?? this.radarOptions?.maxItems ?? 5,
-      lang: 'vi',
+      lang: isVietnamese(lang) ? 'vi' : 'en',
       ...(opts.includeSeen ? { includeSeen: true } : {}),
       ...(opts.fixturePath ? { fixturePath: opts.fixturePath } : {}),
       ...(dryRun ? { dryRun: true } : {}),
@@ -7025,7 +7069,13 @@ export class SingleFlightTaskQueue {
       || this.radarOptions?.fallbackChannelId
       || this.defaultChannelId;
 
-    for (const item of items) {
+    const known = this.store.listHotRepoFullNames();
+    const fresh = await this.localizeRadarItemsSafely(
+      items.filter((item) => !known.has(item.repoFullName.toLowerCase())),
+      lang,
+    );
+    dedupedCount += items.length - fresh.length;
+    for (const item of fresh) {
       const existing = this.store.findProposalByRepoFullName(item.repoFullName);
       if (existing) {
         dedupedCount += 1;
@@ -7035,7 +7085,7 @@ export class SingleFlightTaskQueue {
       const prop = this.store.createProposal({
         kind: 'hot_repo',
         title: item.repoFullName,
-        payload: item,
+        payload: { ...item, lang },
         source: opts.source,
         reason: item.whyItMatters,
       });
@@ -7043,6 +7093,7 @@ export class SingleFlightTaskQueue {
       repoNames.push(item.repoFullName);
 
       const card = buildHotRepoProposalCardPayload({
+        lang,
         proposalId: prop.id,
         repoFullName: item.repoFullName,
         htmlUrl: item.htmlUrl,

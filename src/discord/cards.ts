@@ -144,6 +144,8 @@ export interface HotRepoProposalCardInput {
   safetyPassed: boolean;
   safetyWarnings?: readonly string[];
   pushedAt?: string | null;
+  /** Card language (default Vietnamese); any other tag gets English labels. */
+  lang?: string;
   /** Project cards: which part of the project the repo may help. */
   helps?: string;
 }
@@ -1077,25 +1079,29 @@ export function buildProposalResolvedCardUpdate(input: {
 }
 
 export function buildHotRepoProposalCardPayload(input: HotRepoProposalCardInput): DiscordMessagePayload {
+  const t = (vi: string, en: string): string => (/^vi\b/i.test(input.lang ?? 'vi') ? vi : en);
   const safeUrl = input.htmlUrl.startsWith('https://github.com/')
     ? input.htmlUrl
     : `https://github.com/${input.repoFullName}`;
   const starsText = `${Math.max(0, Math.floor(input.stars)).toLocaleString('en-US')}★`;
   const forksText = `${Math.max(0, Math.floor(input.forks)).toLocaleString('en-US')} forks`;
-  const langText = input.language?.trim() || 'Đa ngôn ngữ';
-  const licenseText = input.license?.trim() || 'Chưa rõ';
+  const langText = input.language?.trim() || t('Đa ngôn ngữ', 'Multiple');
+  const licenseText = input.license?.trim() || t('Chưa rõ', 'Unknown');
   const profilesText = input.matchedProfiles.length > 0
     ? input.matchedProfiles.map((p) => `\`${p}\``).join(', ')
     : 'radar';
   const signalsText = input.signals.length > 0
     ? input.signals.slice(0, 8).map((s) => `\`${s}\``).join(', ')
-    : 'không có';
+    : t('không có', 'none');
   const learningsText = input.learnings.length > 0
     ? input.learnings.slice(0, 4).map((l) => `• ${l}`).join('\n')
-    : '• Cần đọc thêm README để rút ra điểm đáng học.';
+    : t('• Cần đọc thêm README để rút ra điểm đáng học.', '• Read the README to see what is worth learning.');
   const safetyText = input.safetyPassed
-    ? 'PASS — Chỉ đọc, 0 tự động cài/sửa'
-    : `CẢNH BÁO — ${((input.safetyWarnings ?? []).slice(0, 2).join('; ')) || 'Đã lọc nội dung đáng ngờ'}`;
+    ? t('PASS — Chỉ đọc, 0 tự động cài/sửa', 'PASS — Read-only, nothing is installed or changed')
+    : t(
+      `CẢNH BÁO — ${((input.safetyWarnings ?? []).slice(0, 2).join('; ')) || 'Đã lọc nội dung đáng ngờ'}`,
+      'WARNING — Suspicious content was filtered out',
+    );
 
   return {
     embeds: [
@@ -1107,18 +1113,21 @@ export function buildHotRepoProposalCardPayload(input: HotRepoProposalCardInput)
         ),
         color: input.safetyPassed ? COLOR_RUNNING : COLOR_PAUSED,
         fields: [
-          { name: 'Chỉ số', value: truncate(`${starsText} • ${forksText}\nNgôn ngữ: **${langText}**\nLicense: **${licenseText}**\nCập nhật cuối: **${input.pushedAt?.slice(0, 10) || 'Chưa rõ'}**`, 240), inline: true },
-          { name: 'Chủ đề khớp', value: truncate(profilesText, 240), inline: true },
-          { name: 'An toàn', value: truncate(safetyText, 260), inline: true },
-          ...(input.helps ? [{ name: 'Giúp được gì', value: truncate(input.helps, 500) }] : []),
-          { name: 'Điểm đáng học', value: truncate(learningsText, 950) },
-          { name: 'Tín hiệu kỹ thuật', value: truncate(signalsText, 400), inline: true },
-          { name: 'Slug gợi ý', value: truncate(`\`${input.suggestedSkillSlug}\``, 120), inline: true },
-          { name: 'Mã đề xuất', value: truncate(input.proposalId, 100), inline: true },
+          { name: t('Chỉ số', 'Stats'), value: truncate(`${starsText} • ${forksText}\n${t('Ngôn ngữ', 'Language')}: **${langText}**\nLicense: **${licenseText}**\n${t('Cập nhật cuối', 'Last update')}: **${input.pushedAt?.slice(0, 10) || t('Chưa rõ', 'Unknown')}**`, 240), inline: true },
+          { name: t('Chủ đề khớp', 'Matched topics'), value: truncate(profilesText, 240), inline: true },
+          { name: t('An toàn', 'Safety'), value: truncate(safetyText, 260), inline: true },
+          ...(input.helps ? [{ name: t('Giúp được gì', 'How it may help'), value: truncate(input.helps, 500) }] : []),
+          { name: t('Điểm đáng học', 'Worth learning'), value: truncate(learningsText, 950) },
+          { name: t('Tín hiệu kỹ thuật', 'Technical signals'), value: truncate(signalsText, 400), inline: true },
+          { name: t('Slug gợi ý', 'Suggested slug'), value: truncate(`\`${input.suggestedSkillSlug}\``, 120), inline: true },
+          { name: t('Mã đề xuất', 'Proposal ID'), value: truncate(input.proposalId, 100), inline: true },
         ],
         footer: {
           text: truncate(
-            `Mã: ${input.proposalId} • Radar chỉ đọc — Cần xác nhận thủ công • Chat trực tiếp trong thread (/new để reset)`,
+            t(
+              `Mã: ${input.proposalId} • Radar chỉ đọc — Cần xác nhận thủ công • Chat trực tiếp trong thread (/new để reset)`,
+              `ID: ${input.proposalId} • Read-only radar — Needs your confirmation • Chat in the thread (/new to reset)`,
+            ),
             DISCORD_EMBED_FOOTER_MAX_LEN,
           ),
         },
@@ -1132,19 +1141,19 @@ export function buildHotRepoProposalCardPayload(input: HotRepoProposalCardInput)
           {
             type: 2,
             style: 1,
-            label: '🔍 Khảo sát code (Sandbox)',
+            label: t('🔍 Khảo sát code (Sandbox)', '🔍 Explore code (Sandbox)'),
             custom_id: buildProposalCustomId('task', input.proposalId),
           },
           {
             type: 2,
             style: 3,
-            label: '🧩 Tạo Skill',
+            label: t('🧩 Tạo Skill', '🧩 Create skill'),
             custom_id: buildProposalCustomId('skill', input.proposalId),
           },
           {
             type: 2,
             style: 4,
-            label: '✖ Bỏ qua',
+            label: t('✖ Bỏ qua', '✖ Skip'),
             custom_id: buildProposalCustomId('reject', input.proposalId),
           },
         ],

@@ -259,6 +259,7 @@ export class HotRepoProposals {
   buildHotRepoProposalCardFromRecord(prop: ProposalRecord): DiscordMessagePayload {
     const payload = (prop.payload && typeof prop.payload === 'object' ? prop.payload : {}) as Partial<CoreRadarItem> & {
       helps?: unknown;
+      lang?: unknown;
     };
     const repoFullName = typeof payload.repoFullName === 'string' && payload.repoFullName.trim()
       ? payload.repoFullName.trim()
@@ -306,6 +307,7 @@ export class HotRepoProposals {
       learnings,
       suggestedSkillSlug,
       pushedAt: typeof payload.pushedAt === 'string' ? payload.pushedAt : null,
+      ...(typeof payload.lang === 'string' ? { lang: payload.lang } : {}),
       ...(typeof payload.helps === 'string' ? { helps: payload.helps } : {}),
       safetyPassed,
       safetyWarnings,
