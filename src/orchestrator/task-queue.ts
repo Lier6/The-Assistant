@@ -1164,6 +1164,35 @@ export class SingleFlightTaskQueue {
     return typeof payload?.radarProjectId === 'string';
   }
 
+  /** Project and session lines for `/status`. Reading the status must not turn a radar card thread into a project thread. */
+  private async describeStatusChannel(channelId: string): Promise<{ project: ProjectRecord | null; sessionLines: string[] }> {
+    const radarCard = this.isProjectRadarThread(channelId);
+    const { project, thread } = radarCard
+      ? { project: this.radarCardProject(channelId), thread: null }
+      : await this.resolveProjectForChannelAsync(channelId);
+    if (thread) {
+      return {
+        project,
+        sessionLines: [`Thread session: \`${thread.conversationId ?? 'new'}\`${thread.compactSummary ? ' • compacted' : ''}`],
+      };
+    }
+    const prop = await this.resolveRadarThreadProposalAsync(channelId);
+    return {
+      project,
+      sessionLines: prop
+        ? [
+            `Radar proposal: **${prop.title}** (\`${prop.id}\`, status=\`${prop.status}\`, stage=\`${prop.decisionNote ?? 'triage'}\`)`,
+            `Radar session: \`${this.extractRadarConversationId(prop) ?? 'new'}\``,
+          ]
+        : [],
+    };
+  }
+
+  private radarCardProject(channelId: string): ProjectRecord | null {
+    const payload = this.store.findHotRepoProposalByChannelId(channelId)?.payload as { radarProjectId?: unknown } | null;
+    return typeof payload?.radarProjectId === 'string' ? this.store.getProject(payload.radarProjectId) : null;
+  }
+
   private async resolveRadarThreadProposalAsync(channelId: string): Promise<ProposalRecord | null> {
     const prop = this.store.findHotRepoProposalByChannelId(channelId);
     if (!prop) return null;
@@ -3140,7 +3169,7 @@ export class SingleFlightTaskQueue {
 
     if (cmd === 'status') {
       const base = this.formatStatusSummary();
-      const { project: proj, thread: thr } = await this.resolveProjectForChannelAsync(event.channelId);
+      const { project: proj, sessionLines } = await this.describeStatusChannel(event.channelId);
       const extras: string[] = [];
       if (proj) {
         extras.push(
@@ -3155,17 +3184,7 @@ export class SingleFlightTaskQueue {
         const activeWt = this.store.countActiveWorktrees();
         extras.push(`Worktrees: ${activeWt}/${this.worktreeManager.policy.maxActiveWorktrees} active`);
       }
-      if (thr) {
-        extras.push(`Thread session: \`${thr.conversationId ?? 'new'}\`${thr.compactSummary ? ' • compacted' : ''}`);
-      } else {
-        const radarProp = await this.resolveRadarThreadProposalAsync(event.channelId);
-        if (radarProp) {
-          extras.push(
-            `Radar proposal: **${radarProp.title}** (\`${radarProp.id}\`, status=\`${radarProp.status}\`, stage=\`${radarProp.decisionNote ?? 'triage'}\`)`,
-          );
-          extras.push(`Radar session: \`${this.extractRadarConversationId(radarProp) ?? 'new'}\``);
-        }
-      }
+      extras.push(...sessionLines);
       return {
         content: extras.length > 0 ? redactSecrets(`${base}\n${extras.join('\n')}`) : base,
         components: buildStatusPanelComponents(this.store.getDaemonPaused()) as unknown as Array<Record<string, unknown>>,
@@ -6354,16 +6373,14 @@ export class SingleFlightTaskQueue {
         }
         const nowPaused = this.store.getDaemonPaused();
         const base = this.formatStatusSummary();
-        const { project: proj, thread: thr } = await this.resolveProjectForChannelAsync(event.channelId);
+        const { project: proj, sessionLines } = await this.describeStatusChannel(event.channelId);
         const extras: string[] = [];
         if (proj) {
           extras.push(
             `Project: **${proj.name}** (mode=\`${proj.defaultMode}\`, isolation=\`${proj.isolationMode}\`, harness=\`${proj.defaultHarness}\`, busy=\`${proj.busyInputMode}\`, tier=\`${proj.defaultTier}\`, split=\`${proj.splitStrategy}\`${proj.preferredModel ? `, model=\`${proj.preferredModel}\`` : ''}, workdir=\`${proj.workdir}\`)`,
           );
         }
-        if (thr) {
-          extras.push(`Thread session: \`${thr.conversationId ?? 'new'}\`${thr.compactSummary ? ' • compacted' : ''}`);
-        }
+        extras.push(...sessionLines);
         return {
           accepted: true,
           updatedCard: {

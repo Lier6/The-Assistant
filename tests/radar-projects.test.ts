@@ -496,6 +496,28 @@ test('per-project radar: approval, opt-in, private config, own forum, dedupe, si
     await slash(FORUM, 'disable');
     assert.equal(await queue.runDueProjectRadarScan(now + 2 * 86_400_000), false);
 
+    // /status in a card thread (forum or text channel) shows the radar card and does not claim the thread.
+    for (const [threadId, name] of [['900000000000000001', 'Zebra'], [textCardThread, 'Yak']] as const) {
+      const status = await queue.handleSlashCommand({
+        commandName: 'status', options: {}, channelId: threadId,
+        guildId: ENV.DISCORD_GUILD_ID, userId: USER, interactionId: 'i', interactionToken: 't', applicationId: 'a',
+      });
+      const texts = [String(status.content)];
+      for (let i = 0; i < 2; i += 1) {
+        const toggled = await queue.handlePanelAction({
+          scope: 'status', action: 'toggle_pause', target: '', channelId: threadId, userId: USER, interactionId: 'i', interactionToken: 't',
+        });
+        texts.push(String(toggled.updatedCard?.content));
+      }
+      for (const text of texts) {
+        assert.match(text, new RegExp(`Project: \\*\\*${name}\\*\\*`));
+        assert.match(text, /Radar proposal: .*\nRadar session: `new`/);
+        assert.doesNotMatch(text, /Thread session/);
+      }
+      assert.equal(store.getThread(threadId), null);
+    }
+    assert.equal(store.getDaemonPaused(), false);
+
     // Chat inside a project card thread stays read-only although the project is turbo.
     queue.start();
     await queue.handleMessageCreate({
