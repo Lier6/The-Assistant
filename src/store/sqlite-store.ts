@@ -2227,6 +2227,43 @@ export class AssistantStore {
     return row ? mapWorktree(row) : null;
   }
 
+  listActiveWorktreesForThread(threadId: string, projectId?: string | null): WorktreeRecord[] {
+    const trimmedThread = threadId.trim();
+    if (!trimmedThread) return [];
+    if (projectId && projectId.trim()) {
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM worktrees
+           WHERE thread_id = ? AND project_id = ? AND status = 'active'
+           ORDER BY last_used_at DESC, created_at DESC`,
+        )
+        .all(trimmedThread, projectId.trim()) as unknown as WorktreeRow[];
+      return rows.map(mapWorktree);
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM worktrees
+         WHERE thread_id = ? AND status = 'active'
+         ORDER BY last_used_at DESC, created_at DESC`,
+      )
+      .all(trimmedThread) as unknown as WorktreeRow[];
+    return rows.map(mapWorktree);
+  }
+
+  listWorktreesByBranch(repoWorkdir: string, branchName: string): WorktreeRecord[] {
+    const trimmedRepo = repoWorkdir.trim();
+    const trimmedBranch = branchName.trim();
+    if (!trimmedRepo || !trimmedBranch) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM worktrees
+         WHERE repo_workdir = ? AND branch_name = ?
+         ORDER BY last_used_at DESC, created_at DESC`,
+      )
+      .all(trimmedRepo, trimmedBranch) as unknown as WorktreeRow[];
+    return rows.map(mapWorktree);
+  }
+
   findWorktreeByIdentifier(idOrBranchOrThread: string): WorktreeRecord | null {
     const target = idOrBranchOrThread.trim();
     if (!target) return null;

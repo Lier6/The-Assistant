@@ -89,6 +89,8 @@ export interface WorktreeStatusEntry {
   changedFiles: number;
   /** Commits on the branch that the base branch does not have. */
   unmergedCommits: number;
+  /** True when HEAD is detached or points to a different branch than recorded. */
+  detachedHead?: boolean;
 }
 
 export interface WorktreeCleanupResult {
@@ -677,9 +679,9 @@ export class WorktreeManager {
 
     // A branch this thread left behind (removed but kept, or directory lost) is picked up again.
     const previous = this.store
-      .listWorktrees({ status: 'all', limit: 500 })
+      .listWorktreesByBranch(repo.repoTopLevel, branch)
       // A dry run does not mark a lost directory orphaned, so also accept one that is gone.
-      .find((rec) => (rec.status !== 'active' || !fs.existsSync(rec.worktreePath)) && rec.branchName === branch && rec.repoWorkdir === repo.repoTopLevel);
+      .find((rec) => rec.status !== 'active' || !fs.existsSync(rec.worktreePath));
 
     // Fail-closed if branch already exists without such a record.
     const refCheck = await this.runGit([
@@ -908,7 +910,7 @@ export class WorktreeManager {
   }
 
   private async isMergedIntoBase(
-    repoTopLevel: string,
+    repoOrWorktreePath: string,
     branchOrSha: string,
     baseRef: string | null,
     baseSha: string,
@@ -918,13 +920,80 @@ export class WorktreeManager {
     const targetRef = baseRef || baseSha;
     const res = await this.runGit([
       '-C',
-      repoTopLevel,
+      repoOrWorktreePath,
       'merge-base',
       '--is-ancestor',
       branchOrSha,
       targetRef,
     ]);
     return res.exitCode === 0;
+  }
+
+  /**
+   * Check whether HEAD (and the recorded branch when HEAD is detached/switched) is merged
+   * into the base ref. Prevents detached-HEAD commits from looking `done`.
+   */
+  private async checkWorktreeMergeState(
+    realPath: string,
+    record: WorktreeRecord,
+    aheadCommits: number,
+  ): Promise<{ merged: boolean; headMerged: boolean; detachedHead: boolean; unmergedCommits: number }> {
+    const symRefRes = await this.runGit(['-C', realPath, 'symbolic-ref', '--short', '-q', 'HEAD']);
+    const headBranch = symRefRes.exitCode === 0 ? symRefRes.stdout.trim() : null;
+    const detachedHead = headBranch !== record.branchName;
+
+    // Pass -1 when detached/switched so merge-base --is-ancestor always runs even if aheadCommits === 0.
+    const headMerged = await this.isMergedIntoBase(
+      realPath,
+      'HEAD',
+      record.baseRef,
+      record.baseSha,
+      detachedHead ? -1 : aheadCommits,
+    );
+    if (!headMerged) {
+      return {
+        merged: false,
+        headMerged: false,
+        detachedHead,
+        unmergedCommits: Math.max(aheadCommits, 1),
+      };
+    }
+
+    if (detachedHead) {
+      const branchRef = `refs/heads/${record.branchName}`;
+      const branchAheadRes = await this.runGit([
+        '-C',
+        record.repoWorkdir,
+        'rev-list',
+        '--count',
+        `${record.baseSha}..${branchRef}`,
+      ]);
+      const branchAhead = branchAheadRes.exitCode === 0 ? Number(branchAheadRes.stdout.trim()) || 0 : 0;
+      if (branchAhead > 0) {
+        const branchMerged = await this.isMergedIntoBase(
+          record.repoWorkdir,
+          branchRef,
+          record.baseRef,
+          record.baseSha,
+          branchAhead,
+        );
+        if (!branchMerged) {
+          return {
+            merged: false,
+            headMerged: true,
+            detachedHead: true,
+            unmergedCommits: branchAhead,
+          };
+        }
+      }
+    }
+
+    return {
+      merged: true,
+      headMerged: true,
+      detachedHead,
+      unmergedCommits: 0,
+    };
   }
 
   /** Live git state of every active worktree. The DB flags are only as fresh as the last run. */
@@ -957,15 +1026,10 @@ export class WorktreeManager {
           const parsed = parsePorcelainStatus(statusRes.stdout);
           const ahead = Number(aheadRes.stdout.trim()) || 0;
           entry.changedFiles = statusRes.stdout.split('\n').filter(Boolean).length;
-          const merged = await this.isMergedIntoBase(
-            record.repoWorkdir,
-            record.branchName,
-            record.baseRef,
-            record.baseSha,
-            ahead,
-          );
-          entry.unmergedCommits = merged ? 0 : ahead;
-          entry.state = parsed.dirty ? 'dirty' : merged ? 'done' : 'unmerged';
+          const mergeState = await this.checkWorktreeMergeState(realPath, record, ahead);
+          entry.detachedHead = mergeState.detachedHead;
+          entry.unmergedCommits = mergeState.unmergedCommits;
+          entry.state = parsed.dirty ? 'dirty' : mergeState.merged ? 'done' : 'unmerged';
         }
       }
     } catch {
@@ -1033,14 +1097,13 @@ export class WorktreeManager {
     if (existsOnDisk) {
       const summary = await this.inspectRecordInternal(record, false);
       dirty = summary.dirty;
-      aheadCommits = summary.aheadCommits;
-      merged = await this.isMergedIntoBase(
-        record.repoWorkdir,
-        record.branchName,
-        record.baseRef,
-        record.baseSha,
-        aheadCommits,
+      const mergeState = await this.checkWorktreeMergeState(
+        summary.worktreePath,
+        record,
+        summary.aheadCommits,
       );
+      merged = mergeState.merged;
+      aheadCommits = mergeState.merged ? summary.aheadCommits : mergeState.unmergedCommits;
 
       if ((dirty || !merged) && !opts.force) {
         const reasons: string[] = [];
@@ -1050,7 +1113,11 @@ export class WorktreeManager {
           );
         }
         if (!merged) {
-          reasons.push(`${aheadCommits} unmerged local commit(s) on ${record.branchName}`);
+          reasons.push(
+            mergeState.detachedHead && !mergeState.headMerged
+              ? `${mergeState.unmergedCommits} unmerged local commit(s) on detached HEAD (expected branch ${record.branchName})`
+              : `${mergeState.unmergedCommits} unmerged local commit(s) on ${record.branchName}`,
+          );
         }
         throw new WorktreeError(
           'WORKTREE_DIRTY_OR_UNMERGED',

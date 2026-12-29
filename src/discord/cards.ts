@@ -3166,6 +3166,8 @@ export function buildWorktreeDetailPayload(input: {
   diffStat?: string;
   /** Set when removing needs a second click; explains what would be lost. */
   confirmWarning?: string;
+  /** Encodes the warned state so stale confirm clicks re-check before force-removing. */
+  confirmStateToken?: string;
 }): DiscordMessagePayload {
   const { item } = input;
   const state = describeWorktreeState(item);
@@ -3180,11 +3182,12 @@ export function buildWorktreeDetailPayload(input: {
 
   const buttons: DiscordMessageComponent[] = [];
   if (item.state !== 'running') {
+    const forceTarget = input.confirmStateToken ? `${item.id}@${input.confirmStateToken}` : item.id;
     buttons.push({
       type: 2,
       style: 4,
       label: input.confirmWarning ? 'Xác nhận xóa' : 'Xóa',
-      custom_id: buildPanelCustomId('worktree', input.confirmWarning ? 'force' : 'remove', item.id),
+      custom_id: buildPanelCustomId('worktree', input.confirmWarning ? 'force' : 'remove', input.confirmWarning ? forceTarget : item.id),
     });
   }
   buttons.push({ type: 2, style: 2, label: '← Danh sách', custom_id: buildPanelCustomId('worktree', 'refresh') });

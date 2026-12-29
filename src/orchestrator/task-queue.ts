@@ -3625,10 +3625,26 @@ export class SingleFlightTaskQueue {
         };
       }
       const action = sub || (event.options.action ?? 'list').trim().toLowerCase() || 'list';
-      // `target` defaults to the worktree of the thread the command is used in.
-      const target = (event.options.target ?? '').trim()
-        || this.store.getActiveWorktreeForThread(event.channelId)?.id
-        || '';
+      // `target` defaults to the worktree of the current thread only when unambiguous.
+      const explicitTarget = (event.options.target ?? '').trim();
+      let target = explicitTarget;
+      if (!target && (action === 'inspect' || action === 'remove')) {
+        const threadWorktrees = this.store.listActiveWorktreesForThread(event.channelId);
+        if (threadWorktrees.length === 1) {
+          target = threadWorktrees[0].id;
+        } else if (threadWorktrees.length > 1) {
+          const list = threadWorktrees
+            .slice(0, 10)
+            .map((w) => `- \`${w.id}\` (\`${w.branchName}\`${w.harness ? `, ${w.harness}` : ''})`)
+            .join('\n');
+          return {
+            content: redactSecrets(
+              `Thread này đang có **${threadWorktrees.length}** worktree đang mở — hãy chỉ rõ \`target:<id>\` (hoặc dùng \`/worktree list\`):\n${list}`,
+            ),
+            ephemeral: true,
+          };
+        }
+      }
       const confirm = (event.options.confirm ?? '').trim();
       const deleteBranch = (event.options.delete_branch ?? 'keep').trim().toLowerCase() === 'delete';
 
@@ -6232,7 +6248,10 @@ export class SingleFlightTaskQueue {
         };
       }
 
-      const id = (event.action === 'pick' ? event.values?.[0] : event.target)?.trim() ?? '';
+      const rawTarget = (event.action === 'pick' ? event.values?.[0] : event.target)?.trim() ?? '';
+      const tokenSep = event.action === 'force' ? rawTarget.indexOf('@') : -1;
+      const id = tokenSep >= 0 ? rawTarget.slice(0, tokenSep) : rawTarget;
+      const acknowledgedToken = tokenSep >= 0 ? rawTarget.slice(tokenSep + 1) : undefined;
       const record = id ? this.store.getWorktree(id) : null;
       if (!record || record.status !== 'active') {
         return { accepted: true, updatedCard: await this.buildWorktreeList('Worktree đó không còn nữa.') };
@@ -6253,17 +6272,45 @@ export class SingleFlightTaskQueue {
         if (entry.state === 'running') {
           return { accepted: true, updatedCard: buildWorktreeDetailPayload({ item }) };
         }
-        const force = event.action === 'force';
-        const safe = entry.state === 'done' && await manager.hasNoLocalFiles(record.worktreePath);
-        if (!force && !safe) {
-          const confirmWarning = entry.state === 'unmerged'
-            ? 'Có commit chưa merge. Xóa thư mục vẫn giữ nhánh.'
-            : entry.state === 'error'
-              ? 'Không đọc được trạng thái git. Xóa sẽ mất mọi file chưa commit.'
+        const noLocalFiles = entry.state !== 'error' && await manager.hasNoLocalFiles(record.worktreePath);
+        const currentToken = `${entry.state}.${noLocalFiles ? '0' : '1'}.${entry.detachedHead ? 'd' : 'b'}.${entry.changedFiles}.${entry.unmergedCommits}`;
+        const safe = entry.state === 'done' && noLocalFiles;
+        const confirmed = event.action === 'force' && acknowledgedToken === currentToken;
+        if (!safe && !confirmed) {
+          const stateChanged = event.action === 'force';
+          let confirmWarning: string;
+          if (entry.state === 'error') {
+            confirmWarning = 'Không đọc được trạng thái git. Xóa sẽ mất mọi file chưa commit và file local bị ignore (vd `.env`).';
+          } else if (entry.state === 'dirty') {
+            confirmWarning = entry.detachedHead
+              ? 'Worktree đang ở detached HEAD (lệch nhánh) và còn file chưa lưu. Xóa sẽ mất file chưa commit, file bị ignore (vd `.env`) và có thể mất commit chưa gắn nhánh.'
               : 'Xóa sẽ mất file chưa commit, gồm cả file bị ignore (vd `.env`). Nhánh chưa merge được giữ.';
-          return { accepted: true, updatedCard: buildWorktreeDetailPayload({ item, confirmWarning }) };
+          } else if (entry.state === 'unmerged') {
+            if (entry.detachedHead && !noLocalFiles) {
+              confirmWarning = 'Worktree đang ở detached HEAD (lệch nhánh) có commit chưa merge và còn file local bị ignore (vd `.env`). Xóa thư mục sẽ mất các file local và có thể làm mất commit chưa gắn nhánh.';
+            } else if (entry.detachedHead) {
+              confirmWarning = 'Worktree đang ở detached HEAD (lệch nhánh) có commit chưa merge. Xóa thư mục có thể làm mất các commit chưa gắn nhánh.';
+            } else if (!noLocalFiles) {
+              confirmWarning = 'Có commit chưa merge và còn file local bị ignore (vd `.env`). Xóa thư mục sẽ mất các file local nhưng vẫn giữ nhánh.';
+            } else {
+              confirmWarning = 'Có commit chưa merge. Xóa thư mục vẫn giữ nhánh.';
+            }
+          } else {
+            confirmWarning = 'Còn file local bị ignore (vd `.env`). Xóa sẽ mất hẳn các file này.';
+          }
+          if (stateChanged) {
+            confirmWarning = `Trạng thái worktree đã thay đổi kể từ lần cảnh báo trước. ${confirmWarning}`;
+          }
+          return {
+            accepted: true,
+            updatedCard: buildWorktreeDetailPayload({
+              item,
+              confirmWarning,
+              confirmStateToken: currentToken,
+            }),
+          };
         }
-        const removed = await manager.removeWorktree({ target: id, force });
+        const removed = await manager.removeWorktree({ target: id, force: !safe });
         return {
           accepted: true,
           updatedCard: await this.buildWorktreeList(

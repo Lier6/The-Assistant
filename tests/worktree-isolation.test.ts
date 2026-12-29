@@ -1207,3 +1207,265 @@ test('SingleFlightTaskQueue runs explicit isolation=worktree on a folder of git 
     safeRm(base);
   }
 });
+
+test('Worktree panel and commands protect .env, stale force clicks, detached HEAD, running/error states, and ambiguous threads', async () => {
+  const base = makeTempDir('ta-wt-hardening-');
+  const workspaces = path.join(base, 'workspaces');
+  const repoDir = path.join(workspaces, 'repo');
+  const wtRoot = path.join(workspaces, '.worktrees');
+  const store = new AssistantStore({ dbPath: ':memory:' });
+  let fakeNow = Date.UTC(2026, 11, 29, 0, 0, 0);
+
+  try {
+    initGitRepo(repoDir);
+    fs.writeFileSync(path.join(repoDir, '.gitignore'), '.env\n', 'utf8');
+    runGitSync(['add', '.gitignore'], repoDir);
+    runGitSync(['commit', '-m', 'chore: ignore env'], repoDir);
+
+    const workdirPolicy = loadWorkdirPolicy({ THE_ASSISTANT_WORKDIR: workspaces }, { requireDefaultWorkdir: true });
+    const worktreePolicy = loadWorktreePolicy(
+      { THE_ASSISTANT_WORKTREE_ROOT: wtRoot, THE_ASSISTANT_WORKTREE_MAX_ACTIVE: '10' },
+      workdirPolicy,
+    );
+    const manager = new WorktreeManager({ store, workdirPolicy, worktreePolicy, nowFn: () => fakeNow });
+    const orchestrator = new TheAssistantOrchestrator({
+      store,
+      policyGate: new PolicyGate({ maxConsecutiveErrors: 2 }),
+      hitlNotifier: {
+        async sendHandoffCard() {
+          return { channelId: '600000000000000001', messageId: 'hitl_hardening' };
+        },
+      },
+    });
+    const engine = new TaskExecutionEngine({
+      store,
+      orchestrator,
+      adapterRegistry: new AdapterRegistry({ adapters: {} }),
+      workdirPolicy,
+      worktreeManager: manager,
+      defaultIsolation: 'none',
+      agyCliBin: 'agy',
+      skipBinaryExistsCheck: true,
+    });
+    const queue = new SingleFlightTaskQueue({
+      store,
+      engine,
+      workdirPolicy,
+      worktreeManager: manager,
+      defaultIsolation: 'none',
+    });
+
+    const proj = store.upsertProject({ name: 'repo', discordChannelId: '600000000000000001', workdir: repoDir });
+    const makeWt = (
+      threadId: string,
+      opts: { perHarnessWorktree?: boolean; harness?: 'agy' | 'claude' | 'codex'; taskId?: string } = {},
+    ) => {
+      store.upsertThread({ threadId, projectId: proj.id, title: `Thread ${threadId}` });
+      return manager.prepareWorktree({
+        repoWorkdir: repoDir,
+        projectId: proj.id,
+        projectName: 'repo',
+        threadId,
+        ...opts,
+      });
+    };
+    const commitFile = (cwd: string, file: string) => {
+      fs.writeFileSync(path.join(cwd, file), `${file}\n`, 'utf8');
+      runGitSync(['add', file], cwd);
+      runGitSync(['commit', '-m', `feat: ${file}`], cwd);
+    };
+    const panel = (action: string, extra: { target?: string; values?: string[] } = {}) =>
+      queue.handlePanelAction({
+        scope: 'worktree',
+        action,
+        ...extra,
+        channelId: '600000000000000001',
+        userId: 'u1',
+        interactionId: 'p-h',
+        interactionToken: 'ptok-h',
+      });
+    const slash = (channelId: string, options: Record<string, string>) =>
+      queue.handleSlashCommand({
+        commandName: 'worktree',
+        options,
+        guildId: 'g1',
+        channelId,
+        userId: 'u1',
+        interactionId: 's-h',
+        interactionToken: 'stok-h',
+        applicationId: 'app1',
+      });
+    const extractForceTarget = (card: unknown): string => {
+      const m = JSON.stringify(card).match(/panel:worktree:force:([^"]+)/);
+      assert.ok(m, `Expected force button custom_id in ${JSON.stringify(card)}`);
+      return m[1];
+    };
+
+    // 1. unmerged + ignored .env warns about BOTH and keeps .env on disk.
+    const unmergedEnv = await makeWt('700000000000000001');
+    commitFile(unmergedEnv.worktreePath, 'feat.txt');
+    fs.writeFileSync(path.join(unmergedEnv.worktreePath, '.env'), 'SECRET_KEEP=1\n', 'utf8');
+    const unmergedEnvWarn = await panel('remove', { target: unmergedEnv.worktreeId });
+    assert.match(unmergedEnvWarn.updatedCard?.content ?? '', /commit chưa merge/i);
+    assert.match(unmergedEnvWarn.updatedCard?.content ?? '', /\.env/);
+    assert.equal(fs.readFileSync(path.join(unmergedEnv.worktreePath, '.env'), 'utf8'), 'SECRET_KEEP=1\n');
+    assert.ok(store.getWorktree(unmergedEnv.worktreeId)?.status === 'active');
+
+    // 2. Stale force button (state changed) and legacy force button (no token) re-prompt instead of deleting.
+    const forceFlow = await makeWt('700000000000000002');
+    commitFile(forceFlow.worktreePath, 'wip.txt');
+    const firstWarn = await panel('remove', { target: forceFlow.worktreeId });
+    const staleForceTarget = extractForceTarget(firstWarn.updatedCard);
+    assert.ok(staleForceTarget.includes('@'));
+
+    // Legacy tokenless force click must re-prompt.
+    const legacyRes = await panel('force', { target: forceFlow.worktreeId });
+    assert.match(legacyRes.updatedCard?.content ?? '', /đã thay đổi/);
+    assert.equal(store.getWorktree(forceFlow.worktreeId)?.status, 'active');
+
+    // Mutate worktree with an uncommitted file after the first warning.
+    fs.writeFileSync(path.join(forceFlow.worktreePath, 'unsaved.txt'), 'draft\n', 'utf8');
+    const staleRes = await panel('force', { target: staleForceTarget });
+    assert.match(staleRes.updatedCard?.content ?? '', /đã thay đổi/);
+    assert.match(staleRes.updatedCard?.content ?? '', /\.env/);
+    assert.equal(fs.existsSync(path.join(forceFlow.worktreePath, 'unsaved.txt')), true);
+    assert.equal(store.getWorktree(forceFlow.worktreeId)?.status, 'active');
+
+    // Fresh token removes the worktree.
+    const freshForceTarget = extractForceTarget(staleRes.updatedCard);
+    assert.notEqual(freshForceTarget, staleForceTarget);
+    const removedRes = await panel('force', { target: freshForceTarget });
+    assert.match(removedRes.updatedCard?.content ?? '', /Đã xóa/);
+    assert.equal(store.getWorktree(forceFlow.worktreeId)?.status, 'cleaned');
+
+    // 3. /worktree remove with ONLY ignored .env requires confirm:<id>.
+    const envOnly = await makeWt('700000000000000003');
+    fs.writeFileSync(path.join(envOnly.worktreePath, '.env'), 'ONLY_ENV=1\n', 'utf8');
+    const envOnlyInspect = await slash('700000000000000003', { action: 'inspect' });
+    assert.match(envOnlyInspect.content, new RegExp(envOnly.worktreeId));
+    const envOnlyReject = await slash('700000000000000003', { action: 'remove' });
+    assert.match(envOnlyReject.content, /\.env/);
+    assert.match(envOnlyReject.content, new RegExp(`confirm:${envOnly.worktreeId}`));
+    assert.equal(fs.existsSync(path.join(envOnly.worktreePath, '.env')), true);
+    const envOnlyOk = await slash('700000000000000003', { action: 'remove', confirm: envOnly.worktreeId });
+    assert.match(envOnlyOk.content, /Removed worktree/);
+    assert.equal(store.getWorktree(envOnly.worktreeId)?.status, 'cleaned');
+
+    // 4. Thread with 2 active worktrees refuses to guess target for both inspect and remove.
+    const multiA = await makeWt('700000000000000004', { perHarnessWorktree: true, harness: 'agy', taskId: 'task-multi-a' });
+    commitFile(multiA.worktreePath, 'a.txt');
+    const multiB = await makeWt('700000000000000004', { perHarnessWorktree: true, harness: 'claude', taskId: 'task-multi-b' });
+    const multiInspect = await slash('700000000000000004', { action: 'inspect' });
+    assert.match(multiInspect.content, new RegExp(multiA.worktreeId));
+    assert.match(multiInspect.content, new RegExp(multiB.worktreeId));
+    assert.match(multiInspect.content, /target:<id>/);
+    const multiRemove = await slash('700000000000000004', { action: 'remove' });
+    assert.match(multiRemove.content, new RegExp(multiA.worktreeId));
+    assert.match(multiRemove.content, new RegExp(multiB.worktreeId));
+    assert.equal(store.getWorktree(multiA.worktreeId)?.status, 'active');
+    assert.equal(store.getWorktree(multiB.worktreeId)?.status, 'active');
+
+    // 5. running and error states.
+    const runningWt = await makeWt('700000000000000005');
+    const runningTask = store.enqueueTask({
+      prompt: 'long task',
+      workdir: repoDir,
+      source: 'test',
+      requestedBy: 'u1',
+      worktreeId: runningWt.worktreeId,
+    });
+    store.claimNextQueuedTask(runningTask.id);
+    const runningEntry = await manager.readStatus(store.getWorktree(runningWt.worktreeId)!);
+    assert.equal(runningEntry.state, 'running');
+    const runningList = await slash('600000000000000001', { action: 'list' });
+    assert.match(runningList.content, /🔵 đang chạy/);
+    const runningPick = await panel('pick', { values: [runningWt.worktreeId] });
+    assert.doesNotMatch(JSON.stringify(runningPick.updatedCard), /panel:worktree:(remove|force):/);
+    const runningRemove = await panel('remove', { target: runningWt.worktreeId });
+    assert.doesNotMatch(JSON.stringify(runningRemove.updatedCard), /panel:worktree:(remove|force):/);
+    assert.equal(store.getWorktree(runningWt.worktreeId)?.status, 'active');
+
+    const errorWt = await makeWt('700000000000000006');
+    safeRm(errorWt.worktreePath);
+    const errorEntry = await manager.readStatus(store.getWorktree(errorWt.worktreeId)!);
+    assert.equal(errorEntry.state, 'error');
+    const errorList = await slash('600000000000000001', { action: 'list' });
+    assert.match(errorList.content, /❌ lỗi/);
+    const errorWarn = await panel('remove', { target: errorWt.worktreeId });
+    assert.match(errorWarn.updatedCard?.content ?? '', /Không đọc được trạng thái git/);
+    assert.match(errorWarn.updatedCard?.content ?? '', /\.env/);
+    assert.equal(store.getWorktree(errorWt.worktreeId)?.status, 'active');
+
+    // 6. Detached HEAD commit is treated as unmerged (not done).
+    const detachedWt = await makeWt('700000000000000007');
+    runGitSync(['checkout', '--detach', 'HEAD'], detachedWt.worktreePath);
+    commitFile(detachedWt.worktreePath, 'detached.txt');
+    const detachedEntry = await manager.readStatus(store.getWorktree(detachedWt.worktreeId)!);
+    assert.equal(detachedEntry.state, 'unmerged');
+    assert.equal(detachedEntry.detachedHead, true);
+    assert.equal(detachedEntry.unmergedCommits, 1);
+
+    fakeNow += 2 * 3_600_000;
+    const cleanup = await manager.cleanupWorktrees({ allClean: true });
+    assert.equal(cleanup.removed.some((r) => r.id === detachedWt.worktreeId), false);
+    assert.ok(cleanup.skippedDirtyOrUnmerged.some((s) => s.id === detachedWt.worktreeId));
+    await assert.rejects(
+      () => manager.removeWorktree({ target: detachedWt.worktreeId, force: false }),
+      (err: unknown) => err instanceof WorktreeError && err.code === 'WORKTREE_DIRTY_OR_UNMERGED' && /detached HEAD/.test(err.message),
+    );
+    const detachedWarn = await panel('remove', { target: detachedWt.worktreeId });
+    assert.match(detachedWarn.updatedCard?.content ?? '', /detached HEAD/);
+    assert.equal(store.getWorktree(detachedWt.worktreeId)?.status, 'active');
+  } finally {
+    store.close();
+    safeRm(base);
+  }
+});
+
+test('createOrReuseWorktree resumes a kept branch even after 500+ newer worktree records', async () => {
+  const base = makeTempDir('ta-wt-resume-500-');
+  const workspaces = path.join(base, 'workspaces');
+  const repoDir = path.join(workspaces, 'repo');
+  const store = new AssistantStore({ dbPath: ':memory:' });
+  const baseTime = Date.UTC(2026, 11, 20, 0, 0, 0);
+
+  try {
+    initGitRepo(repoDir);
+    const workdirPolicy = loadWorkdirPolicy({ THE_ASSISTANT_WORKDIR: workspaces }, { requireDefaultWorkdir: true });
+    const worktreePolicy = loadWorktreePolicy(
+      { THE_ASSISTANT_WORKTREE_ROOT: path.join(workspaces, '.worktrees') },
+      workdirPolicy,
+    );
+    const manager = new WorktreeManager({ store, workdirPolicy, worktreePolicy, nowFn: () => baseTime });
+    const proj = store.upsertProject({ name: 'repo', discordChannelId: '800000000000000001', workdir: repoDir });
+    const threadId = '800000000000000099';
+    store.upsertThread({ threadId, projectId: proj.id, title: 'Old kept branch thread' });
+
+    const initial = await manager.prepareWorktree({ repoWorkdir: repoDir, projectId: proj.id, projectName: 'repo', threadId });
+    fs.writeFileSync(path.join(initial.worktreePath, 'kept.txt'), 'keep\n', 'utf8');
+    runGitSync(['add', 'kept.txt'], initial.worktreePath);
+    runGitSync(['commit', '-m', 'feat: keep'], initial.worktreePath);
+    await manager.removeWorktree({ target: initial.worktreeId, force: true });
+
+    for (let i = 0; i < 510; i++) {
+      store.createWorktree({
+        projectId: proj.id,
+        repoWorkdir: fs.realpathSync(repoDir),
+        worktreePath: path.join(workspaces, '.worktrees', 'repo', `hist-${i}`),
+        branchName: `work/repo/t-hist-${i}`,
+        baseRef: 'main',
+        baseSha: initial.baseSha,
+        status: 'cleaned',
+        lastUsedAt: new Date(baseTime + (i + 1) * 1000).toISOString(),
+      });
+    }
+
+    const resumed = await manager.prepareWorktree({ repoWorkdir: repoDir, projectId: proj.id, projectName: 'repo', threadId });
+    assert.equal(resumed.branch, initial.branch);
+    assert.equal(resumed.baseSha, initial.baseSha);
+    assert.equal(fs.existsSync(path.join(resumed.worktreePath, 'kept.txt')), true);
+  } finally {
+    store.close();
+    safeRm(base);
+  }
+});
