@@ -3416,17 +3416,23 @@ export class AssistantStore {
     return this.findHotRepoProposalByDecisionNote(`task_created:${trimmed}`);
   }
 
+  /**
+   * Also matches a thread opened from a project radar card in a text channel: Discord gives such a
+   * thread the ID of its card message.
+   */
   findHotRepoProposalByChannelId(channelId: string): ProposalRecord | null {
     const trimmed = channelId.trim();
     if (!trimmed) return null;
     const row = this.db
       .prepare(
         `SELECT * FROM proposals
-         WHERE kind = 'hot_repo' AND discord_channel_id = ?
+         WHERE kind = 'hot_repo'
+           AND (discord_channel_id = ?
+             OR (discord_message_id = ? AND json_extract(payload_json, '$.radarProjectId') IS NOT NULL))
          ORDER BY updated_at DESC, created_at DESC
          LIMIT 1`,
       )
-      .get(trimmed) as unknown as ProposalRow | undefined;
+      .get(trimmed, trimmed) as unknown as ProposalRow | undefined;
     return row ? mapProposal(row) : null;
   }
 
@@ -3673,6 +3679,29 @@ export class AssistantStore {
       }
     }
     return null;
+  }
+
+  /** Every repo that ever got a card, whatever the owner decided. Lower-cased. */
+  listHotRepoFullNames(): Set<string> {
+    const rows = this.db
+      .prepare("SELECT title, payload_json FROM proposals WHERE kind = 'hot_repo'")
+      .all() as unknown as Array<{ title: string; payload_json: string }>;
+    return new Set(rows.map((row) => {
+      let name: unknown;
+      try {
+        name = (JSON.parse(row.payload_json) as { repoFullName?: unknown } | null)?.repoFullName;
+      } catch {
+        name = null;
+      }
+      return (typeof name === 'string' ? name : row.title).trim().toLowerCase();
+    }));
+  }
+
+  /** Forget a radar card that never reached Discord, so a later scan can offer it again. */
+  deleteUnpostedHotRepoProposal(id: string): void {
+    this.db
+      .prepare("DELETE FROM proposals WHERE id = ? AND kind = 'hot_repo' AND status = 'pending' AND discord_message_id IS NULL")
+      .run(id);
   }
 
   findProposalByRepoFullName(repoFullName: string): ProposalRecord | null {

@@ -447,13 +447,7 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
     ? new HotRepoRadarScheduler({
         store,
         config: options.radarOptions,
-        onTriggerScan: async () =>
-          taskQueue.runHotRepoRadarScan({
-            targetChannelId: options.radarOptions?.fallbackChannelId || options.discordConfig.channelId,
-            guildId: options.discordConfig.guildId,
-            source: 'scheduler:weekly-radar',
-            useRadarForum: true,
-          }),
+        onProjectTick: async (nowMs) => taskQueue.runDueProjectRadarScan(nowMs),
         onLog: emitLog,
       })
     : undefined;

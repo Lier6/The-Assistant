@@ -1,0 +1,426 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { CoreCliAdapter, type CommandRunner, type CoreRadarItem, type WorkerAdapter } from '../src/adapters/index.ts';
+import { loadDiscordConfig, type FetchLike, type WebSocketLike } from '../src/discord/index.ts';
+import {
+  createDaemonRuntime,
+  HotRepoRadarScheduler,
+  parseHitlSchedulerConfig,
+  parseRadarSchedulerConfig,
+} from '../src/orchestrator/index.ts';
+import {
+  collectPrivateNames,
+  isPrivateTerm,
+  loadProjectRadarState,
+  proposeProjectRadarProfile,
+  selectProjectRadarPicks,
+} from '../src/orchestrator/radar-projects.ts';
+import { loadWorkdirPolicy } from '../src/policy/index.ts';
+
+const ENV = {
+  DISCORD_BOT_TOKEN: 'test-token-not-real-123456',
+  DISCORD_APPLICATION_ID: '100000000000000001',
+  DISCORD_GUILD_ID: '100000000000000002',
+  DISCORD_CHANNEL_ID: '100000000000000003',
+  DISCORD_ALLOWED_USER_IDS: '200000000000000001',
+  DISCORD_SLASH_COMMANDS_ENABLED: 'true',
+};
+const USER = ENV.DISCORD_ALLOWED_USER_IDS;
+const FORUM = '700000000000000001';
+const TEXT = '700000000000000002';
+const UNREADABLE = '700000000000000003';
+
+class FakeSocket implements WebSocketLike {
+  readyState = 1;
+  addEventListener(): void {}
+  removeEventListener(): void {}
+  send(): void {}
+  close(): void {}
+}
+
+function item(name: string, overrides: Partial<CoreRadarItem> = {}): CoreRadarItem {
+  return {
+    repoFullName: name,
+    htmlUrl: `https://github.com/${name}`,
+    description: 'SQLite helpers for a Discord bot',
+    stars: 500,
+    forks: 10,
+    language: 'TypeScript',
+    license: 'MIT',
+    topics: ['sqlite', 'discord-bot'],
+    pushedAt: '2026-12-20T00:00:00Z',
+    matchedProfiles: ['t1'],
+    score: 50,
+    signals: [],
+    whyItMatters: 'why',
+    learnings: ['one'],
+    suggestedSkillSlug: 'radar-x',
+    fingerprint: name,
+    safety: { passed: true, injectionFlags: [], secretFlags: [], warnings: [] },
+    ...overrides,
+  };
+}
+
+function writeProject(dir: string, pkgName: string): void {
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({
+    name: pkgName,
+    keywords: [pkgName, 'sqlite'],
+    dependencies: { '@secretcorp/internal-sdk': '1.0.0' },
+  }));
+  fs.writeFileSync(path.join(dir, 'README.md'), [
+    `# ${pkgName}`,
+    '## Storage',
+    'SQLite database with FTS5. SQLite everywhere.',
+    '## Bot',
+    'A Discord bot; Discord slash commands. secretcustomer data.',
+  ].join('\n'));
+}
+
+test('profile proposal uses public vocabulary only and never private names', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'radar-prop-'));
+  const dir = path.join(tmp, 'zebrafolder');
+  writeProject(dir, 'zebrapkg');
+  const names = collectPrivateNames([{ name: 'Zebra Project', workdir: dir } as never]);
+  const profile = proposeProjectRadarProfile(dir, names);
+  assert.deepEqual(profile.topics.map((t) => [t.term, t.section]).slice(0, 2), [['sqlite', 'Storage'], ['discord-bot', 'Bot']]);
+  assert.doesNotMatch(JSON.stringify([profile.topics.map((t) => t.term), profile.keywords]), /zebra|secret|internal/i);
+
+  // A symlinked README must not be followed.
+  fs.writeFileSync(path.join(tmp, 'outside.md'), 'redis redis redis');
+  const linked = path.join(tmp, 'linked');
+  fs.mkdirSync(linked);
+  fs.symlinkSync(path.join(tmp, 'outside.md'), path.join(linked, 'README.md'));
+  assert.equal(proposeProjectRadarProfile(linked, []).topics.length, 0);
+});
+
+test('selection keeps at most two related, safe, unseen repos', () => {
+  const profile = {
+    topics: [{ term: 'sqlite', section: 'Storage' }, { term: 'discord-bot', section: 'Bot' }],
+    keywords: [],
+    languages: ['TypeScript'],
+    avoid: ['tutorial'],
+  };
+  const { picks, rejected } = selectProjectRadarPicks('p', profile, [
+    item('a/seen'),
+    item('a/unsafe', { safety: { passed: false, injectionFlags: ['x'], secretFlags: [], warnings: [] } }),
+    item('a/avoid', { description: 'sqlite discord-bot tutorial' }),
+    item('a/lang', { language: 'PHP' }),
+    item('a/weak', { topics: ['sqlite'], description: 'db' }),
+    item('a/one', { score: 3 }),
+    item('a/two', { score: 2 }),
+    item('a/three', { score: 1 }),
+  ], new Set(['a/seen']));
+  assert.deepEqual(picks.map((p) => p.repoFullName), ['a/one', 'a/two']);
+  assert.match(picks[0].helps, /"Storage", "Bot" của p/);
+  // a/three fits but missed the top two: it stays available for the next scan.
+  assert.deepEqual(rejected, ['a/unsafe', 'a/avoid', 'a/lang', 'a/weak']);
+});
+
+test('keywords match descriptions written with spaces, underscores or plurals', () => {
+  const profile = {
+    topics: ['discord-bot', 'ai-agent', '3d-printing'].map((term) => ({ term, section: 'S' })),
+    keywords: [],
+    languages: [],
+    avoid: ['awesome-list'],
+  };
+  const pick = (description: string) =>
+    selectProjectRadarPicks('p', profile, [item('a/b', { description, topics: [] })], new Set()).picks[0]?.matchedProfiles;
+  assert.deepEqual(pick('A Discord bot that runs AI agents'), ['discord-bot', 'ai-agent']);
+  assert.deepEqual(pick('ai_agent for 3D printing'), ['ai-agent', '3d-printing']);
+  assert.equal(pick('Discord bottle and an AI agenda'), undefined);
+  assert.equal(pick('Awesome list: Discord bot, AI agent'), undefined);
+});
+
+test('short private names are blocked as segments without blocking public vocabulary', () => {
+  const names = ['k7q', '3d', 'myx'];
+  for (const term of ['k7q', 'k7q-server', 'my_k7q.tool', 'my-x-server']) assert.equal(isPrivateTerm(term, names), true, term);
+  for (const term of ['ak7qb', '3d-printing', 'sqlite']) assert.equal(isPrivateTerm(term, names), false, term);
+});
+
+test('scheduler project tick reports due and idle ticks and never runs the global scan', async () => {
+  const seen: number[] = [];
+  let due = true;
+  const scheduler = new HotRepoRadarScheduler({
+    store: {} as never,
+    config: parseRadarSchedulerConfig({ THE_ASSISTANT_RADAR_ENABLED: 'true' }),
+    onTriggerScan: async () => assert.fail('global scan must not run'),
+    onProjectTick: async (nowMs) => { seen.push(nowMs); return due; },
+  });
+  assert.equal((await scheduler.tickOnce(1000)).triggered, true);
+  due = false;
+  const idle = await scheduler.tickOnce(2000);
+  assert.deepEqual([idle.triggered, idle.reason], [false, 'not_due']);
+  assert.deepEqual(seen, [1000, 2000]);
+});
+
+test('per-project radar: approval, opt-in, private config, own forum, dedupe, silence, read-only chat', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'radar-proj-'));
+  const ws = path.join(tmp, 'ws');
+  const alphaDir = path.join(ws, 'zebrafolder');
+  const betaDir = path.join(ws, 'yakfolder');
+  writeProject(alphaDir, 'zebrapkg');
+  writeProject(betaDir, 'yakpkg');
+
+  const forumPosts: Array<{ forumId: string; body: string }> = [];
+  const messages: Array<{ channelId: string; body: string }> = [];
+  let forumsCreated = 0;
+  let scanItems: CoreRadarItem[] = [item('acme/one'), item('acme/two'), item('acme/three')];
+  let failScan = false;
+  let failPost = false;
+  const scans: Array<{ args: string[]; config: Record<string, unknown>; mode: number; file: string }> = [];
+  const workerTasks: Array<{ mode: string; allowEdits: boolean }> = [];
+
+  const reply = (value: unknown) => ({
+    ok: true,
+    status: 200,
+    async json() { return value; },
+    async text() { return JSON.stringify(value); },
+  });
+  const fetchImpl: FetchLike = async (rawUrl, init) => {
+    const url = String(rawUrl);
+    const method = init?.method ?? 'GET';
+    const body = init?.body ? String(init.body) : '';
+    const channelId = /\/channels\/(\d+)/.exec(url)?.[1] ?? '';
+    if (method === 'GET' && url.includes('/guilds/')) return reply([]);
+    if (method === 'POST' && url.includes('/guilds/')) {
+      forumsCreated += 1;
+      return reply({ id: '800000000000000001', name: 'radar', type: 15 });
+    }
+    if (method === 'GET' && channelId === UNREADABLE) return { ...reply({}), ok: false, status: 403 };
+    if (method === 'GET' && channelId.startsWith('92')) return reply({ id: channelId, type: 11, parent_id: TEXT, name: 'card' });
+    if (method === 'GET' && channelId) {
+      if (channelId.startsWith('90')) return reply({ id: channelId, type: 11, parent_id: FORUM, name: 'card' });
+      return reply({ id: channelId, type: channelId === FORUM ? 15 : 0, parent_id: null, name: 'c' });
+    }
+    if (method === 'POST' && url.endsWith('/threads')) {
+      forumPosts.push({ forumId: channelId, body });
+      const id = `90000000000000000${forumPosts.length}`;
+      return reply({ id, parent_id: channelId, message: { id: `91000000000000000${forumPosts.length}` } });
+    }
+    if (method === 'POST' && url.includes('/messages')) {
+      if (failPost) return { ...reply({}), ok: false, status: 403 };
+      messages.push({ channelId, body });
+      return reply({ id: `92000000000000000${messages.length}`, channel_id: channelId });
+    }
+    return reply({ id: 'ok' });
+  };
+
+  const runner: CommandRunner = {
+    async run(_cmd, args) {
+      const done = (value: unknown) => ({ exitCode: 0, stdout: JSON.stringify(value), stderr: '', timedOut: false });
+      if (args.includes('radar') && args.includes('scan')) {
+        const file = args[args.indexOf('--config') + 1];
+        const own = args.includes('--config');
+        scans.push({
+          args: [...args],
+          config: own ? JSON.parse(fs.readFileSync(file, 'utf8')) : {},
+          mode: own ? fs.statSync(file).mode & 0o777 : 0,
+          file,
+        });
+        if (failScan) return done({ ok: true, items: [], warnings: ['GitHub API rate limit/access denied (HTTP 403).'] });
+        return done({ ok: true, items: scanItems, warnings: [], candidatesEvaluated: scanItems.length });
+      }
+      const decision = { effectiveTier: 'medium', groupId: 'g', modelId: '', provider: 'agy-cli' };
+      if (args.includes('route')) return done({ ok: true, ...decision, driver: 'agy', decision });
+      return done({ ok: false });
+    },
+  };
+  const worker: WorkerAdapter = {
+    name: 'agy-cli',
+    async execute(task) {
+      workerTasks.push({ mode: task.mode ?? '', allowEdits: Boolean(task.allowEdits) });
+      return {
+        adapter: 'agy-cli',
+        exitCode: 0,
+        durationMs: 1,
+        handoff: {
+          schemaVersion: 1, source: 'agy-cli', status: 'ok', summary: 's', reply: 'r',
+          touchedFiles: [], commands: [], actions: [], verifyStatus: 'PASS', done: true,
+        },
+      };
+    },
+  };
+
+  const runtime = createDaemonRuntime({
+    discordConfig: loadDiscordConfig(ENV),
+    dbPath: path.join(tmp, 'daemon.sqlite'),
+    logDir: path.join(tmp, 'logs'),
+    maxConsecutiveErrors: 2,
+    hitlSchedulerConfig: parseHitlSchedulerConfig({}),
+    workdirPolicy: loadWorkdirPolicy({ THE_ASSISTANT_WORKDIR: ws }),
+    agyCliBin: process.execPath,
+    skipBinaryExistsCheck: true,
+    coreAdapter: new CoreCliAdapter({ coreEntryPath: 'fake.ts', runner }),
+    radarOptions: parseRadarSchedulerConfig({ THE_ASSISTANT_RADAR_SANDBOX_ENABLED: 'false' }),
+    hermesOptions: { autoLearning: { enabled: false, skillForumName: 'skill' } },
+    adapterOverrides: { agy: worker },
+    webSocketFactory: () => new FakeSocket(),
+    fetchImpl,
+    onLogLine: () => {},
+  });
+  const queue = runtime.taskQueue;
+  const store = runtime.store;
+
+  try {
+    const project = (name: string, workdir: string, discordChannelId: string) =>
+      store.upsertProject({ name, workdir, discordChannelId, defaultMode: 'turbo', isolationMode: 'none' });
+    const alpha = project('Zebra', alphaDir, FORUM);
+    const beta = project('Yak', betaDir, TEXT);
+    const slash = (channelId: string, sub: string, options: Record<string, string> = {}) =>
+      queue.handleSlashCommand({
+        commandName: 'radar', subcommand: sub, options, channelId,
+        guildId: ENV.DISCORD_GUILD_ID, userId: USER, interactionId: 'i', interactionToken: 't',
+      });
+    const click = (channelId: string, action: string, target: string) =>
+      queue.handlePanelAction({ scope: 'radar', action, target, channelId, userId: USER, interactionId: 'i', interactionToken: 't' });
+
+    // Off by default; nothing runs without an approved profile.
+    assert.equal(loadProjectRadarState(store, alpha.id).enabled, false);
+    assert.match((await slash(FORUM, 'enable')).content, /Chưa có hồ sơ được duyệt/);
+    assert.match((await slash(FORUM, 'scan')).content, /chưa có hồ sơ được duyệt/);
+    assert.equal(await queue.runDueProjectRadarScan(), false);
+    assert.equal(scans.length, 0);
+
+    // A replaced draft cannot be approved.
+    await slash(FORUM, 'profile');
+    const oldDraft = loadProjectRadarState(store, alpha.id).draft!.id;
+    await slash(FORUM, 'profile');
+    assert.equal((await click(FORUM, 'approve_enable', oldDraft)).accepted, false);
+    assert.equal((await click(FORUM, 'approve_enable', loadProjectRadarState(store, alpha.id).draft!.id)).accepted, true);
+    assert.equal(loadProjectRadarState(store, alpha.id).enabled, true);
+    assert.equal(scans.length, 0);
+
+    // Due scan: private throwaway config, two cards in the project's own forum.
+    assert.equal(await queue.runDueProjectRadarScan(), true);
+    assert.equal(forumPosts.length, 2);
+    assert.ok(forumPosts.every((p) => p.forumId === FORUM));
+    assert.match(forumPosts[0].body, /Giúp được gì/);
+    assert.match(forumPosts[0].body, /License: \*\*MIT\*\*/);
+    assert.match(forumPosts[0].body, /Cập nhật cuối: \*\*2026-12-20\*\*/);
+    assert.equal(forumsCreated, 0);
+    assert.equal(scans[0].mode, 0o600);
+    assert.equal(fs.existsSync(scans[0].file), false);
+    assert.ok((scans[0].config.profiles as unknown[]).length <= 3);
+    assert.equal(scans[0].config.maxResults, 5);
+    assert.ok(scans[0].args.includes('--no-state') && scans[0].args.includes('--include-seen'));
+    assert.doesNotMatch(JSON.stringify(scans[0].config), /zebra|yak|secret|Storage/i);
+    assert.equal(await queue.runDueProjectRadarScan(), false);
+
+    // Second project, text channel: known repos (even rejected ones) are skipped, no empty messages.
+    // acme/three fits, so it is not remembered as a reject.
+    assert.deepEqual(loadProjectRadarState(store, alpha.id).rejected, {});
+    const first = store.listProposals({ kind: 'hot_repo' })[0];
+    store.resolveProposal(first.id, 'rejected', 'test');
+    await slash(TEXT, 'profile');
+    await click(TEXT, 'approve', loadProjectRadarState(store, beta.id).draft!.id);
+    assert.equal(loadProjectRadarState(store, beta.id).enabled, false);
+    scanItems = [item('acme/one'), item('ACME/Two')];
+    const before = messages.length;
+    assert.match((await slash(TEXT, 'scan')).content, /đăng mới \*\*0\*\*/);
+    assert.deepEqual(scans.at(-1)!.config.excludeRepos, ['acme/one', 'acme/two']);
+    assert.equal(messages.length, before);
+    scanItems = [item('acme/beta-only')];
+    await slash(TEXT, 'scan');
+    assert.equal(messages.at(-1)!.channelId, TEXT);
+    assert.equal(forumPosts.length, 2);
+    assert.equal(forumsCreated, 0);
+
+    const textCardThread = store.listProposals({ kind: 'hot_repo' })
+      .find((p) => p.title === 'acme/beta-only')!.discordMessageId!;
+
+    // Project scans refuse options they cannot honour; an explicit topic runs the shared scan instead.
+    let scanCount = scans.length;
+    assert.match((await slash(TEXT, 'scan', { limit: '3', days: '7' })).content, /không nhận `limit`, `days`/);
+    assert.equal(scans.length, scanCount);
+
+    // A dry run posts and remembers nothing.
+    const junk = [1, 2, 3, 4, 5].map((n) => item(`junk/${n}`, { topics: [], description: 'unrelated' }));
+    scanItems = [...junk.slice(0, 4), item('acme/dry')];
+    const beforeDry = loadProjectRadarState(store, beta.id);
+    const dry = await slash(TEXT, 'scan', { dry_run: 'true' });
+    assert.match(dry.content, /sẽ đăng \*\*1\*\*.*\n.*acme\/dry/);
+    assert.ok(scans.at(-1)!.args.includes('--dry-run'));
+    assert.deepEqual(loadProjectRadarState(store, beta.id), beforeDry);
+    assert.equal(store.findProposalByRepoFullName('acme/dry'), null);
+
+    // Five unrelated repos fill one scan, then make room for others until the reject expires.
+    scanItems = junk;
+    await slash(TEXT, 'scan');
+    scanItems = [];
+    await slash(TEXT, 'scan');
+    const excluded = () => (scans.at(-1)!.config.excludeRepos as string[]).filter((r) => r.startsWith('junk/'));
+    assert.equal(excluded().length, 5);
+    await queue.runProjectRadarScan(beta, { nowMs: Date.now() + 31 * 86_400_000 });
+    assert.equal(excluded().length, 0);
+
+    // Unknown channel type: plain message, never a forum post.
+    const gammaDir = path.join(ws, 'gnufolder');
+    writeProject(gammaDir, 'gnupkg');
+    const gamma = project('Gnu', gammaDir, UNREADABLE);
+    await slash(UNREADABLE, 'profile');
+    await click(UNREADABLE, 'approve', loadProjectRadarState(store, gamma.id).draft!.id);
+    scanItems = [item('acme/gamma')];
+    await slash(UNREADABLE, 'scan');
+    assert.equal(messages.at(-1)!.channelId, UNREADABLE);
+    assert.equal(forumPosts.length, 2);
+
+    // A card that cannot be posted is forgotten and retried after 24h.
+    failPost = true;
+    scanItems = [item('acme/unposted')];
+    const failedAt = Date.now();
+    const failed = await queue.runProjectRadarScan(gamma, { nowMs: failedAt });
+    assert.deepEqual([failed.repoNames, failed.cardErrors], [[], 1]);
+    assert.equal(store.findProposalByRepoFullName('acme/unposted'), null);
+    assert.equal(loadProjectRadarState(store, gamma.id).nextDueMs, failedAt + 86_400_000);
+    failPost = false;
+
+    // Failed scan retries after 24h.
+    failScan = true;
+    const now = Date.now() + 30 * 86_400_000;
+    await assert.rejects(queue.runDueProjectRadarScan(now), /rate limit/);
+    assert.equal(loadProjectRadarState(store, alpha.id).nextDueMs, now + 86_400_000);
+    await slash(FORUM, 'disable');
+    assert.equal(await queue.runDueProjectRadarScan(now + 2 * 86_400_000), false);
+
+    // Chat inside a project card thread stays read-only although the project is turbo.
+    queue.start();
+    await queue.handleMessageCreate({
+      messageId: 'm1', channelId: '900000000000000001', guildId: ENV.DISCORD_GUILD_ID,
+      authorId: USER, content: 'repo này dùng được không?', isBot: false,
+    } as never);
+    await queue.waitForIdle();
+    assert.deepEqual(workerTasks, [{ mode: 'plan', allowEdits: false }]);
+
+    // Same for a thread the owner opens from a card in a text channel (thread ID = card message ID).
+    await queue.handleMessageCreate({
+      messageId: 'm2', channelId: textCardThread, guildId: ENV.DISCORD_GUILD_ID,
+      authorId: USER, content: 'sửa code theo repo này đi', isBot: false,
+    } as never);
+    await queue.waitForIdle();
+    assert.deepEqual(workerTasks[1], { mode: 'plan', allowEdits: false });
+    assert.equal(workerTasks.length, 2);
+
+    // An explicit topic leaves project mode even in a project channel.
+    scanCount = scans.length;
+    failScan = false;
+    scanItems = [];
+    await slash(TEXT, 'scan', { topic: 'ai-agents-mcp', dry_run: 'true' });
+    assert.equal(scans.length, scanCount + 1);
+    assert.ok(scans.at(-1)!.args.includes('ai-agents-mcp'));
+
+    // Old card buttons still work.
+    const open = store.listProposals({ kind: 'hot_repo', status: 'pending' })[0];
+    const outcome = await queue.handleProposalDecision({
+      proposalId: open.id, action: 'reject', channelId: open.discordChannelId!, userId: USER,
+      interactionId: 'i', interactionToken: 't',
+    });
+    assert.equal(outcome.accepted, true);
+  } finally {
+    await queue.stop();
+    store.close();
+  }
+});

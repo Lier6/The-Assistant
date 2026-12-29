@@ -39,8 +39,8 @@ export const HITL_CUSTOM_ID_PREFIX = 'hitl';
 export const PROPOSAL_CUSTOM_ID_PREFIX = 'proposal';
 export const TASK_STOP_CUSTOM_ID_PREFIX = 'task:stop:';
 export const PANEL_CUSTOM_ID_PREFIX = 'panel';
-export type PanelScope = 'model' | 'status' | 'project' | 'learn' | 'decompose' | 'feedback';
-const VALID_PANEL_SCOPES = new Set<PanelScope>(['model', 'status', 'project', 'learn', 'decompose', 'feedback']);
+export type PanelScope = 'model' | 'status' | 'project' | 'learn' | 'decompose' | 'feedback' | 'radar';
+const VALID_PANEL_SCOPES = new Set<PanelScope>(['model', 'status', 'project', 'learn', 'decompose', 'feedback', 'radar']);
 export const DISCORD_CUSTOM_ID_MAX_LEN = 100;
 export const DISCORD_EMBED_FOOTER_MAX_LEN = 2048;
 export const DISCORD_MESSAGE_CONTENT_MAX_LEN = 2000;
@@ -143,6 +143,9 @@ export interface HotRepoProposalCardInput {
   suggestedSkillSlug: string;
   safetyPassed: boolean;
   safetyWarnings?: readonly string[];
+  pushedAt?: string | null;
+  /** Project cards: which part of the project the repo may help. */
+  helps?: string;
 }
 
 export interface PreservedEmbedInput {
@@ -1104,9 +1107,10 @@ export function buildHotRepoProposalCardPayload(input: HotRepoProposalCardInput)
         ),
         color: input.safetyPassed ? COLOR_RUNNING : COLOR_PAUSED,
         fields: [
-          { name: 'Chỉ số', value: truncate(`${starsText} • ${forksText}\nNgôn ngữ: **${langText}**\nLicense: **${licenseText}**`, 240), inline: true },
+          { name: 'Chỉ số', value: truncate(`${starsText} • ${forksText}\nNgôn ngữ: **${langText}**\nLicense: **${licenseText}**\nCập nhật cuối: **${input.pushedAt?.slice(0, 10) || 'Chưa rõ'}**`, 240), inline: true },
           { name: 'Chủ đề khớp', value: truncate(profilesText, 240), inline: true },
           { name: 'An toàn', value: truncate(safetyText, 260), inline: true },
+          ...(input.helps ? [{ name: 'Giúp được gì', value: truncate(input.helps, 500) }] : []),
           { name: 'Điểm đáng học', value: truncate(learningsText, 950) },
           { name: 'Tín hiệu kỹ thuật', value: truncate(signalsText, 400), inline: true },
           { name: 'Slug gợi ý', value: truncate(`\`${input.suggestedSkillSlug}\``, 120), inline: true },
@@ -2166,7 +2170,7 @@ export function buildHelpEmbed(topic?: string, brandLabel = 'the Assistant'): Re
       fields: [
         {
           name: 'Subcommand `/radar`',
-          value: '`/radar status` • `/radar scan [topic] [limit] [days] [dry_run]` • `/radar list` • `/radar reset` • `/radar cleanup`',
+          value: '`/radar status` • `/radar scan [topic] [limit] [days] [dry_run]` • `/radar list` • `/radar reset` • `/radar cleanup`\nTrong kênh project: `/radar profile` • `/radar enable` • `/radar disable`',
         },
         {
           name: 'Quy trình 4 bước trên thẻ tương tác',

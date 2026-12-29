@@ -79,7 +79,7 @@ sudo bash ~/apps/the-assistant/deploy/install-linux.sh
 | `/learn [focus]` | rút trích ghi chú cá nhân, thói quen và bài học kỹ thuật từ thread thành thẻ bấm duyệt trước khi lưu. |
 | `/memory <view\|add\|edit\|find\|profile\|maintain>` | quản lý `MEMORY.md`, tìm hội thoại cũ (`find`), hồ sơ `USER.md` (`profile`), và bảo trì bài học của **the Core** (`maintain`). |
 | `/skills <list\|candidates\|propose\|review\|preview\|decide>` | xem và duyệt các hướng dẫn kỹ năng (skill) tái sử dụng. |
-| `/radar <status\|scan\|list\|reset\|cleanup>` | tính năng tùy chọn khảo sát chỉ-đọc các repo mã nguồn mở hữu ích. |
+| `/radar <profile\|enable\|disable\|status\|scan\|list\|reset\|cleanup>` | tìm repo mã nguồn mở hữu ích theo từng project, chỉ đọc (tùy chọn, [xem dưới](#radar-theo-project)). |
 
 **Giám sát**
 
@@ -193,6 +193,22 @@ Copy `the-core/config/routing.preset.agy-claude.example.json` sang `the-core/con
 - Mở repo trong VS Code -> **Terminal -> Run Task**: `setup`, `check env`, `status`, `worktrees`, `test` (`.vscode/tasks.json`, đọc env ở `~/.config/the-assistant/the-assistant.env`).
 - Đặt `THE_ASSISTANT_VSCODE_SSH_HOST` để trang review và `worktree list` có link mở đúng worktree (`local`, hoặc host Remote-SSH).
 - Terminal: `run --prompt "..."` (chỉ `plan`) in luôn câu trả lời của AI.
+
+---
+
+## Radar theo project
+
+Radar tìm repo theo từng project đã gắn kênh, mặc định **tắt**.
+
+1. Trong kênh project, chạy `/radar profile`. Bot đọc `README.md` và `package.json` tại máy rồi đề xuất chủ đề (kèm phần README liên quan), từ khoá, ngôn ngữ và thứ cần tránh.
+2. Bấm **Duyệt và bật**, **Chỉ duyệt** hoặc **Bỏ**. Chưa duyệt thì không quét.
+3. `/radar enable` / `/radar disable` bật tắt từng project. `/radar scan` trong kênh project quét ngay project đó (`dry_run:true` để xem thử; `limit`, `days` chỉ dùng cho quét chung).
+
+- **Riêng tư:** chỉ các chủ đề đã duyệt (tối đa 3) được gửi lên GitHub. Từ trùng hoặc chứa tên project, package hay thư mục bị chặn (tên dưới 4 ký tự: chặn khi là một đoạn của từ, như `k7q` trong `k7q-server`). Đề xuất chỉ lấy từ danh sách công nghệ phổ biến và `keywords` của `package.json`, nên hãy đọc kỹ trước khi duyệt.
+- **Giới hạn:** mỗi lần quét tối đa 3 lượt tìm, 5 README và đăng 2 thẻ. Repo đã có thẻ (kể cả đã từ chối) bị bỏ; repo không hợp project được bỏ qua 30 ngày hoặc đến khi duyệt hồ sơ mới. Không có repo đáng xem thì không gửi gì.
+- **Thẻ:** đăng vào forum của project (hoặc chính kênh đó nếu không phải forum), ghi repo giúp được phần nào, giấy phép và ngày cập nhật cuối. Chat trong thread thẻ luôn chỉ đọc.
+- **Lịch:** đặt `THE_ASSISTANT_RADAR_ENABLED=true` để tự quét. Mỗi tick quét một project đến hạn, chu kỳ `THE_ASSISTANT_RADAR_INTERVAL_HOURS` (mặc định 168). Lỗi thì thử lại sau 24 giờ.
+- `/radar scan` ngoài kênh project, hoặc có `topic`, vẫn quét chung theo `radar.*.json` và đăng vào forum `radar`. Lịch quét chung tự động đã bỏ.
 
 ---
 

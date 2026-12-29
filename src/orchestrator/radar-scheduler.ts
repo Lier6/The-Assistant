@@ -159,7 +159,9 @@ export interface RadarTickResult {
 export interface HotRepoRadarSchedulerOptions {
   store: AssistantStore;
   config: RadarSchedulerConfig;
-  onTriggerScan: () => Promise<unknown>;
+  onTriggerScan?: () => Promise<unknown>;
+  /** Per-project mode: scan one due project per tick (returns false when none is due). Replaces the global schedule. */
+  onProjectTick?: (nowMs: number) => Promise<boolean>;
   now?: () => number;
   onLog?: (level: 'info' | 'warn' | 'error', eventType: string, message: string) => void;
 }
@@ -167,7 +169,8 @@ export interface HotRepoRadarSchedulerOptions {
 export class HotRepoRadarScheduler {
   private readonly store: AssistantStore;
   private readonly config: RadarSchedulerConfig;
-  private readonly onTriggerScan: () => Promise<unknown>;
+  private readonly onTriggerScan?: () => Promise<unknown>;
+  private readonly onProjectTick?: (nowMs: number) => Promise<boolean>;
   private readonly now: () => number;
   private readonly onLog: NonNullable<HotRepoRadarSchedulerOptions['onLog']>;
 
@@ -180,6 +183,7 @@ export class HotRepoRadarScheduler {
     this.store = options.store;
     this.config = options.config;
     this.onTriggerScan = options.onTriggerScan;
+    this.onProjectTick = options.onProjectTick;
     this.now = options.now ?? (() => Date.now());
     this.onLog = options.onLog ?? (() => {});
   }
@@ -250,6 +254,10 @@ export class HotRepoRadarScheduler {
 
   private async executeTick(nowMs?: number): Promise<RadarTickResult> {
     const referenceNow = nowMs ?? this.now();
+    if (this.onProjectTick) {
+      const triggered = await this.onProjectTick(referenceNow);
+      return { skipped: !triggered, triggered, reason: triggered ? 'triggered' : 'not_due' };
+    }
     const lastScanMs = this.store.getRadarLastScanMs();
     const nextDueMs = lastScanMs > 0 ? lastScanMs + this.config.intervalMs : referenceNow;
 
@@ -264,7 +272,7 @@ export class HotRepoRadarScheduler {
     }
 
     try {
-      await this.onTriggerScan();
+      await this.onTriggerScan?.();
       const updatedLastScanMs = this.store.getRadarLastScanMs();
       return {
         skipped: false,

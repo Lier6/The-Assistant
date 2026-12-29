@@ -30,6 +30,7 @@ import {
   buildDecomposePlanCardPayload,
   buildHelpEmbed,
   buildHotRepoFollowupCardPayload,
+  buildPanelCustomId,
   buildHotRepoPlanReadyCardPayload,
   buildHotRepoProposalCardPayload,
   buildHotRepoWorktreeReviewCardPayload,
@@ -145,6 +146,21 @@ import {
   type DecomposePlanRecord,
 } from './decompose.ts';
 import { HotRepoProposals } from './hot-repo-proposals.ts';
+import {
+  activeRejectedRepos,
+  collectPrivateNames,
+  formatProjectRadarProfile,
+  loadProjectRadarState,
+  newDraftId,
+  proposeProjectRadarProfile,
+  RADAR_PROJECT_REJECT_TTL_MS,
+  RADAR_PROJECT_RETRY_MS,
+  type ProjectRadarPick,
+  sanitizeProfile,
+  saveProjectRadarState,
+  scanWithProfile,
+  selectProjectRadarPicks,
+} from './radar-projects.ts';
 import { SkillProposals } from './skill-proposals.ts';
 
 function applyWorkflowPrompt(rawPrompt: string, workflow?: NaturalWorkflow): string {
@@ -1120,6 +1136,12 @@ export class SingleFlightTaskQueue {
     return trimmed || null;
   }
 
+  private isProjectRadarThread(channelId: string): boolean {
+    if (this.store.getProjectByChannelId(channelId)) return false;
+    const payload = this.store.findHotRepoProposalByChannelId(channelId)?.payload as { radarProjectId?: unknown } | null;
+    return typeof payload?.radarProjectId === 'string';
+  }
+
   private async resolveRadarThreadProposalAsync(channelId: string): Promise<ProposalRecord | null> {
     const prop = this.store.findHotRepoProposalByChannelId(channelId);
     if (!prop) return null;
@@ -1688,12 +1710,14 @@ export class SingleFlightTaskQueue {
 
     // Message is not in a bound root channel; check whether it is inside a tracked thread
     // or inside a Discord thread whose parent_id is a bound channel.
-    let thread = this.store.getThread(event.channelId);
+    // A project radar card thread sits under a bound forum but must stay a read-only radar chat.
+    const radarCardThread = this.isProjectRadarThread(event.channelId);
+    let thread = radarCardThread ? null : this.store.getThread(event.channelId);
     let project = thread ? this.store.getProject(thread.projectId) : null;
     let isNewDiscoveredThread = false;
     let discoveredTitle: string | null = null;
 
-    if (!thread && this.notifier?.getChannelInfo) {
+    if (!radarCardThread && !thread && this.notifier?.getChannelInfo) {
       const chInfo = await this.notifier.getChannelInfo(event.channelId);
       if (chInfo?.parentId) {
         const parentProject = this.store.getProjectByChannelId(chInfo.parentId);
@@ -3451,7 +3475,9 @@ export class SingleFlightTaskQueue {
     }
 
     if (cmd === 'new') {
-      const { thread: thr } = await this.resolveProjectForChannelAsync(event.channelId);
+      const thr = this.isProjectRadarThread(event.channelId)
+        ? null
+        : (await this.resolveProjectForChannelAsync(event.channelId)).thread;
       if (!thr) {
         const radarProp = await this.resolveRadarThreadProposalAsync(event.channelId);
         if (radarProp) {
@@ -4291,21 +4317,29 @@ export class SingleFlightTaskQueue {
     if (cmd === 'radar') {
       const action = sub || (event.options.action ?? 'status').trim().toLowerCase() || 'status';
       try {
+        if (action === 'profile' || action === 'enable' || action === 'disable') {
+          return await this.handleProjectRadarCommand(action, event.channelId);
+        }
+
         if (action === 'status') {
           const cfg = this.radarOptions;
           const lastScanMs = this.store.getRadarLastScanMs();
           const forumId = this.resolvedRadarForumId ?? this.store.getRadarForumChannelId() ?? cfg?.forumChannelId ?? null;
           const pending = this.store.listProposals({ status: 'pending', kind: 'hot_repo', limit: 200 });
-          const nextDueText = cfg?.enabled && lastScanMs > 0
-            ? new Date(lastScanMs + cfg.intervalMs).toISOString()
-            : (cfg?.enabled ? 'ngay lượt tick kế tiếp' : 'đang tắt (opt-in)');
+          const projectLines = this.store.listProjects(200).flatMap((p) => {
+            const s = loadProjectRadarState(this.store, p.id);
+            if (!s.enabled) return [];
+            const last = s.lastScanMs > 0 ? new Date(s.lastScanMs).toISOString() : 'chưa quét';
+            return [`  – **${p.name}**: lần gần nhất ${last}`];
+          });
           const pendingHint = pending.length > 0 ? ' (`/radar action:list`)' : '';
           return {
             content: [
               `📡 **Hot-Repo Radar**`,
               `• Trạng thái: ${cfg?.enabled ? 'BẬT' : 'TẮT'} (chu kỳ: ${cfg?.intervalHours ?? 168}h, tối đa: ${cfg?.maxItems ?? 5} repo/lượt)`,
-              `• Lần quét gần nhất: ${lastScanMs > 0 ? new Date(lastScanMs).toISOString() : 'chưa có'}`,
-              `• Lượt kế tiếp: ${nextDueText}`,
+              `• Lần quét chung gần nhất (thủ công): ${lastScanMs > 0 ? new Date(lastScanMs).toISOString() : 'chưa có'}`,
+              `• Project đang bật (mặc định tắt): ${projectLines.length}`,
+              ...projectLines.slice(0, 15),
               `• Forum radar: ${forumId ? `<#${forumId}> (\`${forumId}\`)` : `chưa tạo (tên mặc định: \`${cfg?.forumName ?? 'radar'}\`)`}`,
               `• Đề xuất đang chờ duyệt: **${pending.length}**${pendingHint}`,
             ].join('\n'),
@@ -4334,7 +4368,7 @@ export class SingleFlightTaskQueue {
             return `• \`${p.id}\` — **${p.title}** (${stars}, ${profiles})`;
           });
           const more = allPending.length > 20 ? `\n... (+${allPending.length - 20} repo khác)` : '';
-          const hint = '\nMở thẻ trong forum radar để bấm nút xử lý, hoặc dùng `/radar action:reset` để mở lại thẻ.';
+          const hint = '\nMở thẻ trong forum của project (hoặc forum radar) để bấm nút xử lý, hoặc dùng `/radar action:reset` để mở lại thẻ.';
           return { content: truncate(`📡 **Hot-Repo chờ duyệt (${allPending.length}):**\n${lines.join('\n')}${more}${hint}`, 1900) };
         }
 
@@ -4346,6 +4380,21 @@ export class SingleFlightTaskQueue {
             };
           }
           const rawTopics = (event.options.topic ?? '').trim();
+          // An explicit topic names a profile of the shared radar config, so it always means a shared scan.
+          const scanProject = rawTopics ? null : (await this.resolveProjectForChannelAsync(event.channelId)).project;
+          if (scanProject) {
+            const unsupported = (['limit', 'days'] as const).filter((name) => (event.options[name] ?? '').trim());
+            if (unsupported.length > 0) {
+              return {
+                content: `Quét theo project không nhận ${unsupported.map((n) => `\`${n}\``).join(', ')}. Bỏ flag đó, hoặc thêm \`topic\` để quét chung.`,
+                ephemeral: true,
+              };
+            }
+            return await this.formatProjectRadarScan(
+              scanProject,
+              (event.options.dry_run ?? '').trim().toLowerCase() === 'true',
+            );
+          }
           const topicIds = rawTopics
             ? rawTopics.split(',').map((t) => t.trim()).filter(Boolean)
             : undefined;
@@ -4461,7 +4510,7 @@ export class SingleFlightTaskQueue {
         }
 
         return {
-          content: `Hành động /radar "${action}" không hợp lệ. Hỗ trợ: scan, list, status, reset, cleanup.`,
+          content: `Hành động /radar "${action}" không hợp lệ. Hỗ trợ: profile, enable, disable, scan, list, status, reset, cleanup.`,
           ephemeral: true,
         };
       } catch (err) {
@@ -6096,6 +6145,10 @@ export class SingleFlightTaskQueue {
   }
 
   async handlePanelAction(event: PanelActionEvent): Promise<PanelActionOutcome> {
+    if (event.scope === 'radar') {
+      return this.handleProjectRadarPanel(event);
+    }
+
     if (event.scope === 'status') {
       if (event.action === 'toggle_pause') {
         const wasPaused = this.store.getDaemonPaused();
@@ -6673,6 +6726,230 @@ export class SingleFlightTaskQueue {
     return task;
   }
 
+  private async handleProjectRadarCommand(
+    action: 'profile' | 'enable' | 'disable',
+    channelId: string,
+  ): Promise<{ content: string; ephemeral?: boolean; components?: Array<Record<string, unknown>> }> {
+    const { project } = await this.resolveProjectForChannelAsync(channelId);
+    if (!project) {
+      return { content: `Chạy \`/radar ${action}\` trong kênh hoặc thread của project (\`/project bind\`).`, ephemeral: true };
+    }
+    const state = loadProjectRadarState(this.store, project.id);
+
+    if (action === 'disable') {
+      saveProjectRadarState(this.store, project.id, { ...state, enabled: false });
+      return { content: `Đã tắt Radar cho **${project.name}**.` };
+    }
+    if (action === 'enable') {
+      if (!state.approved) {
+        return { content: 'Chưa có hồ sơ được duyệt. Chạy `/radar profile` trước.', ephemeral: true };
+      }
+      saveProjectRadarState(this.store, project.id, { ...state, enabled: true });
+      return { content: `Đã bật Radar cho **${project.name}**.${this.radarGlobalOffNote()}` };
+    }
+
+    const workdir = resolveContainedWorkdir(project.workdir, this.workdirPolicy);
+    const profile = proposeProjectRadarProfile(workdir, collectPrivateNames(this.store.listProjects(500)));
+    if (profile.topics.length === 0) {
+      return {
+        content: 'Không rút được chủ đề nào từ `README.md`/`package.json`. Thêm mô tả công nghệ hoặc `keywords` rồi chạy lại.',
+        ephemeral: true,
+      };
+    }
+    const draft = { id: newDraftId(), profile };
+    saveProjectRadarState(this.store, project.id, { ...state, draft });
+    const button = (style: number, label: string, act: string) => ({
+      type: 2, style, label, custom_id: buildPanelCustomId('radar', act, draft.id),
+    });
+    return {
+      content: redactSecrets(truncate(formatProjectRadarProfile(project.name, profile), 1900)),
+      components: [{
+        type: 1,
+        components: [
+          button(3, 'Duyệt và bật', 'approve_enable'),
+          button(1, 'Chỉ duyệt', 'approve'),
+          button(4, 'Bỏ', 'discard'),
+        ],
+      }],
+    };
+  }
+
+  private radarGlobalOffNote(): string {
+    return this.radarOptions?.enabled
+      ? ''
+      : ' Lịch tự quét đang tắt trên máy (`THE_ASSISTANT_RADAR_ENABLED=true` để bật); `/radar scan` vẫn chạy tay được.';
+  }
+
+  private async handleProjectRadarPanel(event: PanelActionEvent): Promise<PanelActionOutcome> {
+    const { project } = await this.resolveProjectForChannelAsync(event.channelId);
+    if (!project) {
+      return { accepted: false, message: 'Kênh này chưa gắn project (`/project bind`).' };
+    }
+    const state = loadProjectRadarState(this.store, project.id);
+    if (!state.draft || state.draft.id !== event.target) {
+      return { accepted: false, message: 'Bản nháp này đã cũ hoặc đã xử lý. Chạy lại `/radar profile`.' };
+    }
+    let note: string;
+    if (event.action === 'discard') {
+      saveProjectRadarState(this.store, project.id, { ...state, draft: null });
+      note = 'Đã bỏ bản nháp.';
+    } else if (event.action === 'approve' || event.action === 'approve_enable') {
+      const enabled = event.action === 'approve_enable' || state.enabled;
+      // A new profile is due right away.
+      saveProjectRadarState(this.store, project.id, {
+        ...state, enabled, approved: state.draft.profile, draft: null, nextDueMs: 0, rejected: {},
+      });
+      note = `Đã duyệt hồ sơ, Radar **${enabled ? 'BẬT' : 'TẮT'}**.${enabled ? this.radarGlobalOffNote() : ''}`;
+    } else {
+      return { accepted: false, message: `Hành động radar không hợp lệ: ${event.action}` };
+    }
+    this.onLog('info', 'radar_project_profile', `${event.action} radar profile for project ${project.id} by ${event.userId}.`);
+    return {
+      accepted: true,
+      updatedCard: {
+        content: redactSecrets(truncate(`${formatProjectRadarProfile(project.name, state.draft.profile)}\n\n${note}`, 1900)),
+        components: [],
+      },
+    };
+  }
+
+  private async formatProjectRadarScan(project: ProjectRecord, dryRun: boolean): Promise<{ content: string; ephemeral?: boolean }> {
+    if (!loadProjectRadarState(this.store, project.id).approved) {
+      return { content: `**${project.name}** chưa có hồ sơ được duyệt. Chạy \`/radar profile\` trước, hoặc thêm \`topic\` để quét chung.`, ephemeral: true };
+    }
+    const res = await this.runProjectRadarScan(project, { dryRun });
+    const names = res.repoNames.length > 0 ? `\n• ${res.repoNames.map((n) => `\`${n}\``).join(', ')}` : '';
+    const errors = res.cardErrors > 0 ? `, lỗi thẻ ${res.cardErrors}` : '';
+    return {
+      content: `📡 **Radar ${dryRun ? '(dry-run) ' : ''}${project.name}:** quét ${res.candidatesEvaluated} repo, ${dryRun ? 'sẽ đăng' : 'đăng mới'} **${res.repoNames.length}**${errors}.${names}`,
+    };
+  }
+
+  /** Scan the single most overdue enabled project; false when none is due. */
+  async runDueProjectRadarScan(nowMs: number = this.nowFn()): Promise<boolean> {
+    if (!this.coreAdapter) return false;
+    const due = this.store.listProjects(500)
+      .map((project) => ({ project, state: loadProjectRadarState(this.store, project.id) }))
+      .filter(({ state }) => state.enabled && state.approved && state.nextDueMs <= nowMs)
+      .sort((a, b) => a.state.nextDueMs - b.state.nextDueMs)[0];
+    if (!due) return false;
+    await this.runProjectRadarScan(due.project, { nowMs });
+    return true;
+  }
+
+  async runProjectRadarScan(
+    project: ProjectRecord,
+    opts: { dryRun?: boolean; nowMs?: number } = {},
+  ): Promise<{ candidatesEvaluated: number; repoNames: string[]; cardErrors: number }> {
+    if (!this.coreAdapter) {
+      throw new Error('CoreCliAdapter is not configured for Hot-Repo Radar.');
+    }
+    const startState = loadProjectRadarState(this.store, project.id);
+    const approved = startState.approved;
+    if (!approved) {
+      throw new Error('Project has no approved radar profile.');
+    }
+    const nowMs = opts.nowMs ?? this.nowFn();
+    const intervalMs = this.radarOptions?.intervalMs ?? 168 * 3_600_000;
+    // Re-read before writing: the owner may disable the project or approve a new profile during a scan.
+    const schedule = (delayMs: number, rejected: readonly string[] = []) => {
+      if (opts.dryRun) return;
+      const latest = loadProjectRadarState(this.store, project.id);
+      if (JSON.stringify(latest.approved) !== JSON.stringify(approved)) return; // the new profile stays due now
+      const expiresMs = nowMs + RADAR_PROJECT_REJECT_TTL_MS;
+      saveProjectRadarState(this.store, project.id, {
+        ...latest,
+        lastScanMs: nowMs,
+        nextDueMs: nowMs + delayMs,
+        rejected: { ...activeRejectedRepos(latest, nowMs), ...Object.fromEntries(rejected.map((r) => [r, expiresMs])) },
+      });
+    };
+
+    try {
+      const profile = sanitizeProfile(approved, collectPrivateNames(this.store.listProjects(500)));
+      if (profile.topics.length === 0) {
+        throw new Error('Approved radar profile has no publishable topic; run /radar profile again.');
+      }
+      const res = await scanWithProfile({
+        coreAdapter: this.coreAdapter,
+        profile,
+        skipRepos: [...this.store.listHotRepoFullNames(), ...Object.keys(activeRejectedRepos(startState, nowMs))],
+        baseConfigPath: this.radarOptions?.configPath,
+        dryRun: opts.dryRun,
+      });
+      const repoNames: string[] = [];
+      let cardErrors = 0;
+      // Read the known set again after the await, so a concurrent scan cannot produce a second card.
+      const { picks, rejected } = selectProjectRadarPicks(
+        project.name, profile, res.items, this.store.listHotRepoFullNames(),
+      );
+      for (const item of picks) {
+        if (opts.dryRun) {
+          repoNames.push(item.repoFullName);
+          continue;
+        }
+        if (this.store.findProposalByRepoFullName(item.repoFullName)) continue;
+        if (await this.postProjectRadarCard(project, item)) {
+          repoNames.push(item.repoFullName);
+        } else {
+          cardErrors += 1;
+        }
+      }
+      schedule(cardErrors > 0 ? RADAR_PROJECT_RETRY_MS : intervalMs, rejected);
+      this.onLog(
+        'info',
+        'radar_project_scan_completed',
+        `Project radar ${project.id}: evaluated=${res.candidatesEvaluated}, posted=${repoNames.length}, errors=${cardErrors}.`,
+      );
+      return { candidatesEvaluated: res.candidatesEvaluated, repoNames, cardErrors };
+    } catch (err) {
+      schedule(RADAR_PROJECT_RETRY_MS);
+      throw err;
+    }
+  }
+
+  /** Card goes to the project's own forum (or channel); never to the shared radar forum. */
+  private async postProjectRadarCard(project: ProjectRecord, item: ProjectRadarPick): Promise<boolean> {
+    const prop = this.store.createProposal({
+      kind: 'hot_repo',
+      title: item.repoFullName,
+      payload: { ...item, radarProjectId: project.id, selectedProjectId: project.id },
+      source: `radar-project:${project.id}`,
+      reason: item.whyItMatters,
+    });
+    const card = buildHotRepoProposalCardPayload({
+      ...item,
+      proposalId: prop.id,
+      safetyPassed: Boolean(item.safety?.passed),
+      safetyWarnings: item.safety?.warnings,
+    });
+    const channelId = project.discordChannelId;
+    try {
+      // A "forum post" in a text channel opens an empty thread and loses the card, so only a confirmed forum gets one.
+      const type = (await this.notifier?.getChannelInfo?.(channelId))?.type;
+      if (type === 15 && this.notifier?.createForumPost) {
+        try {
+          const post = await this.notifier.createForumPost(channelId, truncate(`${item.repoFullName} (${item.stars}★)`, 100), card);
+          this.store.attachProposalDiscordMessage(prop.id, post.threadId, post.messageId);
+          return true;
+        } catch (err) {
+          const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+          this.onLog('warn', 'radar_forum_post_failed', `Failed posting ${prop.id} to project forum ${channelId}: ${safeMsg}`);
+        }
+      }
+      if (this.notifier?.sendMessageToChannel) {
+        const sent = await this.notifier.sendMessageToChannel(channelId, card);
+        this.store.attachProposalDiscordMessage(prop.id, sent.channelId, sent.messageId);
+        return true;
+      }
+    } catch (err) {
+      const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+      this.onLog('warn', 'radar_proposal_card_failed', `Failed posting hot_repo card ${prop.id}: ${safeMsg}`);
+    }
+    this.store.deleteUnpostedHotRepoProposal(prop.id);
+    return false;
+  }
+
   async runHotRepoRadarScan(opts: {
     topicIds?: readonly string[];
     limit?: number;
@@ -6779,6 +7056,7 @@ export class SingleFlightTaskQueue {
         whyItMatters: item.whyItMatters,
         learnings: item.learnings,
         suggestedSkillSlug: item.suggestedSkillSlug,
+        pushedAt: item.pushedAt,
         safetyPassed: Boolean(item.safety?.passed),
         safetyWarnings: item.safety?.warnings,
       });

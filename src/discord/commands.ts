@@ -941,12 +941,30 @@ export const SLASH_COMMAND_DEFINITIONS: readonly DiscordSlashCommandDefinition[]
   },
   {
     name: 'radar',
-    description: 'Hot-Repo Radar v2: status, scan GitHub repos, list, reset, or cleanup.',
+    description: 'Hot-Repo Radar: project profile, on/off, scan, list, reset, cleanup.',
     description_localizations: {
-      vi: 'Hot-Repo Radar v2: xem trạng thái, quét repo mới, liệt kê hoặc dọn sandbox.',
+      vi: 'Hot-Repo Radar: hồ sơ project, bật/tắt, quét repo, liệt kê, dọn sandbox.',
     },
     type: 1,
     options: [
+      {
+        name: 'profile',
+        description: 'Propose this project search profile for approval.',
+        description_localizations: { vi: 'Đề xuất hồ sơ tìm repo cho project này.' },
+        type: 1,
+      },
+      {
+        name: 'enable',
+        description: 'Turn on radar for this project.',
+        description_localizations: { vi: 'Bật radar cho project này.' },
+        type: 1,
+      },
+      {
+        name: 'disable',
+        description: 'Turn off radar for this project.',
+        description_localizations: { vi: 'Tắt radar cho project này.' },
+        type: 1,
+      },
       {
         name: 'status',
         description: 'Show radar schedule & sandbox stats.',
