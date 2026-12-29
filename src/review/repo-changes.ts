@@ -6,14 +6,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { redactSecrets } from '../policy/redact.ts';
-import { MAX_DIFF_CHARS, git, gitOk, isSensitive, lines } from './worktree-diff.ts';
+import { MAX_DIFF_CHARS, git as gitIn, gitOk as gitOkIn, isSensitive, lines } from './worktree-diff.ts';
 
 const MAX_REPOS = 40;
 const MAX_HASHED_BYTES = 5 * 1024 * 1024;
 const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 
-export interface RepoSnapshot {
-  repo: string;
+export interface RepoSnapshot extends RepoRef {
   atMs: number;
   /** Every commit a ref pointed at, so older history is never reported as new. */
   known: string[];
@@ -37,20 +36,38 @@ function realDir(dir: string): string | null {
   }
 }
 
-/** Repositories at the given folders and one level below them, and the one that contains `workdir`. */
-export function findRepos(workdir: string, roots: readonly string[]): string[] {
-  const found = new Set<string>();
-  const add = (dir: string) => {
-    // A `.git` file marks a linked worktree; those have their own review.
-    if (fs.statSync(path.join(dir, '.git'), { throwIfNoEntry: false })?.isDirectory()) found.add(dir);
+/** A checkout, plus its git data when that is kept outside the folder. */
+export interface RepoRef {
+  repo: string;
+  gitDir?: string;
+}
+
+const at = ({ repo, gitDir }: RepoRef, args: string[]): [string, string[]] =>
+  [repo, gitDir ? [`--git-dir=${gitDir}`, `--work-tree=${repo}`, ...args] : args];
+const git = (ref: RepoRef, args: string[]) => gitIn(...at(ref, args));
+const gitOk = (ref: RepoRef, args: string[]) => gitOkIn(...at(ref, args));
+
+/**
+ * Repositories at the given folders and one level below them, and the one that contains `workdir`.
+ * `name` may also keep its git data next to it, in `.git-name`.
+ */
+export function findRepos(workdir: string, roots: readonly string[]): RepoRef[] {
+  const found = new Map<string, RepoRef>();
+  const isDir = (dir: string) => fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory() ?? false;
+  const add = (dir: string): boolean => {
+    const own = path.join(dir, '.git');
+    const beside = path.join(path.dirname(dir), `.git-${path.basename(dir)}`);
+    if (fs.existsSync(own)) {
+      // A `.git` file marks a linked worktree; those have their own review.
+      if (isDir(own)) found.set(dir, { repo: dir });
+      return true;
+    }
+    if (!isDir(beside) || !fs.existsSync(path.join(beside, 'HEAD'))) return false;
+    found.set(dir, { repo: dir, gitDir: beside });
+    return true;
   };
   const start = realDir(workdir);
-  for (let dir = start; dir; dir = path.dirname(dir) === dir ? null : path.dirname(dir)) {
-    if (fs.existsSync(path.join(dir, '.git'))) {
-      add(dir);
-      break;
-    }
-  }
+  for (let dir = start; dir && !add(dir); dir = path.dirname(dir) === dir ? null : path.dirname(dir));
   for (const root of [start, ...roots.map(realDir)]) {
     if (!root) continue;
     add(root);
@@ -62,7 +79,7 @@ export function findRepos(workdir: string, roots: readonly string[]): string[] {
       // Unreadable folder: nothing the task could have changed either.
     }
   }
-  return [...found].slice(0, MAX_REPOS);
+  return [...found.values()].slice(0, MAX_REPOS);
 }
 
 function fingerprint(file: string): string {
@@ -76,19 +93,19 @@ function fingerprint(file: string): string {
   }
 }
 
-async function readDirty(repo: string): Promise<Map<string, string>> {
-  const out = lines(await gitOk(repo, ['status', '--porcelain', '-z', '--no-renames', '--untracked-files=all']));
-  return new Map(out.map((entry) => entry.slice(3)).map((file) => [file, fingerprint(path.join(repo, file))]));
+async function readDirty(ref: RepoRef): Promise<Map<string, string>> {
+  const out = lines(await gitOk(ref, ['status', '--porcelain', '-z', '--no-renames', '--untracked-files=all']));
+  return new Map(out.map((entry) => entry.slice(3)).map((file) => [file, fingerprint(path.join(ref.repo, file))]));
 }
 
-async function snapshotRepo(repo: string): Promise<RepoSnapshot> {
+async function snapshotRepo(ref: RepoRef): Promise<RepoSnapshot> {
   const atMs = Date.now();
-  const head = (await git(repo, ['rev-parse', '--verify', '-q', 'HEAD'])).stdout.trim();
-  const refs = (await gitOk(repo, ['for-each-ref', '--format=%(objectname)'])).split('\n').filter(Boolean);
-  return { repo, atMs, known: [...new Set([...refs, ...(head ? [head] : [])])], dirty: await readDirty(repo) };
+  const head = (await git(ref, ['rev-parse', '--verify', '-q', 'HEAD'])).stdout.trim();
+  const refs = (await gitOk(ref, ['for-each-ref', '--format=%(objectname)'])).split('\n').filter(Boolean);
+  return { ...ref, atMs, known: [...new Set([...refs, ...(head ? [head] : [])])], dirty: await readDirty(ref) };
 }
 
-export async function snapshotRepos(repos: readonly string[]): Promise<RepoSnapshot[]> {
+export async function snapshotRepos(repos: readonly RepoRef[]): Promise<RepoSnapshot[]> {
   const settled = await Promise.allSettled(repos.map(snapshotRepo));
   return settled.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []));
 }
@@ -101,39 +118,39 @@ export async function readRepoChange(before: RepoSnapshot, skipBranches: Readonl
   const visible = (files: string[]) => files.filter((f) => !isSensitive(f) || void hidden.add(f));
   const diffOf = async (range: string[], files: string[]) => {
     if (files.length > 0) {
-      parts.push(await gitOk(repo, ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', ...range, '--', ...files]));
+      parts.push(await gitOk(before, ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', ...range, '--', ...files]));
     }
   };
 
   const seen = [...before.known];
-  const branches = (await gitOk(repo, ['for-each-ref', '--format=%(refname:short)', 'refs/heads']))
+  const branches = (await gitOk(before, ['for-each-ref', '--format=%(refname:short)', 'refs/heads']))
     .split('\n').filter((b) => b && !skipBranches.has(b));
   // The checked-out branch goes first; stacked branches then only add what is new on top.
   for (const ref of ['HEAD', ...branches.map((b) => `refs/heads/${b}`)]) {
-    const tip = (await git(repo, ['rev-parse', '--verify', '-q', ref])).stdout.trim();
+    const tip = (await git(before, ['rev-parse', '--verify', '-q', ref])).stdout.trim();
     if (!tip || seen.includes(tip)) continue;
     // Commits that are new here but older than the task were fetched, not written by it.
     const since = Math.floor(before.atMs / 1000);
-    const commits = (await gitOk(repo, [
+    const commits = (await gitOk(before, [
       'rev-list', '--reverse', '--topo-order', '--no-merges', `--since=${since}`, '--ignore-missing', tip, '--not', ...seen,
     ])).split('\n').filter(Boolean);
     seen.push(tip);
     if (commits.length === 0) continue;
-    const parent = (await git(repo, ['rev-parse', '--verify', '-q', `${commits[0]}^`])).stdout.trim() || EMPTY_TREE;
-    const files = lines(await gitOk(repo, ['diff', '--no-renames', '--name-only', '-z', parent, tip, '--']));
+    const parent = (await git(before, ['rev-parse', '--verify', '-q', `${commits[0]}^`])).stdout.trim() || EMPTY_TREE;
+    const files = lines(await gitOk(before, ['diff', '--no-renames', '--name-only', '-z', parent, tip, '--']));
     await diffOf([parent, tip], visible(files));
   }
 
-  const dirty = [...await readDirty(repo)].filter(([file, print]) => before.dirty.get(file) !== print).map(([file]) => file);
+  const dirty = [...await readDirty(before)].filter(([file, print]) => before.dirty.get(file) !== print).map(([file]) => file);
   if (dirty.length > 0) {
     const files = visible(dirty);
-    const untracked = new Set(lines(await gitOk(repo, ['ls-files', '--others', '--exclude-standard', '-z'])));
-    const hasHead = (await git(repo, ['rev-parse', '--verify', '-q', 'HEAD'])).code === 0;
+    const untracked = new Set(lines(await gitOk(before, ['ls-files', '--others', '--exclude-standard', '-z'])));
+    const hasHead = (await git(before, ['rev-parse', '--verify', '-q', 'HEAD'])).code === 0;
     await diffOf([hasHead ? 'HEAD' : EMPTY_TREE], files.filter((f) => !untracked.has(f)));
     for (const file of files.filter((f) => untracked.has(f))) {
       if (parts.join('').length > MAX_DIFF_CHARS) break;
       // Exit code 1 only means "files differ" for --no-index.
-      parts.push((await git(repo, ['diff', '--no-ext-diff', '--no-textconv', '--no-index', '--', '/dev/null', file])).stdout);
+      parts.push((await git(before, ['diff', '--no-ext-diff', '--no-textconv', '--no-index', '--', '/dev/null', file])).stdout);
     }
   }
 

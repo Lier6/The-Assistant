@@ -50,11 +50,12 @@ function registryWith(execute: (task: WorkerTaskInput) => Promise<ReturnType<typ
 test('changes are found on new branches and in uncommitted files, without what was there before', async () => {
   const ws = makeWorkspace();
   try {
-    assert.deepEqual(findRepos(ws.root, []).sort(), [ws.one.dir, ws.two.dir]);
-    assert.deepEqual(findRepos(ws.one.dir, [ws.root]).sort(), [ws.one.dir, ws.two.dir]);
+    const dirs = (repos: Array<{ repo: string }>) => repos.map((r) => r.repo).sort();
+    assert.deepEqual(dirs(findRepos(ws.root, [])), [ws.one.dir, ws.two.dir]);
+    assert.deepEqual(dirs(findRepos(ws.one.dir, [ws.root])), [ws.one.dir, ws.two.dir]);
     ws.one.write('busy.txt', 'edited before the task\n');
     ws.one.write('old-untracked.txt', 'x\n');
-    const [one, two] = await snapshotRepos([ws.one.dir, ws.two.dir]);
+    const [one, two] = await snapshotRepos([{ repo: ws.one.dir }, { repo: ws.two.dir }]);
     assert.equal(await readRepoChange(one!, new Set()), null);
 
     // Commit on a side branch, go back to main, and leave one more edit uncommitted.
@@ -83,6 +84,29 @@ test('changes are found on new branches and in uncommitted files, without what w
       env: { ...process.env, GIT_COMMITTER_DATE: '2021-01-01T00:00:00Z' },
     });
     assert.equal(await readRepoChange(two!, new Set(['cloud/t-1'])), null);
+  } finally {
+    ws.cleanup();
+  }
+});
+
+test('git data kept beside the folder is found from the parent, the folder and a subfolder', async () => {
+  const ws = makeWorkspace();
+  try {
+    const gitDir = path.join(ws.root, '.git-one');
+    fs.renameSync(path.join(ws.one.dir, '.git'), gitDir);
+    fs.mkdirSync(path.join(ws.one.dir, 'sub'));
+    const expected = { repo: ws.one.dir, gitDir };
+    for (const start of [ws.root, ws.one.dir, path.join(ws.one.dir, 'sub')]) {
+      assert.deepEqual(findRepos(start, []).find((r) => r.repo === ws.one.dir), expected, start);
+    }
+    const [before] = await snapshotRepos([expected]);
+    ws.one.write('a.txt', 'tracked edit\n');
+    ws.one.write('sub/new.mjs', 'fresh\n');
+    const change = (await readRepoChange(before!, new Set()))!;
+    assert.equal(change.name, 'one');
+    assert.match(change.diff, /\+tracked edit/);
+    assert.match(change.diff, /\+fresh/);
+    assert.ok(!fs.existsSync(path.join(ws.one.dir, '.git')));
   } finally {
     ws.cleanup();
   }
