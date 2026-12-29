@@ -118,6 +118,7 @@ Inside any project-bound channel or thread, you can type plain English or Vietna
 | Turbo runs in a git worktree (git repos) | **on** | off: `THE_ASSISTANT_TURBO_REQUIRE_WORKTREE=false` |
 | Approve dangerous commands **before they run** | **on** (`all`) | `THE_ASSISTANT_PREEXEC_GATE=off` or `claude,agy,codex` |
 | Resume after a quota reset | **on**, waits up to 6 hours | `THE_ASSISTANT_QUOTA_RESUME_MAX_HOURS=0..168` (`0` = off) |
+| Keep part of the Claude 5h limit | **on**, Claude does not start at 10% or less | `THE_ASSISTANT_CLAUDE_MIN_REMAINING_PERCENT=0..90` (`0` = only when empty) |
 
 ### Opt-in Diff Review & GitHub Loop
 

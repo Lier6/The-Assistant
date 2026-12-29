@@ -118,6 +118,7 @@ Trong kênh hoặc thread đã gắn project, bạn có thể nhắn tiếng Vi�
 | Turbo chạy trong git worktree (nếu là repo git) | **bật** | tắt: `THE_ASSISTANT_TURBO_REQUIRE_WORKTREE=false` |
 | Duyệt lệnh nguy hiểm **trước khi chạy** | **bật** (`all`) | `THE_ASSISTANT_PREEXEC_GATE=off` hoặc `claude,agy,codex` |
 | Tự chạy lại khi quota reset | **bật**, chờ tối đa 6 giờ | `THE_ASSISTANT_QUOTA_RESUME_MAX_HOURS=0..168` (`0` = tắt) |
+| Chừa lại limit 5h của Claude | **bật**, còn 10% là không chạy Claude nữa | `THE_ASSISTANT_CLAUDE_MIN_REMAINING_PERCENT=0..90` (`0` = chỉ chặn khi hết hẳn) |
 
 ### Review diff & vòng lặp GitHub (tùy chọn)
 

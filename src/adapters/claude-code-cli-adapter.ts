@@ -26,6 +26,8 @@ export interface ClaudeCodeCliAdapterOptions {
   timeoutMs?: number;
   env?: NodeJS.ProcessEnv;
   onLog?: (level: 'info' | 'warn' | 'error', eventType: string, message: string) => void;
+  /** Checks `/usage` first and does not start when the 5h window has this much or less left; unset = no check. */
+  minRemainingPercent?: number;
 }
 
 const VALID_MODES = new Set(['plan', 'auto', 'accept-edits', 'turbo']);
@@ -346,6 +348,21 @@ export function parseClaudePlanLimits(text: string, nowMs = Date.now()): ClaudeP
   return buckets;
 }
 
+const CLAUDE_LIMIT_RESET_RE =
+  /\bresets?\s+(?:at\s+)?((?:[a-z]{3,9}\s+\d{1,2},?\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)(?:\s*\([^)\r\n]{1,64}\))?)/i;
+const CLAUDE_LIMIT_EPOCH_RE = /\blimit\s+reached\|(\d{10})\b/i;
+const MAX_CLAUDE_RESET_MS = 8 * 24 * 60 * 60_000;
+const UNKNOWN_RESET_WAIT_MS = 15 * 60_000;
+
+/** Reset time in "You've hit your 5-hour limit · resets 12:50am (Asia/Ho_Chi_Minh)". */
+export function parseClaudeLimitReset(text: string, nowMs: number): { atMs: number; hint: string } | null {
+  const epoch = CLAUDE_LIMIT_EPOCH_RE.exec(text);
+  const clock = epoch ? null : CLAUDE_LIMIT_RESET_RE.exec(text);
+  const atMs = epoch ? Number(epoch[1]) * 1000 : parseClaudeResetHintToMs(clock?.[1] ?? null, nowMs);
+  if (atMs === null || atMs <= nowMs || atMs > nowMs + MAX_CLAUDE_RESET_MS) return null;
+  return { atMs, hint: epoch ? new Date(atMs).toISOString() : clock![1]!.trim() };
+}
+
 function parseClaudeStreamLine(
   line: string,
   state: {
@@ -423,6 +440,8 @@ export class ClaudeCodeCliAdapter implements WorkerAdapter {
   private readonly runner: CommandRunner;
   private readonly timeoutMs: number;
   private readonly env?: NodeJS.ProcessEnv;
+  private readonly minRemainingPercent?: number;
+  private readonly onLog?: ClaudeCodeCliAdapterOptions['onLog'];
   private planLimitsCache: { buckets: ClaudePlanLimitBucket[]; cachedAtMs: number } | null = null;
 
   constructor(options: ClaudeCodeCliAdapterOptions = {}) {
@@ -435,6 +454,8 @@ export class ClaudeCodeCliAdapter implements WorkerAdapter {
     this.runner = options.runner ?? new NativeCommandRunner();
     this.timeoutMs = options.timeoutMs ?? 900_000;
     this.env = options.env;
+    this.minRemainingPercent = options.minRemainingPercent;
+    this.onLog = options.onLog;
   }
 
   /**
@@ -482,6 +503,43 @@ export class ClaudeCodeCliAdapter implements WorkerAdapter {
     return buckets.map((b) => ({ ...b }));
   }
 
+  /** Throws before any token is spent when the plan is out of quota or down to the 5h reserve. */
+  private async assertPlanHeadroom(groupId: string, model: string | undefined): Promise<void> {
+    if (this.minRemainingPercent === undefined) return;
+    let buckets: ClaudePlanLimitBucket[];
+    try {
+      buckets = await this.inspectPlanLimits();
+    } catch (err) {
+      // Without a reading the task still runs; a real limit error is handled after the run.
+      this.onLog?.('warn', 'claude_limit_check_failed', redactSecrets(err instanceof Error ? err.message : String(err)));
+      return;
+    }
+    const nowMs = this.nowFn();
+    const blocked = buckets.filter((b) => {
+      if (b.resetAtMs !== null && b.resetAtMs <= nowMs) return false;
+      const scope = /\(([^)]+)\)/.exec(b.bucket)?.[1]?.toLowerCase();
+      if (scope && scope !== 'all models' && !(model ?? '').toLowerCase().includes(scope)) return false;
+      return b.remainingPercent <= (b.bucket.startsWith('Claude 5h') ? this.minRemainingPercent! : 0);
+    });
+    if (blocked.length === 0) return;
+    // Every blocked window has to reopen first.
+    const last = blocked.reduce((a, b) => ((b.resetAtMs ?? 0) > (a.resetAtMs ?? 0) ? b : a));
+    const cooldown = {
+      groupId,
+      provider: 'claude-cli',
+      reason: 'usage_threshold' as const,
+      cooldownUntilMs: last.resetAtMs ?? nowMs + UNKNOWN_RESET_WAIT_MS,
+      resetHint: last.resetHint,
+    };
+    this.cooldownStore?.setCooldown({ ...cooldown, nowMs });
+    throw new AdapterError(
+      'USAGE_THRESHOLD',
+      `Claude not started: ${last.bucket} has ${last.remainingPercent}% left, resets ${last.resetHint ?? 'at an unknown time'}.`,
+      undefined,
+      cooldown,
+    );
+  }
+
   async execute(task: WorkerTaskInput): Promise<WorkerExecutionResult> {
     if (!this.enabled) {
       throw new AdapterError(
@@ -508,6 +566,7 @@ export class ClaudeCodeCliAdapter implements WorkerAdapter {
       task.model ?? this.defaultModel,
       task.effort,
     );
+    await this.assertPlanHeadroom(task.groupId ?? 'claude', resolvedModel);
     const args: string[] = ['-p', '--output-format', 'stream-json', '--verbose'];
 
     if (mode === 'plan') {
@@ -632,7 +691,8 @@ export class ClaudeCodeCliAdapter implements WorkerAdapter {
 
       const quota = classifyQuotaOrRateLimitError({
         exitCode: res.exitCode,
-        stdout: res.stdout,
+        // The transcript holds files and tool output, so read it only when there is no result to go by.
+        stdout: streamState.resultText ?? res.stdout,
         stderr: res.stderr,
         errorObjects: streamState.errorObjects,
         groupId: task.groupId ?? 'claude',
@@ -640,6 +700,13 @@ export class ClaudeCodeCliAdapter implements WorkerAdapter {
         nowMs: this.nowFn(),
       });
       if (quota) {
+        const reset = quota.reason === 'quota_exhausted'
+          ? parseClaudeLimitReset(`${streamState.resultText ?? res.stdout}\n${res.stderr}`, this.nowFn())
+          : null;
+        if (reset) {
+          quota.cooldown.cooldownUntilMs = reset.atMs;
+          quota.cooldown.resetHint = reset.hint;
+        }
         this.cooldownStore?.setCooldown({
           groupId: quota.cooldown.groupId,
           provider: quota.cooldown.provider,

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { ClaudeCodeCliAdapter, parseClaudePlanLimits } from '../src/adapters/claude-code-cli-adapter.ts';
+import { ClaudeCodeCliAdapter, parseClaudeLimitReset, parseClaudePlanLimits } from '../src/adapters/claude-code-cli-adapter.ts';
 import { SingleFlightTaskQueue } from '../src/orchestrator/task-queue.ts';
 import { AssistantStore } from '../src/store/sqlite-store.ts';
 
@@ -69,4 +69,67 @@ test('/usage limit shows agy and Claude buckets, and keeps one side when the oth
   const partial = await run(true);
   assert.deepEqual(names(partial), ['Gemini Models']);
   assert.match(String(partial.content), /Claude: Not logged in/);
+});
+
+const NOW = Date.parse('2026-12-29T16:26:33Z'); // 23:26 in Ho Chi Minh City
+const RESET = Date.parse('2026-12-29T17:50:00Z');
+const LIMIT_TEXT = "You've hit your 5-hour limit \u00b7 resets 12:50am (Asia/Ho_Chi_Minh)";
+
+test('parseClaudeLimitReset reads the clock time and epoch forms, and nothing else', () => {
+  assert.equal(parseClaudeLimitReset(LIMIT_TEXT, NOW)?.atMs, RESET);
+  assert.equal(parseClaudeLimitReset(`Claude AI usage limit reached|${RESET / 1000}`, NOW)?.atMs, RESET);
+  assert.equal(parseClaudeLimitReset('limit reached|9999999999', NOW), null);
+  assert.equal(parseClaudeLimitReset('id 465515421d resets soon', NOW), null);
+});
+
+test('Claude limit errors cool down until the announced reset; text the agent read does not count', async () => {
+  const run = async (result: string) => {
+    const seen: number[] = [];
+    const stdout = [
+      { type: 'user', message: { content: [{ type: 'tool_result', content: 'HTTP 429 quota exceeded, retry after 9d, id 465515421d' }] } },
+      { type: 'result', is_error: true, result },
+    ].map((e) => JSON.stringify(e)).join('\n');
+    const adapter = new ClaudeCodeCliAdapter({
+      enabled: true,
+      nowFn: () => NOW,
+      cooldownStore: { setCooldown: (c) => seen.push(c.cooldownUntilMs) },
+      runner: { run: async () => ({ exitCode: 1, stdout, stderr: '' }) },
+    });
+    const err = await adapter.execute({ runId: 'r', prompt: 'p', cwd: os.tmpdir() }).then(() => null, (e) => e);
+    return { code: err?.code, seen };
+  };
+  assert.deepEqual(await run(LIMIT_TEXT), { code: 'QUOTA_EXHAUSTED', seen: [RESET] });
+  assert.deepEqual(await run('Tool crashed'), { code: 'CLI_FAILED', seen: [] });
+});
+
+test('Claude is not started at or below the 5h reserve, and a failed check does not block it', async () => {
+  const run = async (usage: string, minRemainingPercent?: number) => {
+    let started = 0;
+    const seen: number[] = [];
+    const adapter = new ClaudeCodeCliAdapter({
+      enabled: true,
+      nowFn: () => NOW,
+      ...(minRemainingPercent === undefined ? {} : { minRemainingPercent }),
+      cooldownStore: { setCooldown: (c) => seen.push(c.cooldownUntilMs) },
+      runner: {
+        run: async (_bin, args) => {
+          if (args.includes('/usage')) return { exitCode: 0, stdout: JSON.stringify({ result: usage }), stderr: '' };
+          started += 1;
+          return { exitCode: 1, stdout: '', stderr: 'boom' };
+        },
+      },
+    });
+    const err = await adapter.execute({ runId: 'r', prompt: 'p', cwd: os.tmpdir(), model: 'opus' }).then(() => null, (e) => e);
+    return [started, err?.code, seen];
+  };
+  const at = (session: number, week = 40, extra = '') =>
+    `Current session: ${session}% used \u00b7 resets 12:50am (Asia/Ho_Chi_Minh)\nCurrent week (all models): ${week}% used \u00b7 resets Dec 30, 8pm (Asia/Ho_Chi_Minh)${extra}`;
+  const weekReset = Date.parse('2026-12-30T13:00:00Z');
+  assert.deepEqual(await run(at(90), 10), [0, 'USAGE_THRESHOLD', [RESET]]);
+  assert.deepEqual(await run(at(100, 100), 10), [0, 'USAGE_THRESHOLD', [weekReset]]);
+  assert.deepEqual(await run(at(10, 40, '\nCurrent week (Opus): 100% used \u00b7 resets Dec 30, 8pm (Asia/Ho_Chi_Minh)'), 10), [0, 'USAGE_THRESHOLD', [weekReset]]);
+  assert.deepEqual(await run(at(10, 40, '\nCurrent week (Sonnet): 100% used'), 10), [1, 'CLI_FAILED', []]);
+  assert.deepEqual(await run(at(89, 95), 10), [1, 'CLI_FAILED', []]);
+  assert.deepEqual(await run('Not logged in', 10), [1, 'CLI_FAILED', []]);
+  assert.deepEqual(await run(at(100)), [1, 'CLI_FAILED', []]);
 });

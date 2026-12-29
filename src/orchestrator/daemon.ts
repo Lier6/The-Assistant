@@ -167,6 +167,7 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
     ...(options.claudeOptions || options.claudeCliBin
       ? {
           claudeOptions: {
+            ...(options.features ? { minRemainingPercent: options.features.claudeMinRemainingPercent } : {}),
             ...options.claudeOptions,
             bin: options.claudeCliBin || 'claude',
             cooldownStore: store,

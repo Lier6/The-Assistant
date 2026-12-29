@@ -24,6 +24,8 @@ export interface FeatureConfig {
   memoryMaintenanceHours: number;
   /** Longest wait for a quota reset before a task fails instead of resuming by itself (0 = off). */
   quotaResumeMaxHours: number;
+  /** Claude does not start with this much or less of its 5h window left. */
+  claudeMinRemainingPercent: number;
   /** rclone `remote:folder` for files Discord cannot take; unset = off. */
   driveRemote?: string;
 }
@@ -102,6 +104,7 @@ export function loadFeatureConfig(env: Env): FeatureConfig {
     cliSpecs: specFile ? loadGenericCliSpecs(path.resolve(specFile)) : [],
     memoryMaintenanceHours: intEnv(env, 'THE_ASSISTANT_MEMORY_MAINTENANCE_HOURS', 0, 0, 720),
     quotaResumeMaxHours: intEnv(env, 'THE_ASSISTANT_QUOTA_RESUME_MAX_HOURS', 6, 0, 168),
+    claudeMinRemainingPercent: intEnv(env, 'THE_ASSISTANT_CLAUDE_MIN_REMAINING_PERCENT', 10, 0, 90),
     ...(driveRemote ? { driveRemote } : {}),
   };
 }
