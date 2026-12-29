@@ -6,6 +6,10 @@ Hướng dẫn này giúp bạn cài xong **the Assistant** + **the Core** gọn
 
 ---
 
+> **Không rành kỹ thuật?** Dùng bản ngắn: [Cài bằng AI, dán 1 prompt](./AI-SETUP.vi.md).
+
+---
+
 ## Bước 0 — Chuẩn bị
 
 - [ ] **Node.js 24 trở lên** (`node -v`). Cả 2 repo dùng **0 gói npm bên ngoài**.
@@ -33,25 +37,13 @@ git clone https://github.com/Lier6/The-Assistant.git the-assistant
 
 ## Bước 2 — Nhờ AI tự cấu hình toàn bộ (Khuyến nghị)
 
-**Cách nhanh nhất:** `cd ~/apps/the-assistant && node bin/the-assistant.ts setup` hỏi 5 giá trị Discord ở [Bước 3](#bước-3--tạo-bot-discord-và-dán-5-giá-trị) (Enter để bỏ qua) và AI CLI muốn dùng, tạo `~/.config/the-assistant/the-assistant.env` (quyền `600`, không ghi đè), copy preset định tuyến và rebuild chỉ mục memory. Prompt AI bên dưới là cách thay thế, có chạy thêm test.
+**Cách nhanh nhất:** `cd ~/apps/the-assistant && node bin/the-assistant.ts setup` hỏi token bot ở [Bước 3](#bước-3--tạo-bot-discord-chỉ-cần-token) (Enter để bỏ qua) và AI CLI muốn dùng, tạo `~/.config/the-assistant/the-assistant.env` (quyền `600`), copy preset định tuyến (bật sẵn nhóm Claude nếu bạn chọn Claude) và rebuild chỉ mục memory.
 
 ![Preset phân loại sẵn và cơ chế tự khớp version model](./images/model-mapping.svg)
 
 Dùng thẳng preset phân loại sẵn `config/routing.preset.agy-claude.example.json` thay vì tự sửa từng tên mẫu.
 
-Vì bạn đã có sẵn AI CLI (`agy`, `claude`, hoặc `codex`), chỉ cần mở AI trong thư mục `~/apps` và dán đúng 1 prompt này:
-
-```text
-Hãy thiết lập sẵn the-core và the-assistant trong ~/apps giúp mình:
-1. Kiểm tra node -v (>= 24) và git --version.
-2. Kiểm tra máy có `agy`, `claude`, `codex` nào; nếu có `agy` thì chạy `agy models`.
-3. Nếu chưa có `the-core/config/routing.local.json` thì copy `the-core/config/routing.preset.agy-claude.example.json` sang đó (không ghi đè file đã có). Đối chiếu tên model với `agy models` và chỉ sửa nếu tài khoản của mình dùng tên khác. Chỉ đổi `claude-opus` / `claude-sonnet` từ `"disabled": true` sang `false` nếu mình dùng Claude CLI.
-4. Chạy `node bin/the-core.ts memory rebuild --json`, `node bin/the-core.ts selfcheck --strict --json`, và `npm test` trong `the-core`.
-5. Chạy `npm test` trong `the-assistant`.
-6. Nếu chưa có (không ghi đè file đã có), tạo `~/.config/the-assistant/the-assistant.env` (chmod 600, ngoài git) từ `the-assistant/.env.example`, điền sẵn đường dẫn thực tế cho `THE_CORE_ENTRY`, `THE_CORE_ROOT`, `THE_ASSISTANT_DB_PATH` (`~/.local/share/the-assistant/the-assistant.sqlite`), `THE_ASSISTANT_LOG_DIR` (`~/.local/share/the-assistant/logs`), và `THE_ASSISTANT_WORKDIR` (`~/workspaces`). Dùng đường dẫn tuyệt đối (file env không tự mở rộng `~`). Để trống/placeholder cho `DISCORD_BOT_TOKEN` và 4 mã ID Discord để mình tự dán.
-7. Tuyệt đối không đọc, in hay sửa file `.env` thật, khóa riêng hay token sẵn có; không chạy `sudo`.
-8. Tóm tắt kết quả test và liệt kê đúng 5 giá trị Discord mình cần điền.
-```
+Muốn AI làm hộ cả phần này thì dán prompt trong [Cài bằng AI](./AI-SETUP.vi.md#việc-2--dán-prompt-này-vào-ai).
 
 <details>
 <summary>Muốn tự gõ lệnh thủ công?</summary>
@@ -84,24 +76,27 @@ THE_ASSISTANT_WORKDIR=<HOME>/workspaces
 
 ---
 
-## Bước 3 — Tạo bot Discord và dán 5 giá trị
+## Bước 3 — Tạo bot Discord (chỉ cần token)
 
-![4 bước tạo bot Discord và lấy ID](./images/discord-bot-setup.svg)
+![Tạo app, lấy token, dán token và mời bot](./images/discord-bot-setup.vi.svg)
 
-Đây là bước thao tác trình duyệt duy nhất (~3 phút):
+1. Mở `https://discord.com/developers/applications`, tạo app mới, đặt tên, bấm **Create**.
+2. Ở cột trái chọn **Bot**, bấm **Reset Token**, copy token. *(Giữ bí mật, chỉ hiện một lần.)*
+3. Chạy `node bin/the-assistant.ts setup`, dán token. Lệnh lấy Application ID và User ID (chủ app), bật **Message Content Intent**, đưa link mời có sẵn đúng quyền, rồi lấy Server ID và Channel ID. Bot ở nhiều server hoặc có nhiều kênh thì lệnh hỏi bạn chọn.
 
-1. Mở `https://discord.com/developers/applications` -> **New Application**.
-2. Ở **General Information**, copy **Application ID** -> `DISCORD_APPLICATION_ID`.
-3. Vào tab **Bot** -> **Reset Token** -> copy token -> `DISCORD_BOT_TOKEN`. *(Giữ bí mật.)* Cùng trang đó, bật **Privileged Gateway Intents -> Message Content Intent** (bắt buộc để chat trong kênh; không bật thì Discord ngắt kết nối với mã `4014`).
-4. Vào **OAuth2 -> URL Generator**:
-   - **Scopes:** `bot` và `applications.commands`.
-   - **Bot Permissions:** `Send Messages`, `Create Public Threads`, `Send Messages in Threads`, `Read Message History`, `Attach Files`, và `Manage Channels` *(chỉ cần nếu muốn `/project forum` tự tạo kênh)*.
-   - Mở link để mời bot vào server riêng của bạn.
-5. Trong Discord: **User Settings -> Advanced -> Developer Mode ON**, rồi chuột phải copy:
-   - Icon server -> `DISCORD_GUILD_ID`
-   - Một kênh chat -> `DISCORD_CHANNEL_ID`
-   - Avatar của bạn -> `DISCORD_ALLOWED_USER_IDS`
-6. Dán đủ 5 giá trị (1 token + 4 ID) vào `~/.config/the-assistant/the-assistant.env` (hoặc `/etc/the-assistant/the-assistant.env` sau Bước 5).
+Chạy lại `setup` khi file env đã có thì chỉ các giá trị Discord còn là mẫu được điền.
+
+<details>
+<summary>Tự điền bằng tay</summary>
+
+Cần khi không gọi được API Discord, hoặc muốn cho nhiều người điều khiển bot.
+
+- `DISCORD_APPLICATION_ID`: trang **General Information** của app.
+- **Message Content Intent**: trang **Bot**, mục **Privileged Gateway Intents**. Thiếu thì Discord ngắt kết nối với mã `4014`.
+- Link mời: `https://discord.com/oauth2/authorize?client_id=<APPLICATION_ID>&scope=bot%20applications.commands&permissions=309237763088`. Số này gồm: xem kênh, gửi tin, nhúng link, đính kèm file, đọc lịch sử, tạo và gửi trong thread, quản lý kênh (chỉ cần cho `/project forum`).
+- `DISCORD_GUILD_ID`, `DISCORD_CHANNEL_ID`, `DISCORD_ALLOWED_USER_IDS`: bật **Developer Mode** trong cài đặt Discord, rồi chuột phải vào server, kênh, avatar để copy ID. Nhiều người thì cách nhau bằng dấu phẩy.
+
+</details>
 
 > **Chọn AI CLI:** đặt `true` cho CLI bạn dùng: `AGY_CLI_ENABLED`, `CLAUDE_CLI_ENABLED`, `CODEX_CLI_ENABLED` (ít nhất một; lệnh `setup` hỏi và điền giúp). Bật một CLI thì mọi task chạy bằng CLI đó. Bật nhiều thì `auto` chỉ chọn trong các CLI đang bật; muốn cố định thì chọn trong `/project config` hoặc `harness:` khi `/run`. File env cũ chưa có `AGY_CLI_ENABLED` vẫn coi như `agy` đang bật.
 >
@@ -110,6 +105,14 @@ THE_ASSISTANT_WORKDIR=<HOME>/workspaces
 ---
 
 ## Bước 4 — Chạy thử ngay trong user-space (không cần `sudo`)
+
+Cách gọn nhất:
+
+```bash
+bash ~/apps/the-assistant/deploy/start.sh
+```
+
+Script đọc file env do `setup` tạo, chạy lại bot nếu bị lỗi, và dừng khi cấu hình sai. Bật `agy` thì đăng nhập riêng cho bot một lần: `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true agy login`. Cách gọi trực tiếp:
 
 `bin/the-assistant.ts` **không** tự nạp `.env`. Khi chạy trực tiếp, hãy truyền cờ `--env-file` của Node.js 24:
 
@@ -186,6 +189,8 @@ sudo bash ~/apps/the-assistant/deploy/install-linux.sh
 
 ### Windows 10/11 / Windows Server
 
+> **Lưu ý:** trên Windows thuần chưa có lớp shim chặn lệnh nguy hiểm trước khi chạy, và hook của `claude`/`agy` chưa được kiểm chứng. Nên cài bot trong Ubuntu (WSL) theo [Cài bằng AI](./AI-SETUP.vi.md).
+
 Clone 2 repo (Bước 1), rồi tạo file env ngoài git. Trong file, điền 5 giá trị Discord và dùng đường dẫn Windows cho `THE_CORE_ENTRY`, `THE_CORE_ROOT`, `THE_ASSISTANT_DB_PATH`, `THE_ASSISTANT_LOG_DIR`, `THE_ASSISTANT_WORKDIR`. Chạy trong thư mục `the-assistant`:
 
 ```powershell
@@ -222,7 +227,7 @@ Xem trước, rồi đăng ký bằng PowerShell quyền **Administrator**. Cầ
 | `Permission denied` khi clone/sửa ở `/opt` | Clone thẳng vào `/opt` hoặc chạy `sudo git clone` | Clone vào `~/apps` (Bước 1) rồi dùng `sudo bash ~/apps/the-assistant/deploy/install-linux.sh` để quản lý bản runtime ở `/opt`. |
 | Lặp thẻ HITL / lỗi quyền khi AI sửa file | AI đụng vào file thuộc quyền `root` trong `/opt` hoặc đòi chạy `sudo` | Làm việc trong `~/apps` (thuộc user thường), xong mới chạy `install-linux.sh` 1 lần. |
 | `Missing required env: DISCORD_BOT_TOKEN` | Chạy `bin/the-assistant.ts` thiếu `--env-file` | Thêm `--env-file="$HOME/.config/the-assistant/the-assistant.env"` (Bước 4). |
-| AI CLI báo lỗi model `heavy-high` | `routing.local.json` còn tên mẫu | Chạy lại prompt Bước 2 hoặc thay bằng tên thật từ `agy models`. |
+| AI CLI báo lỗi model `heavy-high` | `routing.local.json` còn tên mẫu | Copy lại preset ở Bước 2 hoặc thay bằng tên thật từ `agy models`. |
 | Lỗi `node:sqlite` hoặc cú pháp | Node.js cũ hơn bản 24 | Cài Node.js 24 LTS+ (`node -v`). |
 | Bot không phản hồi lệnh `/` | Sai `DISCORD_ALLOWED_USER_IDS` | Bật Developer Mode -> chuột phải avatar -> Copy User ID và cập nhật `.env`. |
 | `403 Missing Permissions` ở `/project forum` | Bot thiếu quyền `Manage Channels` | Mời lại bot kèm `Manage Channels`, hoặc tự tạo Forum rồi `/project bind`. |

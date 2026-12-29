@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1130 516" width="1130" height="516" role="img" aria-label="Tạo bot Discord: chỉ 3 việc">
+  <style>
+    text { font-family: system-ui, -apple-system, Segoe UI, DejaVu Sans, sans-serif; font-size: 14px; fill: #c9d1d9; }
+    .t { font-size: 24px; font-weight: 700; fill: #f0f6fc; } .h { font-size: 17px; font-weight: 700; fill: #f0f6fc; }
+    .m { font-size: 13px; fill: #8b949e; } .b { font-weight: 700; fill: #ffffff; } .w { fill: #e3b341; font-weight: 600; }
+    .c { font-family: ui-monospace, Menlo, DejaVu Sans Mono, monospace; font-size: 13px; fill: #79c0ff; }
+  </style>
+  <rect width="1130" height="516" rx="16" fill="#0d1117"/>
+  <text x="40" y="48" class="t">Tạo bot Discord: chỉ 3 việc</text>
+  <text x="40" y="74" class="m">Không cần copy ID, không cần tự chọn quyền: lệnh setup lo phần đó.</text>
+  <rect x="40" y="100" width="330" height="360" rx="12" fill="#161b22" stroke="#30363d"/>
+  <circle cx="72" cy="132" r="15" fill="#5865f2"/>
+  <text x="72" y="137" class="b" text-anchor="middle">1</text>
+  <text x="98" y="138" class="h">Tạo app</text>
+  <rect x="400" y="100" width="330" height="360" rx="12" fill="#161b22" stroke="#30363d"/>
+  <circle cx="432" cy="132" r="15" fill="#5865f2"/>
+  <text x="432" y="137" class="b" text-anchor="middle">2</text>
+  <text x="458" y="138" class="h">Lấy token</text>
+  <rect x="760" y="100" width="330" height="360" rx="12" fill="#161b22" stroke="#30363d"/>
+  <circle cx="792" cy="132" r="15" fill="#5865f2"/>
+  <text x="792" y="137" class="b" text-anchor="middle">3</text>
+  <text x="818" y="138" class="h">Dán token, mời bot</text>
+  <text x="60" y="176">Mở trang này, bấm tạo app mới:</text>
+  <text x="60" y="198" class="c">discord.com/developers/applications</text>
+  <rect x="60" y="216" width="290" height="164" rx="12" fill="#0b0e14" stroke="#30363d"/>
+  <text x="76" y="244" class="m">Name</text>
+  <rect x="76" y="254" width="258" height="34" rx="6" fill="#161b22" stroke="#30363d"/>
+  <text x="88" y="276">Trợ lý của tôi</text>
+  <rect x="234" y="322" width="100" height="34" rx="6" fill="#5865f2" stroke="#5865f2"/>
+  <text x="284" y="344" class="b" text-anchor="middle">Create</text>
+  <text x="60" y="410">Đặt tên tuỳ ý rồi bấm Create.</text>
+  <text x="60" y="432" class="m">Lần đầu Discord có thể hỏi xác minh.</text>
+  <text x="420" y="176">Ở cột trái chọn mục Bot, tìm phần</text>
+  <text x="420" y="198">Token rồi bấm Reset Token.</text>
+  <rect x="420" y="216" width="290" height="164" rx="12" fill="#0b0e14" stroke="#30363d"/>
+  <rect x="420" y="216" width="94" height="164" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="432" y="244" class="m">General</text>
+  <text x="432" y="260" class="m">Information</text>
+  <text x="432" y="288" class="m">Installation</text>
+  <text x="432" y="316" class="m">OAuth2</text>
+  <rect x="426" y="328" width="82" height="28" rx="6" fill="#5865f2" stroke="#5865f2"/>
+  <text x="467" y="347" class="b" text-anchor="middle">Bot</text>
+  <text x="530" y="246" class="h">Token</text>
+  <rect x="530" y="264" width="140" height="34" rx="6" fill="#5865f2" stroke="#5865f2"/>
+  <text x="600" y="286" class="b" text-anchor="middle">Reset Token</text>
+  <text x="530" y="326" class="m">Bấm nút copy cạnh token</text>
+  <text x="420" y="410" class="w">Token chỉ hiện một lần. Không gửi</text>
+  <text x="420" y="432" class="w">cho ai, không dán vào khung chat AI.</text>
+  <text x="780" y="176">Chạy lệnh setup trong terminal, dán</text>
+  <text x="780" y="198">token rồi nhấn Enter.</text>
+  <rect x="780" y="216" width="290" height="164" rx="12" fill="#0b0e14" stroke="#30363d"/>
+  <text x="796" y="244" class="c">$ node bin/the-assistant.ts setup</text>
+  <text x="796" y="272" class="m">Khi dán sẽ không thấy chữ hiện ra</text>
+  <text x="796" y="300" class="m">Mở link mời bot:</text>
+  <text x="796" y="322" class="c">https://discord.com/oauth2/...</text>
+  <text x="796" y="356" class="m">Mời xong thì nhấn Enter</text>
+  <text x="780" y="410">Trên trang mời: chọn server riêng của</text>
+  <text x="780" y="432" class="m">bạn rồi đồng ý cấp quyền.</text>
+  <text x="40" y="494" class="m">Hình minh hoạ, vẽ theo tài liệu chính thức của Discord (12/2026). Vị trí nút trên trang thật có thể hơi khác.</text>
+</svg>

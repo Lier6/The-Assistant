@@ -33,7 +33,7 @@ git clone https://github.com/Lier6/The-Assistant.git the-assistant
 
 ## Step 2 — Let Your AI Configure Everything (Recommended)
 
-**Fastest path:** `cd ~/apps/the-assistant && node bin/the-assistant.ts setup` asks for the 5 Discord values from [Step 3](#step-3--create-your-discord-bot--paste-5-values) (Enter to skip) and which AI CLIs to use, writes `~/.config/the-assistant/the-assistant.env` (mode `600`, never overwritten), copies the routing preset and rebuilds the memory index. The AI prompt below is the alternative that also runs the tests.
+**Fastest path:** `cd ~/apps/the-assistant && node bin/the-assistant.ts setup` asks for the bot token from [Step 3](#step-3--create-your-discord-bot-token-only) (Enter to skip) and which AI CLIs to use, writes `~/.config/the-assistant/the-assistant.env` (mode `600`), copies the routing preset (with the Claude groups on if you choose Claude) and rebuilds the memory index. Its messages are in Vietnamese. The AI prompt below is the alternative that also runs the tests.
 
 ![Ready-made routing preset and automatic model version matching](./images/model-mapping.svg)
 
@@ -45,12 +45,12 @@ Since you already have an AI CLI (`agy`, `claude`, or `codex`), open it inside `
 Set up my local the-core and the-assistant repos inside ~/apps:
 1. Check node -v (>= 24) and git --version.
 2. Check which of `agy`, `claude`, `codex` are installed; if `agy` is, run `agy models`.
-3. If `the-core/config/routing.local.json` does not exist, copy `the-core/config/routing.preset.agy-claude.example.json` to it (never overwrite an existing one). Check the model names against `agy models` and adjust only if my account uses different names. Only change `claude-opus` / `claude-sonnet` from `"disabled": true` to `false` if I use Claude CLI.
+3. In `the-assistant`, run `node bin/the-assistant.ts setup --yes --workdir "$HOME/workspaces"`. It creates the env file and the routing config and never needs the token. Then compare the model names in `the-core/config/routing.local.json` with `agy models` and adjust only if my account uses different names.
 4. Run `node bin/the-core.ts memory rebuild --json`, `node bin/the-core.ts selfcheck --strict --json`, and `npm test` inside `the-core`.
 5. Run `npm test` inside `the-assistant`.
-6. If it does not exist yet (never overwrite it), create `~/.config/the-assistant/the-assistant.env` (mode 600, outside git) from `the-assistant/.env.example` with my actual paths for `THE_CORE_ENTRY`, `THE_CORE_ROOT`, `THE_ASSISTANT_DB_PATH` (`~/.local/share/the-assistant/the-assistant.sqlite`), `THE_ASSISTANT_LOG_DIR` (`~/.local/share/the-assistant/logs`), and `THE_ASSISTANT_WORKDIR` (`~/workspaces`). Use absolute paths (`~` is not expanded inside env files). Set `AGY_CLI_ENABLED` / `CLAUDE_CLI_ENABLED` / `CODEX_CLI_ENABLED` to `true` for the CLIs I use. Leave `DISCORD_BOT_TOKEN` and the 4 Discord IDs as placeholders for me to fill in.
+6. Tell me to create the Discord bot and to run `node bin/the-assistant.ts setup` in my own terminal, where I paste the token. Never ask me to paste it in this chat.
 7. Never read, print, or modify any existing real `.env` files, keys, or tokens, and do not run `sudo`.
-8. Summarize what passed and list the exact Discord values I still need to paste.
+8. Summarize what passed and what I still have to do.
 ```
 
 <details>
@@ -84,24 +84,27 @@ THE_ASSISTANT_WORKDIR=<HOME>/workspaces
 
 ---
 
-## Step 3 — Create Your Discord Bot & Paste 5 Values
+## Step 3 — Create Your Discord Bot (Token Only)
 
-![4-step visual guide to creating a Discord Bot](./images/discord-bot-setup.svg)
+![Create an app, get the token, paste it and invite the bot](./images/discord-bot-setup.svg)
 
-This is the only browser step (~3 minutes):
+1. Open `https://discord.com/developers/applications`, create an app, name it and press **Create**.
+2. Choose **Bot** in the left sidebar, press **Reset Token** and copy the token. *(Keep it secret; it is shown once.)*
+3. Run `node bin/the-assistant.ts setup` and paste the token. It looks up the Application ID and your User ID (the app owner), turns on **Message Content Intent**, prints an invite link with the right permissions, then finds the Server and Channel IDs. If the bot is in several servers or channels, it asks you to choose.
 
-1. Open `https://discord.com/developers/applications` -> **New Application**.
-2. On **General Information**, copy **Application ID** -> `DISCORD_APPLICATION_ID`.
-3. Under **Bot**, click **Reset Token** and copy the token -> `DISCORD_BOT_TOKEN`. *(Keep it secret.)* On the same page, enable **Privileged Gateway Intents -> Message Content Intent** (required to chat in channels; without it Discord closes the connection with code `4014`).
-4. Under **OAuth2 -> URL Generator**:
-   - **Scopes:** `bot` and `applications.commands`.
-   - **Bot Permissions:** `Send Messages`, `Create Public Threads`, `Send Messages in Threads`, `Read Message History`, `Attach Files`, and `Manage Channels` *(only needed if you want `/project forum` to create channels)*.
-   - Invite the bot to your private server.
-5. In Discord: **User Settings -> Advanced -> Developer Mode ON**, then right-click to copy:
-   - Server icon -> `DISCORD_GUILD_ID`
-   - A text channel -> `DISCORD_CHANNEL_ID`
-   - Your own avatar -> `DISCORD_ALLOWED_USER_IDS`
-6. Paste all 5 values (1 token + 4 IDs) into `~/.config/the-assistant/the-assistant.env` (or `/etc/the-assistant/the-assistant.env` after running Step 5).
+Running `setup` again on an existing env file only fills in Discord values that are still placeholders.
+
+<details>
+<summary>Fill in the values by hand</summary>
+
+Needed when the Discord API cannot be reached, or when several people should control the bot.
+
+- `DISCORD_APPLICATION_ID`: the app's **General Information** page.
+- **Message Content Intent**: the **Bot** page, under **Privileged Gateway Intents**. Without it Discord closes the connection with code `4014`.
+- Invite link: `https://discord.com/oauth2/authorize?client_id=<APPLICATION_ID>&scope=bot%20applications.commands&permissions=309237763088`. The number covers viewing channels, sending messages, embedding links, attaching files, reading history, creating and posting in threads, and managing channels (only needed for `/project forum`).
+- `DISCORD_GUILD_ID`, `DISCORD_CHANNEL_ID`, `DISCORD_ALLOWED_USER_IDS`: turn on **Developer Mode** in Discord's settings, then right-click the server, channel and avatar to copy each ID. Separate several users with commas.
+
+</details>
 
 > **Choose your AI CLI:** set `AGY_CLI_ENABLED`, `CLAUDE_CLI_ENABLED` and/or `CODEX_CLI_ENABLED` to `true` (at least one; `setup` asks and fills this in). With one enabled, every task runs on it. With several, `auto` only picks among the enabled ones; to fix one, choose it in `/project config` or pass `harness:` to `/run`. Older env files without `AGY_CLI_ENABLED` still count `agy` as enabled.
 >
@@ -110,6 +113,14 @@ This is the only browser step (~3 minutes):
 ---
 
 ## Step 4 — Quick Test Run (No `sudo`)
+
+The short way:
+
+```bash
+bash ~/apps/the-assistant/deploy/start.sh
+```
+
+It reads the env file made by `setup`, restarts the bot after a crash and stops on a bad configuration. With `agy` enabled, sign in once for the bot: `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true agy login`. To call it directly instead:
 
 `bin/the-assistant.ts` does **not** auto-load `.env` files. Pass Node 24's built-in `--env-file` flag when running directly:
 
@@ -185,6 +196,8 @@ sudo bash ~/apps/the-assistant/deploy/install-linux.sh
 **Live logs:** `sudo journalctl -u the-assistant -f`
 
 ### Windows 10/11 / Windows Server
+
+> **Note:** native Windows has no shims to stop dangerous commands before they run, and the `claude`/`agy` hooks are unverified there. Prefer Ubuntu on WSL.
 
 Clone both repos (Step 1), then create the env file outside git. In it, set the 5 Discord values and use Windows paths for `THE_CORE_ENTRY`, `THE_CORE_ROOT`, `THE_ASSISTANT_DB_PATH`, `THE_ASSISTANT_LOG_DIR`, and `THE_ASSISTANT_WORKDIR`. Run from the `the-assistant` folder:
 

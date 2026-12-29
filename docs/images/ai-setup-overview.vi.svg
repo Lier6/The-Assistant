@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 300" width="1100" height="300" role="img" aria-label="Tổng quan 5 bước cài bot">
+  <style>
+    text { font-family: system-ui, -apple-system, Segoe UI, DejaVu Sans, sans-serif; font-size: 14px; fill: #c9d1d9; }
+    .t { font-size: 24px; font-weight: 700; fill: #f0f6fc; } .h { font-size: 17px; font-weight: 700; fill: #f0f6fc; }
+    .m { font-size: 13px; fill: #8b949e; } .b { font-weight: 700; fill: #ffffff; } .w { fill: #e3b341; font-weight: 600; }
+    .c { font-family: ui-monospace, Menlo, DejaVu Sans Mono, monospace; font-size: 13px; fill: #79c0ff; }
+  </style>
+  <rect width="1100" height="300" rx="16" fill="#0d1117"/>
+  <text x="40" y="48" class="t">Cài bot: bạn làm 4 việc, AI lo phần còn lại</text>
+  <text x="40" y="74" class="m">Màu xanh dương là việc của bạn, màu xanh lá là việc AI tự làm.</text>
+  <rect x="40" y="104" width="196" height="170" rx="12" fill="#161b22" stroke="#1f6feb"/>
+  <circle cx="68" cy="134" r="15" fill="#1f6feb"/>
+  <text x="68" y="139" class="b" text-anchor="middle">1</text>
+  <text x="94" y="140" class="h">Bạn</text>
+  <text x="58" y="184">Cài Claude Code</text>
+  <text x="58" y="208">hoặc Antigravity</text>
+  <text x="58" y="232">rồi đăng nhập</text>
+  <rect x="252" y="104" width="196" height="170" rx="12" fill="#161b22" stroke="#1f6feb"/>
+  <circle cx="280" cy="134" r="15" fill="#1f6feb"/>
+  <text x="280" y="139" class="b" text-anchor="middle">2</text>
+  <text x="306" y="140" class="h">Bạn</text>
+  <text x="270" y="184">Dán 1 prompt</text>
+  <text x="270" y="208">vào AI đó</text>
+  <text x="270" y="232"></text>
+  <rect x="464" y="104" width="196" height="170" rx="12" fill="#161b22" stroke="#238636"/>
+  <circle cx="492" cy="134" r="15" fill="#238636"/>
+  <text x="492" y="139" class="b" text-anchor="middle">3</text>
+  <text x="518" y="140" class="h">AI</text>
+  <text x="482" y="184">Tải 2 repo, cài</text>
+  <text x="482" y="208">Node, cấu hình,</text>
+  <text x="482" y="232">chạy test</text>
+  <rect x="676" y="104" width="196" height="170" rx="12" fill="#161b22" stroke="#1f6feb"/>
+  <circle cx="704" cy="134" r="15" fill="#1f6feb"/>
+  <text x="704" y="139" class="b" text-anchor="middle">4</text>
+  <text x="730" y="140" class="h">Bạn</text>
+  <text x="694" y="184">Tạo bot Discord,</text>
+  <text x="694" y="208">dán token, bấm</text>
+  <text x="694" y="232">link mời</text>
+  <rect x="888" y="104" width="196" height="170" rx="12" fill="#161b22" stroke="#1f6feb"/>
+  <circle cx="916" cy="134" r="15" fill="#1f6feb"/>
+  <text x="916" y="139" class="b" text-anchor="middle">5</text>
+  <text x="942" y="140" class="h">Bạn</text>
+  <text x="906" y="184">Bật bot, gõ</text>
+  <text x="906" y="208">/project bind</text>
+  <text x="906" y="232">trong Discord</text>
+</svg>

@@ -1,79 +1,68 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 500" width="1100" height="500" role="img" aria-label="Preview of the Discord interface: /model panel, live progress, and safety approval card">
-  <defs>
-    <style>
-      .bg { fill: #0d1117; }
-      .panel { fill: #161b22; stroke: #30363d; stroke-width: 1.5; }
-      .embed-blue { fill: #1f242c; stroke: #30363d; stroke-width: 1; }
-      .btn { rx: 6; ry: 6; }
-      .title { font: 700 24px system-ui, -apple-system, Segoe UI, sans-serif; fill: #f0f6fc; }
-      .subtitle { font: 400 14px system-ui, -apple-system, Segoe UI, sans-serif; fill: #8b949e; }
-      .h3 { font: 700 15px system-ui, -apple-system, Segoe UI, sans-serif; fill: #f0f6fc; }
-      .txt { font: 400 13px system-ui, -apple-system, Segoe UI, sans-serif; fill: #c9d1d9; }
-      .muted { font: 400 12px system-ui, -apple-system, Segoe UI, sans-serif; fill: #8b949e; }
-      .mono { font: 600 12px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #79c0ff; }
-      .btn-txt { font: 600 12px system-ui, -apple-system, Segoe UI, sans-serif; fill: #ffffff; }
-    </style>
-  </defs>
-
-  <rect class="bg" width="1100" height="500" rx="16" />
-  <text x="40" y="46" class="title">Your First 5 Minutes on Discord</text>
-  <text x="40" y="70" class="subtitle">All controls live right inside your private Discord server — no complex terminal needed for daily use.</text>
-
-  <!-- Card 1: /model panel -->
-  <rect class="panel" x="40" y="102" width="320" height="356" rx="14" />
-  <text x="60" y="132" class="mono">/model</text>
-  <rect class="embed-blue" x="60" y="146" width="280" height="292" rx="8" />
-  <rect x="60" y="146" width="5" height="292" rx="2" fill="#5865f2" />
-  <text x="78" y="174" class="h3">Model &amp; Routing Panel</text>
-  <text x="78" y="196" class="muted">Pick your AI without restarting</text>
-  <!-- Fake dropdowns -->
-  <rect x="78" y="212" width="244" height="32" rx="6" fill="#0d1117" stroke="#30363d" />
-  <text x="90" y="232" class="txt">Model: Auto (Smart Picker)   v</text>
-  <rect x="78" y="252" width="244" height="32" rx="6" fill="#0d1117" stroke="#30363d" />
-  <text x="90" y="272" class="txt">CLI: auto (agy / claude)     v</text>
-  <rect x="78" y="292" width="244" height="32" rx="6" fill="#0d1117" stroke="#30363d" />
-  <text x="90" y="312" class="txt">Task Size: auto / light / hi v</text>
-  <!-- Buttons -->
-  <rect class="btn" x="78" y="340" width="116" height="32" fill="#4f545c" />
-  <text x="136" y="360" text-anchor="middle" class="btn-txt">Reset to Auto</text>
-  <rect class="btn" x="206" y="340" width="116" height="32" fill="#5865f2" />
-  <text x="264" y="360" text-anchor="middle" class="btn-txt">Flexible / Strict</text>
-  <rect class="btn" x="78" y="382" width="244" height="32" fill="#21262d" stroke="#30363d" />
-  <text x="200" y="402" text-anchor="middle" class="btn-txt">Show Routing Matrix</text>
-
-  <!-- Card 2: Live Progress -->
-  <rect class="panel" x="390" y="102" width="320" height="356" rx="14" />
-  <text x="410" y="132" class="mono">/project bind  +  /run</text>
-  <rect class="embed-blue" x="410" y="146" width="280" height="292" rx="8" />
-  <rect x="410" y="146" width="5" height="292" rx="2" fill="#3fb950" />
-  <text x="428" y="174" class="h3">Task in Progress</text>
-  <text x="428" y="196" class="muted">Project: my-website (thread)</text>
-  <text x="428" y="232" class="txt">Step 1: Reading repository...</text>
-  <text x="428" y="256" class="txt">Step 2: Designing fix plan...</text>
-  <text x="428" y="280" class="txt">Step 3: Editing &amp; running tests</text>
-  <rect x="428" y="306" width="244" height="58" rx="6" fill="#0d1117" stroke="#30363d" />
-  <text x="440" y="328" class="muted">Load Tier: MEDIUM</text>
-  <text x="440" y="348" class="muted">Model: selected automatically</text>
-  <rect class="btn" x="428" y="382" width="116" height="32" fill="#da3633" />
-  <text x="486" y="402" text-anchor="middle" class="btn-txt">Stop Task</text>
-
-  <!-- Card 3: HITL Approval -->
-  <rect class="panel" x="740" y="102" width="320" height="356" rx="14" />
-  <text x="760" y="132" class="mono">Safety Approval Card</text>
-  <rect class="embed-blue" x="760" y="146" width="280" height="292" rx="8" />
-  <rect x="760" y="146" width="5" height="292" rx="2" fill="#d29922" />
-  <text x="778" y="174" class="h3">Action Needs Your OK</text>
-  <text x="778" y="196" class="muted">Paused automatically by Safety Gate</text>
-  <rect x="778" y="216" width="244" height="106" rx="6" fill="#0d1117" stroke="#30363d" />
-  <text x="790" y="242" class="txt">Reason: High-risk action</text>
-  <text x="790" y="266" class="muted">• git push / delete / sudo</text>
-  <text x="790" y="288" class="muted">• .env or secret files</text>
-  <text x="790" y="310" class="muted">• Repeated errors</text>
-  <rect class="btn" x="778" y="346" width="76" height="34" fill="#238636" />
-  <text x="816" y="367" text-anchor="middle" class="btn-txt">Approve</text>
-  <rect class="btn" x="862" y="346" width="76" height="34" fill="#da3633" />
-  <text x="900" y="367" text-anchor="middle" class="btn-txt">Reject</text>
-  <rect class="btn" x="946" y="346" width="76" height="34" fill="#4f545c" />
-  <text x="984" y="367" text-anchor="middle" class="btn-txt">Pause</text>
-  <text x="778" y="408" class="muted">Only allowlisted User IDs can tap.</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1130 530" width="1130" height="530" role="img" aria-label="Discord cards: /model panel, running task and safety approval">
+  <style>
+    text { font-family: system-ui, -apple-system, Segoe UI, DejaVu Sans, sans-serif; font-size: 14px; fill: #c9d1d9; }
+    .t { font-size: 24px; font-weight: 700; fill: #f0f6fc; } .h { font-size: 17px; font-weight: 700; fill: #f0f6fc; }
+    .m { font-size: 13px; fill: #8b949e; } .b { font-weight: 700; fill: #ffffff; } .w { fill: #e3b341; font-weight: 600; }
+    .c { font-family: ui-monospace, Menlo, DejaVu Sans Mono, monospace; font-size: 13px; fill: #79c0ff; }
+  </style>
+  <rect width="1130" height="530" rx="16" fill="#0d1117"/>
+  <text x="40" y="48" class="t">Your first 5 minutes on Discord</text>
+  <text x="40" y="74" class="m">Card text below is what the bot shows today (most labels are in Vietnamese).</text>
+  <rect x="40" y="100" width="330" height="410" rx="12" fill="#161b22" stroke="#30363d"/>
+  <text x="60" y="130" class="c">/model</text>
+  <rect x="60" y="144" width="290" height="346" rx="12" fill="#1f242c" stroke="#30363d"/>
+  <text x="76" y="172" class="h">Cài đặt Model &amp; Định tuyến</text>
+  <rect x="76" y="188" width="258" height="34" rx="6" fill="#0d1117" stroke="#30363d"/>
+  <text x="88" y="210">1) Chọn Model (hoặc Tự động)</text>
+  <text x="318" y="210" class="m">▾</text>
+  <rect x="76" y="232" width="258" height="34" rx="6" fill="#0d1117" stroke="#30363d"/>
+  <text x="88" y="254">2) Chọn CLI Harness</text>
+  <text x="318" y="254" class="m">▾</text>
+  <rect x="76" y="276" width="258" height="34" rx="6" fill="#0d1117" stroke="#30363d"/>
+  <text x="88" y="298">3) Chọn Bậc tải mặc định</text>
+  <text x="318" y="298" class="m">▾</text>
+  <rect x="76" y="320" width="258" height="34" rx="6" fill="#0d1117" stroke="#30363d"/>
+  <text x="88" y="342">4) Chọn Chia pha (Split)</text>
+  <text x="318" y="342" class="m">▾</text>
+  <rect x="76" y="370" width="122" height="34" rx="6" fill="#4f545c" stroke="#4f545c"/>
+  <text x="137" y="392" class="b" text-anchor="middle">Về Tự động</text>
+  <rect x="206" y="370" width="128" height="34" rx="6" fill="#4f545c" stroke="#4f545c"/>
+  <text x="270" y="392" class="b" text-anchor="middle">Linh hoạt</text>
+  <rect x="76" y="410" width="122" height="34" rx="6" fill="#4f545c" stroke="#4f545c"/>
+  <text x="137" y="432" class="b" text-anchor="middle">Bậc tải</text>
+  <rect x="206" y="410" width="128" height="34" rx="6" fill="#4f545c" stroke="#4f545c"/>
+  <text x="270" y="432" class="b" text-anchor="middle">Xem ma trận</text>
+  <text x="76" y="470" class="m">agy, claude or codex</text>
+  <rect x="400" y="100" width="330" height="410" rx="12" fill="#161b22" stroke="#30363d"/>
+  <text x="420" y="130" class="c">chat, or /run</text>
+  <rect x="420" y="144" width="290" height="346" rx="12" fill="#1f242c" stroke="#30363d"/>
+  <text x="436" y="172" class="h">[TASK RUNNING] Sửa menu</text>
+  <text x="436" y="206" class="m">Status</text>
+  <text x="550" y="206">RUNNING</text>
+  <text x="436" y="244" class="m">Elapsed</text>
+  <text x="550" y="244">1m 20s</text>
+  <text x="436" y="282" class="m">Load Tier</text>
+  <text x="550" y="282">medium</text>
+  <text x="436" y="320" class="m">Model / CLI</text>
+  <text x="550" y="320">sonnet · claude</text>
+  <text x="436" y="358" class="m">Mode</text>
+  <text x="550" y="358">turbo</text>
+  <rect x="436" y="410" width="100" height="34" rx="6" fill="#da3633" stroke="#da3633"/>
+  <text x="486" y="432" class="b" text-anchor="middle">Stop</text>
+  <text x="436" y="470" class="m">Up to 2 tasks run at once by default</text>
+  <rect x="760" y="100" width="330" height="410" rx="12" fill="#161b22" stroke="#30363d"/>
+  <text x="780" y="130" class="c">safety check</text>
+  <rect x="780" y="144" width="290" height="346" rx="12" fill="#1f242c" stroke="#30363d"/>
+  <text x="796" y="172" class="h">Lệnh đang chờ duyệt</text>
+  <text x="796" y="194" class="h">trước khi chạy</text>
+  <rect x="796" y="210" width="258" height="40" rx="6" fill="#0d1117" stroke="#30363d"/>
+  <text x="808" y="235" class="c">git push origin main</text>
+  <text x="796" y="282">The bot @mentions you and waits.</text>
+  <text x="796" y="306">No answer means the command</text>
+  <text x="796" y="328">is refused.</text>
+  <rect x="796" y="410" width="122" height="34" rx="6" fill="#238636" stroke="#238636"/>
+  <text x="857" y="432" class="b" text-anchor="middle">Cho chạy</text>
+  <rect x="926" y="410" width="128" height="34" rx="6" fill="#da3633" stroke="#da3633"/>
+  <text x="990" y="432" class="b" text-anchor="middle">Từ chối</text>
+  <text x="796" y="470" class="m">Only your account can press these</text>
 </svg>

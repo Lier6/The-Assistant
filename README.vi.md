@@ -21,18 +21,32 @@ Node.js 24+ · 0 npm dependencies · Chỉ kết nối ra ngoài tới Discord �
 - **Tiết kiệm quota AI đa CLI:** đi cùng [the Core](https://github.com/Lier6/The-Core/blob/main/README.vi.md), câu dễ sang model nhẹ, việc khó sang model mạnh (hoặc *lập kế hoạch trước -> thi công sau*), tự cân theo quota, tự đổi model khi lỗi và tự chạy lại khi quota reset.
 - **Review diff & vòng lặp GitHub tích hợp:** xem thay đổi trên trang review diff có link ký tên, comment theo dòng, nút Merge/Tạo PR tùy chọn, model thứ hai review chỉ đọc và thẻ sửa lỗi CI / comment PR.
 - **Càng dùng càng hiểu việc:** ghi chú cá nhân tách riêng với bài học từng dự án, và skill mới luôn phải chờ bạn duyệt.
-- **Prompt không tràn:** danh sách skill chỉ dùng phần còn trống; thiếu chỗ thì bỏ mô tả trước, rồi mới bỏ skill.
+- **Skill theo project:** task chỉ nạp skill chung và skill của đúng project đó, prompt gọn hơn ([chi tiết](#skill-chung-và-skill-theo-project)).
 - **Nhẹ và riêng tư:** Node.js 24 với **0 gói npm**, chỉ kết nối *ra ngoài* tới Discord (không mở port, trừ khi bạn tự bật webhook GitHub), dùng tài khoản `agy` / `claude` / `codex` của bạn, kèm rule Discord gọn cho điện thoại ở `config/SOUL.example.md` (tách khối lệnh bằng `---------`, 1 dòng Context & Quota Guard).
+
+---
+
+**Điểm mạnh so với mở từng app AI:**
+
+| Bạn cần | the Assistant làm sẵn |
+| --- | --- |
+| Làm việc khi không ngồi trước máy | nhắn trong Discord, bot chạy trên máy bạn và `@mention` khi cần bạn |
+| Không phải chọn model | việc dễ dùng model nhẹ, việc khó dùng model mạnh; hết quota thì đổi CLI hoặc chờ reset rồi chạy tiếp |
+| Không sợ AI phá máy | project mới chỉ đọc; lệnh nguy hiểm phải bấm **Cho chạy** trước (trên Linux, Mac và WSL) |
+| Không phải dặn lại từ đầu | nhớ thói quen của bạn, bài học và skill riêng của từng project |
+| Cài đặt đơn giản | dán 1 prompt cho AI tự cài; Discord chỉ cần 1 token |
 
 ---
 
 ## Bắt đầu nhanh
 
+> **Không rành kỹ thuật?** Làm theo [Cài bằng AI](./docs/AI-SETUP.vi.md): dán 1 prompt cho Claude Code hoặc Antigravity, có hình từng bước.
+
 Cần Node.js 24+, Git, ít nhất một AI CLI đã đăng nhập (`agy`, `claude` hoặc `codex`) và server Discord riêng. Hướng dẫn đầy đủ kèm hình: [`docs/SETUP.vi.md`](./docs/SETUP.vi.md) · [English](./docs/SETUP.md).
 
 1. **Clone** 2 repo vào `~/apps` (không clone vào `/opt`, không `sudo git clone`): [SETUP bước 1](./docs/SETUP.vi.md#bước-1--clone-2-repo-vào-thư-mục-cá-nhân-apps).
-2. **Tạo bot Discord** và lấy 5 giá trị (1 token + 4 ID; bật **Message Content Intent**): [SETUP bước 3](./docs/SETUP.vi.md#bước-3--tạo-bot-discord-và-dán-5-giá-trị).
-3. **Cấu hình & chạy thử** bằng `cd ~/apps/the-assistant && node bin/the-assistant.ts setup` (dán 5 giá trị Discord hoặc Enter để điền sau, chọn AI CLI, tự điền đường dẫn, copy [preset định tuyến](#preset-phân-loại-model--tự-khớp-version-mới) và rebuild chỉ mục memory — không ghi đè file đã có), rồi chạy thử: [SETUP bước 4](./docs/SETUP.vi.md#bước-4--chạy-thử-ngay-trong-user-space-không-cần-sudo).
+2. **Tạo bot Discord** và copy token: [SETUP bước 3](./docs/SETUP.vi.md#bước-3--tạo-bot-discord-chỉ-cần-token).
+3. **Cấu hình & chạy thử** bằng `cd ~/apps/the-assistant && node bin/the-assistant.ts setup`: dán token, bấm link mời bot, chọn AI CLI. Lệnh tự lấy các ID, bật Message Content Intent, điền đường dẫn, copy [preset định tuyến](#preset-phân-loại-model--tự-khớp-version-mới) và rebuild chỉ mục memory; không ghi đè giá trị bạn đã điền. Bật bot bằng `bash deploy/start.sh`: [SETUP bước 4](./docs/SETUP.vi.md#bước-4--chạy-thử-ngay-trong-user-space-không-cần-sudo).
 4. **Chạy nền 24/7** trên Linux `systemd` (test staging, backup, sync runtime `/opt`, tự rollback nếu lỗi) hoặc Windows Task Scheduler (`deploy/windows/register-task.ps1`): [SETUP bước 5](./docs/SETUP.vi.md#bước-5--chạy-nền-247-1-lệnh-duy-nhất-trên-linux-hoặc-windows-task-scheduler).
 
 ```bash
@@ -41,7 +55,7 @@ sudo bash ~/apps/the-assistant/deploy/install-linux.sh
 
 **Kiểm tra trước khi deploy:**
 
-- [ ] Đã bật **Message Content Intent** cho bot (token sai hoặc thiếu intent thì service dừng với mã `78`).
+- [ ] **Message Content Intent** đã bật, `setup` tự làm việc này (token sai hoặc thiếu intent thì service dừng với mã `78`).
 - [ ] Đã đăng nhập AI CLI bạn bật cho user service `the-assistant` (xem [SETUP](./docs/SETUP.vi.md)).
 - [ ] Project mới bắt đầu ở `plan` chỉ đọc; muốn AI sửa file thì `/project config` đổi sang `turbo` (ở `plan`, `/run workflow:goal` cũng chỉ lập kế hoạch).
 - [ ] Thay đổi ở `turbo` nằm trên nhánh worktree và cần merge; file chưa commit ở checkout chính không có trong worktree.
@@ -81,7 +95,7 @@ Xóa worktree còn file chưa commit, file bị ignore (như `.env`) hoặc comm
 | --- | --- |
 | `/learn [focus]` | rút trích ghi chú cá nhân, thói quen và bài học kỹ thuật từ thread thành thẻ bấm duyệt trước khi lưu. |
 | `/memory <view\|add\|edit\|find\|profile\|maintain>` | quản lý `MEMORY.md`, tìm hội thoại cũ (`find`), hồ sơ `USER.md` (`profile`), và bảo trì bài học của **the Core** (`maintain`). |
-| `/skills <list\|candidates\|propose\|review\|preview\|decide>` | xem và duyệt các hướng dẫn kỹ năng (skill) tái sử dụng. |
+| `/skills <list\|audit\|candidates\|propose\|review\|preview\|decide>` | xem và duyệt các hướng dẫn kỹ năng (skill) tái sử dụng. `audit` liệt kê skill trùng hoặc nên chuyển về project (chỉ đọc); `decide` có `scope:project\|shared`. |
 | `/radar <profile\|enable\|disable\|status\|scan\|list\|reset\|cleanup>` | tìm repo mã nguồn mở hữu ích theo từng project, chỉ đọc ([xem dưới](#radar-theo-project)). |
 
 **Giám sát**
@@ -185,7 +199,7 @@ Mặc định **bật (`all`)** cho cả 3 CLI:
 
 ## Preset phân loại model & tự khớp version mới
 
-Copy `the-core/config/routing.preset.agy-claude.example.json` sang `the-core/config/routing.local.json` (các nhóm `claude-*` và `codex` mặc định `"disabled": true`, đổi `claude-*` sang `false` khi bật `CLAUDE_CLI_ENABLED=true`). Bảng bậc tải nằm ở [README của the Core](https://github.com/Lier6/The-Core/blob/main/README.vi.md#preset-định-tuyến-sẵn).
+Copy `the-core/config/routing.preset.agy-claude.example.json` sang `the-core/config/routing.local.json` (các nhóm `claude-*` và `codex` mặc định tắt; `setup` bật `claude-*` khi bạn chọn Claude, còn nếu tự copy thì đổi `"disabled"` sang `false`). Bảng bậc tải nằm ở [README của the Core](https://github.com/Lier6/The-Core/blob/main/README.vi.md#preset-định-tuyến-sẵn).
 
 - **Tự chia việc theo quota:** khi bật cả `agy` và `claude`, bot đọc quota còn lại của hai bên (làm mới ngầm mỗi 5 phút, không làm chậm task) và gửi cho core. Quota tuần được tính theo ngày reset: phần sắp hết hạn được dùng trước. Project để `auto` sẽ nghiêng về CLI hợp việc và còn dư quota hơn; CLI còn dưới 20% bị xếp cuối. Chọn CLI cố định cho project thì lựa chọn đó vẫn được ưu tiên.
 - **Tự khớp version mới:** khi đã có tên họ model trong `config/routing.local.json`, **the Assistant** (`src/adapters/agy-model-resolver.ts`) tự khớp version mới từ `agy models`; alias `opus`/`sonnet`/`haiku` cũng tự bám bản mới nhất.
@@ -197,6 +211,21 @@ Copy `the-core/config/routing.preset.agy-claude.example.json` sang `the-core/con
 - Mở repo trong VS Code -> **Terminal -> Run Task**: `setup`, `check env`, `status`, `worktrees`, `test` (`.vscode/tasks.json`, đọc env ở `~/.config/the-assistant/the-assistant.env`).
 - Đặt `THE_ASSISTANT_VSCODE_SSH_HOST` để trang review và `worktree list` có link mở đúng worktree (`local`, hoặc host Remote-SSH).
 - Terminal: `run --prompt "..."` (chỉ `plan`) in luôn câu trả lời của AI.
+
+---
+
+## Skill chung và skill theo project
+
+| Loại | Thư mục | Ai nạp |
+| --- | --- | --- |
+| Skill riêng do bot cài | `project-skills/<project id>/`, nằm cạnh thư mục skill chung, ngoài repo | chỉ project đó, kể cả khi chạy trong worktree |
+| Skill riêng có sẵn trong repo | `<project>/skills/<tên>/SKILL.md` | chỉ project đó |
+| Skill chung | `THE_ASSISTANT_SKILLS_DIR` (mặc định `~/.the-assistant/skills`), `~/.gemini/config/skills`, plugin đang bật | mọi project |
+
+- Trùng tên thì skill riêng được dùng trước skill chung, theo thứ tự trong bảng. Skill đã cài từ trước vẫn là skill chung.
+- **Không tràn prompt:** danh sách skill chỉ dùng phần còn trống (tối đa 2.800 ký tự). Thiếu chỗ thì bỏ mô tả skill chung, rồi mọi mô tả, sau đó mới ghi `+N more`.
+- **Đề xuất skill** thuộc project nơi task đã chạy, không đoán theo từ khoá. Thẻ duyệt gửi vào kênh của project đó: nút chính **Cài cho project này**, nút phụ **Cài chung mọi project**. Chưa rõ project thì thẻ vào forum `skill` và chỉ có **Cài chung**.
+- `/skills audit` báo skill trùng hoặc nên chuyển về project, không xoá hay chuyển gì.
 
 ---
 

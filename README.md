@@ -21,18 +21,32 @@ Node.js 24+ · 0 npm dependencies · Outbound-only Discord · MIT License · Com
 - **Save AI quota across CLIs:** with [the Core](https://github.com/Lier6/The-Core), easy questions go to light models and hard tasks to strong ones (or *plan first -> build second*), with quota-aware balancing, automatic failover, and queued auto-resume after quota resets.
 - **Built-in diff review & GitHub loop:** inspect changes on a signed diff review page with line comments, optional Merge/PR buttons, second-model read-only auto-review, and CI failure / PR comment follow-up cards.
 - **Remember what worked:** personal notes stay separate from per-project lessons, and new skill guides always wait for your approval.
-- **Bounded prompt:** the skill list only uses the space left by the other sections; descriptions are dropped before skills are.
+- **Per-project skills:** a task loads shared skills plus that project's own, which keeps prompts short ([details](#shared-and-per-project-skills)).
 - **Lightweight and private:** Node.js 24 with **0 npm packages**, outbound-only connection to Discord (no open ports unless you opt in to the GitHub webhook), your own `agy` / `claude` / `codex` accounts, and mobile-friendly rules in `config/SOUL.example.md` (command blocks split with `---------`, plus a 1-line Context & Quota Guard).
+
+---
+
+**Why not just open each AI app:**
+
+| You want | the Assistant does it |
+| --- | --- |
+| To work away from the computer | message it on Discord; it runs on your machine and `@mentions` you when needed |
+| Not to pick models | light models for easy work, strong ones for hard work; out of quota, it switches CLI or waits for the reset |
+| Not to worry about broken machines | new projects are read-only; dangerous commands wait for your approval (on Linux, macOS and WSL) |
+| Not to repeat yourself | it remembers your habits, plus each project's own lessons and skills |
+| An easy install | paste one prompt and an AI installs it; Discord needs only one token |
 
 ---
 
 ## Quick Start
 
+> **Not technical?** Paste one prompt into Claude Code or Antigravity and let it install everything: [AI setup guide (Vietnamese)](./docs/AI-SETUP.vi.md).
+
 You need Node.js 24+, Git, at least one signed-in AI CLI (`agy`, `claude`, or `codex`), and a private Discord server. Full illustrated guide: [`docs/SETUP.md`](./docs/SETUP.md) · [Tiếng Việt](./docs/SETUP.vi.md).
 
 1. **Clone** both repos into `~/apps` (never `/opt`, no `sudo git clone`): [SETUP step 1](./docs/SETUP.md#step-1--clone-both-repos-into-your-user-folder-apps).
-2. **Create the Discord bot** and copy its 5 values (1 token + 4 IDs; enable **Message Content Intent**): [SETUP step 3](./docs/SETUP.md#step-3--create-your-discord-bot--paste-5-values).
-3. **Configure & test run** with `cd ~/apps/the-assistant && node bin/the-assistant.ts setup` (paste the 5 Discord values or press Enter to fill later, choose AI CLIs, auto-fills paths, copies the [routing preset](#curated-routing-preset--auto-version-matching), and rebuilds the memory index — never overwrites existing files), then run the quick test: [SETUP step 4](./docs/SETUP.md#step-4--quick-test-run-no-sudo).
+2. **Create the Discord bot** and copy its token: [SETUP step 3](./docs/SETUP.md#step-3--create-your-discord-bot-token-only).
+3. **Configure & test run** with `cd ~/apps/the-assistant && node bin/the-assistant.ts setup` (its messages are in Vietnamese): paste the token, open the invite link, choose AI CLIs. It looks up the IDs, turns on Message Content Intent, fills in paths, copies the [routing preset](#curated-routing-preset--auto-version-matching) and rebuilds the memory index; values you already filled in are kept. Start the bot with `bash deploy/start.sh`: [SETUP step 4](./docs/SETUP.md#step-4--quick-test-run-no-sudo).
 4. **Run 24/7** on Linux `systemd` (staging tests, backup, `/opt` runtime copy, automatic rollback) or Windows Task Scheduler (`deploy/windows/register-task.ps1`): [SETUP step 5](./docs/SETUP.md#step-5--run-247-one-command-on-linux-or-windows-task-scheduler).
 
 ```bash
@@ -41,7 +55,7 @@ sudo bash ~/apps/the-assistant/deploy/install-linux.sh
 
 **Before you deploy:**
 
-- [ ] **Message Content Intent** is enabled for the bot (a bad token or missing intent stops the service with exit `78`).
+- [ ] **Message Content Intent** is enabled, which `setup` does for you (a bad token or missing intent stops the service with exit `78`).
 - [ ] The AI CLI you enabled is signed in for the `the-assistant` service user (see [SETUP](./docs/SETUP.md)).
 - [ ] New projects start in read-only `plan`; switch to `turbo` in `/project config` to let the AI edit (in `plan`, `/run workflow:goal` only plans).
 - [ ] `turbo` changes land on a worktree branch that you merge; uncommitted files in the main checkout are not in the worktree.
@@ -81,7 +95,7 @@ Removing a worktree with uncommitted files, ignored files (such as `.env`) or un
 | --- | --- |
 | `/learn [focus]` | pull helpful personal notes, habits, and technical lessons from the thread into an approval card before saving. |
 | `/memory <view\|add\|edit\|find\|profile\|maintain>` | manage personal `MEMORY.md`, search past chats (`find`), edit `USER.md` (`profile`), or tidy **the Core** lessons (`maintain`). |
-| `/skills <list\|candidates\|propose\|review\|preview\|decide>` | review and approve reusable AI skill guides. |
+| `/skills <list\|audit\|candidates\|propose\|review\|preview\|decide>` | review and approve reusable AI skill guides. `audit` lists duplicate or misplaced skills (read-only); `decide` takes `scope:project\|shared`. |
 | `/radar <profile\|enable\|disable\|status\|scan\|list\|reset\|cleanup>` | find useful open-source repositories per project, read-only ([see below](#radar-per-project)). |
 
 **Monitoring**
@@ -197,6 +211,21 @@ Copy `the-core/config/routing.preset.agy-claude.example.json` to `the-core/confi
 - Open the repo in VS Code -> **Terminal -> Run Task**: `setup`, `check env`, `status`, `worktrees`, `test` (`.vscode/tasks.json`, reads `~/.config/the-assistant/the-assistant.env`).
 - Set `THE_ASSISTANT_VSCODE_SSH_HOST` to get links that open the exact worktree from the review page and `worktree list` (`local`, or a Remote-SSH host).
 - Terminal: `run --prompt "..."` (`plan` only) prints the AI's reply.
+
+---
+
+## Shared and Per-Project Skills
+
+| Kind | Folder | Loaded by |
+| --- | --- | --- |
+| Project skill installed by the bot | `project-skills/<project id>/`, next to the shared skills folder, outside the repo | that project only, worktrees included |
+| Project skill kept in the repo | `<project>/skills/<name>/SKILL.md` | that project only |
+| Shared skill | `THE_ASSISTANT_SKILLS_DIR` (default `~/.the-assistant/skills`), `~/.gemini/config/skills`, enabled plugins | every project |
+
+- When names clash, project skills win over shared ones, in table order. Skills installed earlier stay shared.
+- **Bounded prompt:** the skill list only uses the space left (2,800 characters at most). When short, shared descriptions go first, then all descriptions, then it shows `+N more`.
+- **Skill proposals** belong to the project the task ran in, not a keyword guess. The card goes to that project's channel: **Cài cho project này** (this project) is the main button, **Cài chung mọi project** (all projects) the second. If the project is unknown, it goes to the `skill` forum and can only be installed for everyone.
+- `/skills audit` reports duplicate or misplaced skills and changes nothing.
 
 ---
 

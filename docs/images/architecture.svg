@@ -60,7 +60,7 @@
   <text x="391" y="151" text-anchor="middle" class="badge-text">THE ASSISTANT</text>
   <text x="336" y="182" class="card-title">Remote Control</text>
   <text x="336" y="206" class="card-body">Runs on your computer</text>
-  <text x="336" y="232" class="card-body">• Handles 1 task at a time</text>
+  <text x="336" y="232" class="card-body">• Runs 2 tasks at once</text>
   <text x="336" y="254" class="card-body">• Keeps personal notes</text>
   <text x="336" y="276" class="card-body">• Checks risky commands</text>
   <text x="336" y="298" class="card-sub">Zero npm packages</text>
@@ -87,10 +87,10 @@
   <rect class="panel" x="880" y="120" width="180" height="190" rx="14" />
   <rect x="896" y="136" width="102" height="22" class="pill" fill="#30363d" />
   <text x="947" y="151" text-anchor="middle" class="badge-text">YOUR AI CLIs</text>
-  <text x="896" y="182" class="card-title">AI Helpers</text>
-  <text x="896" y="206" class="card-body">• agy (default)</text>
-  <text x="896" y="228" class="card-body">• claude (optional)</text>
-  <text x="896" y="250" class="card-body">• codex (optional)</text>
+  <text x="896" y="182" class="card-title">Any one is enough</text>
+  <text x="896" y="206" class="card-body">• agy</text>
+  <text x="896" y="228" class="card-body">• claude</text>
+  <text x="896" y="250" class="card-body">• codex</text>
   <text x="896" y="280" class="card-body">Works inside your</text>
   <text x="896" y="298" class="card-sub">approved project folders</text>
 
@@ -100,7 +100,7 @@
   <text x="329" y="397" text-anchor="middle" class="badge-text">SAFETY GATE</text>
   <text x="398" y="398" class="card-title">Risky action? Pause and ask you first!</text>
   <text x="275" y="424" class="card-body">Before deleting files, pushing code, touching .env passwords, or running system commands,</text>
-  <text x="275" y="444" class="card-body">the Assistant sends an Approve / Reject / Pause card to your Discord so nothing happens silently.</text>
+  <text x="275" y="444" class="card-body">the Assistant sends an Approve / Reject / Pause card to your Discord.</text>
 
   <!-- Arrow from Assistant down to Safety Gate -->
   <line x1="435" y1="312" x2="435" y2="361" class="arrow-amber" />

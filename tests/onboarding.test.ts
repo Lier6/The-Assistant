@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { vscodeUri } from '../src/review/editor-link.ts';
-import { fillEnvTemplate, runSetup } from '../src/setup.ts';
+import { fillEnvTemplate, nextSteps, runSetup } from '../src/setup.ts';
 import { AssistantStore } from '../src/store/index.ts';
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'setup-'));
@@ -134,6 +134,11 @@ test('setup explains the manual switch when Discord refuses to turn on message c
   });
   assert.deepEqual(result.missing, []);
   assert.ok(logs.some((l) => l.includes('Privileged Gateway Intents')));
+  if (process.platform !== 'win32') {
+    const steps = nextSteps(result).join('\n');
+    assert.match(steps, /AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true agy login/);
+    assert.match(steps, /deploy\/start\.sh/);
+  }
   fs.rmSync(dir, { recursive: true, force: true });
 });
 

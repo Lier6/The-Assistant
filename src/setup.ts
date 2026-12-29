@@ -226,11 +226,15 @@ export function terminalAsk(): { ask: NonNullable<SetupOptions['ask']>; close: (
 }
 
 export function nextSteps(result: SetupResult): string[] {
-  const run = `node --env-file="${result.envPath}" bin/the-assistant.ts`;
+  const windows = process.platform === 'win32';
+  const agy = readEnvValue(fs.readFileSync(result.envPath, 'utf8'), 'AGY_CLI_ENABLED') === 'true';
   return [
     ...(result.missing.length ? ['Còn phải điền: ' + result.missing.join(', ')] : []),
-    'Bước tiếp theo:',
-    `  ${run} check-env`,
-    `  ${run} start`,
+    // The bot reads agy's file-based login, which a plain `agy login` does not write.
+    ...(agy && !windows ? ['Đăng nhập agy cho bot (một lần):', '  AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true agy login'] : []),
+    'Bật bot:',
+    windows
+      ? `  node --env-file="${result.envPath}" bin/the-assistant.ts start`
+      : `  bash "${path.join(REPO_ROOT, 'deploy', 'start.sh')}" "${result.envPath}"`,
   ];
 }
