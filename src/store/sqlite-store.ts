@@ -5,6 +5,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { redactSecrets, redactUnknown } from '../policy/redact.ts';
 import { SCHEMA_SQL } from './schema.ts';
 
+const MAX_SAFE_SQLITE_INT = Number.MAX_SAFE_INTEGER;
+const MAX_COOLDOWN_HORIZON_MS = 30 * 24 * 60 * 60_000;
+const DEFAULT_FALLBACK_COOLDOWN_MS = 60 * 60_000;
+
 export type RunStatus =
   | 'pending'
   | 'running'
@@ -1052,12 +1056,23 @@ export class AssistantStore {
     }
     this.db.exec(SCHEMA_SQL);
     this.migrateTaskQueueColumns();
+    this.sanitizeUnsafeTimestamps();
     this.migrateProjectsSchema();
     this.migrateThreadsColumns();
     this.migrateWorktreesColumns();
     this.migrateProposalsColumns();
     this.migrateProjectUsageEventsColumns();
     this.ensureSessionRecallBackfill();
+  }
+
+  private sanitizeUnsafeTimestamps(): void {
+    // Use integer literals so SQLite evaluates the bounds without converting poisoned 64-bit values to JS Number.
+    this.db.exec(
+      `DELETE FROM group_cooldowns WHERE cooldown_until_ms > ${MAX_SAFE_SQLITE_INT} OR cooldown_until_ms <= 0;`,
+    );
+    this.db.exec(
+      `UPDATE task_queue SET resume_after_ms = NULL WHERE resume_after_ms > ${MAX_SAFE_SQLITE_INT} OR resume_after_ms < 0;`,
+    );
   }
 
   private ensureSessionRecallBackfill(): void {
@@ -1305,7 +1320,11 @@ export class AssistantStore {
     }
 
     const now = input.nowMs ?? Date.now();
-    const untilMs = Math.floor(input.cooldownUntilMs);
+    const rawUntil = Math.floor(input.cooldownUntilMs);
+    const clampedUntil = Math.min(rawUntil, now + MAX_COOLDOWN_HORIZON_MS);
+    const untilMs = Number.isSafeInteger(clampedUntil) && clampedUntil > 0
+      ? clampedUntil
+      : now + DEFAULT_FALLBACK_COOLDOWN_MS;
     const resetHint =
       typeof input.resetHint === 'string' && input.resetHint.trim()
         ? redactSecrets(input.resetHint.trim())
@@ -1838,6 +1857,14 @@ export class AssistantStore {
 
   /** Puts a running task back in the queue until `resumeAfterMs`; its next attempt gets a fresh run. */
   parkTaskForQuota(taskId: string, resumeAfterMs: number, lastError: string): TaskQueueRecord | null {
+    const now = Date.now();
+    const rawResume = Math.floor(resumeAfterMs);
+    const clampedResume = Number.isFinite(rawResume)
+      ? Math.min(rawResume, now + MAX_COOLDOWN_HORIZON_MS)
+      : now + DEFAULT_FALLBACK_COOLDOWN_MS;
+    const safeResume = Number.isSafeInteger(clampedResume) && clampedResume > 0
+      ? clampedResume
+      : now + DEFAULT_FALLBACK_COOLDOWN_MS;
     const res = this.db
       .prepare(
         `UPDATE task_queue
@@ -1846,7 +1873,7 @@ export class AssistantStore {
              last_error = ?, updated_at = ?
          WHERE id = ? AND status = 'running'`,
       )
-      .run(Math.floor(resumeAfterMs), redactSecrets(lastError), nowIso(), taskId);
+      .run(safeResume, redactSecrets(lastError), nowIso(), taskId);
     return Number(res.changes) === 0 ? null : this.getTask(taskId);
   }
 

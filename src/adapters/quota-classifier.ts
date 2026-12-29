@@ -59,9 +59,11 @@ const MAX_RATE_LIMIT_COOLDOWN_MS = 15 * 60_000;
 const DEFAULT_QUOTA_COOLDOWN_MS = 60 * 60_000;
 const DEFAULT_5H_USAGE_COOLDOWN_MS = 15 * 60_000;
 const DEFAULT_WEEKLY_USAGE_COOLDOWN_MS = 60 * 60_000;
+const MAX_COOLDOWN_DURATION_MS = 30 * 24 * 60 * 60_000;
 
 const RESETS_IN_PREFIX_RE = /(?:(?:resets?|refresh(?:es)?)\s+in|try\s+again\s+in|retry\s+after)\s+([^\r\n.;()]{1,64})/i;
-const DURATION_PART_RE = /(\d+(?:\.\d+)?)\s*(days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)\b/gi;
+const MAX_PURE_DURATION_CHARS = 64;
+const DURATION_PART_RE = /(?<![\d.])(\d+(?:\.\d+)?)\s*(days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)(?![a-z_])/gi;
 
 const QUOTA_EXHAUSTED_PATTERNS: readonly { label: string; re: RegExp }[] = [
   { label: 'RESOURCE_EXHAUSTED', re: /\bRESOURCE_EXHAUSTED\b/i },
@@ -103,10 +105,19 @@ const AGY_AUTH_ERROR_PATTERNS: readonly { label: string; re: RegExp }[] = [
 const THIRD_PARTY_MODEL_RE = /\b(claude|opus|sonnet|haiku|gpt|codex|openai|anthropic|3p|o1|o3)\b/i;
 const GEMINI_NATIVE_MODEL_RE = /\b(gemini|flash|pro|neon|carbon|helium|hydrogen|orchestrator|heavy|light|fast)\b/i;
 
+/** True when the whole text is a duration, so ids and hashes inside a log never count as one. */
+function isPureDuration(text: string): boolean {
+  if (text.length > MAX_PURE_DURATION_CHARS) return false;
+  return text.replace(DURATION_PART_RE, ' ').replace(/\band\b|[\s,]/gi, '') === '';
+}
+
 export function parseResetsInMs(text: string): { durationMs: number; hint: string } | null {
   if (!text) return null;
   const prefixMatch = RESETS_IN_PREFIX_RE.exec(text);
-  const candidate = prefixMatch ? prefixMatch[1].trim() : text.trim();
+  const trimmed = text.trim();
+  const candidate = prefixMatch
+    ? prefixMatch[1].trim()
+    : (isPureDuration(trimmed) ? trimmed : '');
   if (!candidate) return null;
 
   let totalMs = 0;
@@ -129,12 +140,13 @@ export function parseResetsInMs(text: string): { durationMs: number; hint: strin
     }
   }
 
-  if (!matchedAny || totalMs <= 0) {
+  const rounded = Math.round(totalMs);
+  if (!matchedAny || !Number.isSafeInteger(rounded) || rounded <= 0 || rounded > MAX_COOLDOWN_DURATION_MS) {
     return null;
   }
 
   return {
-    durationMs: Math.round(totalMs),
+    durationMs: rounded,
     hint: prefixMatch ? prefixMatch[0].trim() : candidate,
   };
 }
@@ -359,6 +371,10 @@ function hasNonPositiveResetTime(rec: Record<string, unknown>): boolean {
   return false;
 }
 
+function isValidResetMs(ms: number, nowMs: number): boolean {
+  return Number.isSafeInteger(ms) && ms > 0 && ms <= nowMs + MAX_COOLDOWN_DURATION_MS;
+}
+
 function parseResetTimestampMs(rec: Record<string, unknown>, nowMs: number): {
   resetAtMs: number | null;
   resetHint: string | null;
@@ -373,19 +389,24 @@ function parseResetTimestampMs(rec: Record<string, unknown>, nowMs: number): {
 
   const rawResetAtMs = asFiniteNumber(rec.resetAtMs ?? rec.reset_at_ms);
   if (rawResetAtMs !== null && rawResetAtMs > 0) {
-    return {
-      resetAtMs: Math.round(rawResetAtMs),
-      resetHint: rawHint ?? new Date(rawResetAtMs).toISOString(),
-    };
+    const ms = Math.round(rawResetAtMs);
+    if (isValidResetMs(ms, nowMs)) {
+      return {
+        resetAtMs: ms,
+        resetHint: rawHint ?? new Date(ms).toISOString(),
+      };
+    }
   }
 
   const rawResetAt = rec.reset_time ?? rec.resetTime ?? rec.resetAt ?? rec.reset_at;
   if (typeof rawResetAt === 'number' && Number.isFinite(rawResetAt) && rawResetAt > 0) {
     const ms = Math.round(rawResetAt < 1e12 ? rawResetAt * 1000 : rawResetAt);
-    return {
-      resetAtMs: ms,
-      resetHint: rawHint ?? new Date(ms).toISOString(),
-    };
+    if (isValidResetMs(ms, nowMs)) {
+      return {
+        resetAtMs: ms,
+        resetHint: rawHint ?? new Date(ms).toISOString(),
+      };
+    }
   }
   if (typeof rawResetAt === 'string' && rawResetAt.trim()) {
     const trimmed = rawResetAt.trim();
@@ -393,18 +414,23 @@ function parseResetTimestampMs(rec: Record<string, unknown>, nowMs: number): {
       const num = Number(trimmed);
       if (Number.isFinite(num) && num > 0) {
         const ms = Math.round(num < 1e12 ? num * 1000 : num);
-        return {
-          resetAtMs: ms,
-          resetHint: rawHint ?? new Date(ms).toISOString(),
-        };
+        if (isValidResetMs(ms, nowMs)) {
+          return {
+            resetAtMs: ms,
+            resetHint: rawHint ?? new Date(ms).toISOString(),
+          };
+        }
       }
     } else {
       const ts = Date.parse(trimmed);
       if (Number.isFinite(ts) && ts > 0) {
-        return {
-          resetAtMs: Math.round(ts),
-          resetHint: rawHint ?? trimmed,
-        };
+        const ms = Math.round(ts);
+        if (isValidResetMs(ms, nowMs)) {
+          return {
+            resetAtMs: ms,
+            resetHint: rawHint ?? trimmed,
+          };
+        }
       }
     }
   }
@@ -412,10 +438,13 @@ function parseResetTimestampMs(rec: Record<string, unknown>, nowMs: number): {
   if (rawHint) {
     const parsed = parseResetsInMs(rawHint);
     if (parsed) {
-      return {
-        resetAtMs: nowMs + parsed.durationMs,
-        resetHint: parsed.hint,
-      };
+      const ms = nowMs + parsed.durationMs;
+      if (isValidResetMs(ms, nowMs)) {
+        return {
+          resetAtMs: ms,
+          resetHint: parsed.hint,
+        };
+      }
     }
   }
 

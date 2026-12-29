@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import {
   AdapterError,
@@ -340,6 +341,71 @@ test('Quota classifier handles JSON and plain-text 429/RESOURCE_EXHAUSTED errors
     assert.equal(active[0].cooldownUntilMs, now + 120_000);
   } finally {
     store.close();
+  }
+});
+
+test('parseResetsInMs rejects hex/UUID/huge tokens and durations > 30d; AssistantStore clamps and heals poisoned rows', () => {
+  const now = 1_760_000_000_000;
+  const maxHorizonMs = 30 * 24 * 60 * 60_000;
+
+  // Standalone pure durations still parse; durations > 30d are rejected
+  assert.deepEqual(parseResetsInMs('2h 15m 30s'), {
+    durationMs: (2 * 3600 + 15 * 60 + 30) * 1000,
+    hint: '2h 15m 30s',
+  });
+  assert.equal(parseResetsInMs('Resets in 2h15m')?.durationMs, (2 * 60 + 15) * 60_000);
+  assert.equal(parseResetsInMs('Resets in 31d'), null);
+  // A long run of duration-like tokens must not make the parser backtrack
+  const parseStart = performance.now();
+  assert.equal(parseResetsInMs(`${'1s '.repeat(5000)}!`), null);
+  assert.ok(performance.now() - parseStart < 1000);
+  assert.equal(parseResetsInMs('465515421d'), null);
+
+  // Prose/JSON without "Resets in" containing UUID/hex/number suffixes must NOT produce bogus cooldowns
+  const noisyLimitMsg = 'You hit your 5-hour limit. request_id=465515421d-a3f92c18m-7890s session=deadbeef1234h';
+  assert.equal(parseResetsInMs(noisyLimitMsg), null);
+  const classified = classifyQuotaOrRateLimitError({
+    groupId: 'claude',
+    provider: 'claude-cli',
+    nowMs: now,
+    stderr: noisyLimitMsg,
+  });
+  assert.equal(classified?.reason, 'quota_exhausted');
+  assert.equal(classified?.cooldown.cooldownUntilMs, now + 60 * 60_000);
+  assert.equal(classified?.cooldown.resetHint, null);
+
+  // AssistantStore clamps oversized cooldownUntilMs and auto-deletes poisoned 64-bit rows on open
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ca-ts-heal-'));
+  const dbPath = path.join(tmpDir, 'heal.sqlite');
+  try {
+    const store1 = new AssistantStore({ dbPath });
+    const clamped = store1.setCooldown({
+      groupId: 'claude',
+      provider: 'claude-cli',
+      reason: 'quota_exhausted',
+      cooldownUntilMs: 40220532433543840,
+      nowMs: now,
+    });
+    assert.equal(clamped.cooldownUntilMs, now + maxHorizonMs);
+    store1.close();
+
+    // Inject a poisoned > MAX_SAFE_INTEGER row directly via SQLite
+    const rawDb = new DatabaseSync(dbPath);
+    rawDb.exec(
+      "INSERT OR REPLACE INTO group_cooldowns (group_id, provider, reason, cooldown_until_ms, reset_hint, consecutive_hits, updated_at) VALUES ('claude', 'claude-cli', 'quota_exhausted', 40220532433543840, 'poison', 1, '2026-12-29T16:25:00.000Z');",
+    );
+    rawDb.close();
+
+    // Reopening AssistantStore must auto-heal the poisoned row so getActiveCooldownGroups() does not throw RangeError
+    const store2 = new AssistantStore({ dbPath });
+    try {
+      const active = store2.getActiveCooldownGroups(now);
+      assert.deepEqual(active, []);
+    } finally {
+      store2.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
