@@ -1020,3 +1020,95 @@ test('SingleFlightTaskQueue still fails closed for explicit isolation=worktree o
     safeRm(base);
   }
 });
+
+test('SingleFlightTaskQueue runs explicit isolation=worktree on a folder of git repos with a per-repo worktree instruction', async () => {
+  const base = makeTempDir('ta-wt-nongit-explicit-');
+  const workspaces = path.join(base, 'workspaces');
+  const wtRoot = path.join(workspaces, '.worktrees');
+  const store = new AssistantStore({ dbPath: ':memory:' });
+
+  try {
+    fs.mkdirSync(path.join(workspaces, 'app', '.git'), { recursive: true });
+    const workdirPolicy = loadWorkdirPolicy({ THE_ASSISTANT_WORKDIR: workspaces }, { requireDefaultWorkdir: true });
+    const worktreePolicy = loadWorktreePolicy(
+      { THE_ASSISTANT_WORKTREE_ROOT: wtRoot, THE_ASSISTANT_WORKTREE_MAX_ACTIVE: '4' },
+      workdirPolicy,
+    );
+    const worktreeManager = new WorktreeManager({ store, workdirPolicy, worktreePolicy });
+
+    let seenPrompt = '';
+    const fakeWorker: WorkerAdapter = {
+      name: 'agy',
+      async execute(task): Promise<WorkerExecutionResult> {
+        seenPrompt = task.prompt;
+        return {
+          adapter: 'agy',
+          exitCode: 0,
+          durationMs: 1,
+          handoff: {
+            schemaVersion: 1,
+            source: 'agy',
+            status: 'ok',
+            summary: 'Should not run',
+            reply: 'Should not run.',
+            touchedFiles: [],
+            commands: [],
+            actions: [],
+            verifyStatus: 'PASS',
+          },
+        };
+      },
+    };
+
+    const orchestrator = new TheAssistantOrchestrator({
+      store,
+      policyGate: new PolicyGate({ maxConsecutiveErrors: 2 }),
+      hitlNotifier: {
+        async sendHandoffCard() {
+          return { channelId: '500000000000000002', messageId: 'hitl_msg_explicit' };
+        },
+      },
+    });
+    const engine = new TaskExecutionEngine({
+      store,
+      orchestrator,
+      adapterRegistry: new AdapterRegistry({ adapters: { agy: fakeWorker } }),
+      workdirPolicy,
+      worktreeManager,
+      defaultIsolation: 'none',
+      agyCliBin: 'agy',
+      skipBinaryExistsCheck: true,
+    });
+    const queue = new SingleFlightTaskQueue({
+      store,
+      engine,
+      workdirPolicy,
+      worktreeManager,
+      defaultIsolation: 'none',
+    });
+
+    queue.start();
+    try {
+      const explicitTask = queue.enqueueFromCommand({
+        prompt: 'Require isolated worktree',
+        workdir: workspaces,
+        mode: 'turbo',
+        isolation: 'worktree',
+        source: 'discord',
+        requestedBy: 'u1',
+        channelId: '500000000000000002',
+      });
+      await queue.waitForIdle();
+
+      const afterExplicit = store.getTask(explicitTask.id);
+      assert.equal(afterExplicit?.status, 'completed', JSON.stringify(afterExplicit));
+      assert.match(seenPrompt, /WORKTREE: the working directory is not a git repository/);
+      assert.equal(store.countActiveWorktrees(), 0);
+    } finally {
+      await queue.stop();
+    }
+  } finally {
+    store.close();
+    safeRm(base);
+  }
+});

@@ -340,6 +340,16 @@ function deriveTaskTitle(rawText: string, maxLen = 80): string {
   return `${safe.slice(0, Math.max(1, maxLen - 3))}...`;
 }
 
+/** True when a direct child of `dir` is a git checkout. */
+function holdsGitRepos(dir: string): boolean {
+  try {
+    return fs.readdirSync(dir, { withFileTypes: true })
+      .some((entry) => entry.isDirectory() && fs.existsSync(path.join(dir, entry.name, '.git')));
+  } catch {
+    return false;
+  }
+}
+
 export class SingleFlightTaskQueue {
   private readonly store: AssistantStore;
   private readonly engine: TaskExecutionEngine;
@@ -5194,7 +5204,6 @@ export class SingleFlightTaskQueue {
 
         if (
           effectiveIsolationForTask === 'worktree'
-          && task.isolationMode !== 'worktree'
           && !task.perHarnessWorktree
           && this.worktreeManager
         ) {
@@ -5205,8 +5214,20 @@ export class SingleFlightTaskQueue {
               err instanceof WorktreeError
               && err.code === 'NOT_A_GIT_REPO'
               && !/dubious ownership|repository ownership/i.test(err.message)
+              // An explicit request still fails closed, unless the folder holds several repos:
+              // one worktree cannot cover them, so the agent makes one per repo it edits.
+              && (task.isolationMode !== 'worktree' || holdsGitRepos(effectiveWorkdir))
             ) {
               effectiveIsolationForTask = 'none';
+              if (task.isolationMode === 'worktree' && effectiveAllowEditsForTask) {
+                effectivePrompt = [
+                  'WORKTREE: the working directory is not a git repository, it holds several. Before editing any of them, create a git worktree for that repository on a new branch '
+                    + `(git -C <repo> worktree add "${this.worktreeManager.policy.worktreeRoot}/<repo>-${task.id}" -b ca/<repo>-${task.id}) and edit only inside it. `
+                    + 'Name each branch in your reply. Do not edit the main checkouts.',
+                  '',
+                  effectivePrompt,
+                ].join('\n');
+              }
               this.onLog(
                 'warn',
                 'worktree_skipped_non_git',
@@ -5214,7 +5235,9 @@ export class SingleFlightTaskQueue {
               );
               this.reportTaskProgress(
                 task.id,
-                'Workdir is not a git repository; running without worktree isolation.',
+                task.isolationMode === 'worktree'
+                  ? 'Workdir holds several git repositories; no managed worktree, the agent is asked to create one per repo it edits.'
+                  : 'Workdir is not a git repository; running without worktree isolation.',
               );
             } else {
               throw err;
