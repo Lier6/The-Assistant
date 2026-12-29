@@ -66,6 +66,8 @@ export interface ValidatedSkillCandidatePayload {
 export interface InstallApprovedSkillInput {
   slug: string;
   content: string;
+  /** Install for this project only; omit to install for every project. */
+  projectId?: string;
   skillsDir?: string;
   homeDir?: string;
   env?: NodeJS.ProcessEnv;
@@ -145,6 +147,21 @@ export function resolveAssistantSkillsDir(
     );
   }
   return path.resolve(expanded);
+}
+
+/**
+ * Skills the bot installs for one project live beside the shared hub, not in the repo: they work from any
+ * worktree and never dirty git.
+ */
+export function resolveProjectSkillsDir(
+  projectId: string,
+  skillsDir?: string,
+  opts: ResolveAssistantSkillsDirOptions = {},
+): string {
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(projectId)) {
+    throw new SkillInstallError('INVALID_SLUG', `Invalid project id for skills directory: "${projectId}"`);
+  }
+  return path.join(path.dirname(resolveAssistantSkillsDir(skillsDir, opts)), 'project-skills', projectId);
 }
 
 export function validateSkillCandidatePayload(
@@ -259,10 +276,10 @@ function assertNoSymlinkEscape(realRoot: string, targetPath: string): void {
 
 export function installApprovedSkill(input: InstallApprovedSkillInput): InstallApprovedSkillResult {
   const validated = validateSkillCandidatePayload(input.slug, input.content);
-  const rootDir = resolveAssistantSkillsDir(input.skillsDir, {
-    homeDir: input.homeDir,
-    env: input.env,
-  });
+  const dirOpts = { homeDir: input.homeDir, env: input.env };
+  const rootDir = input.projectId !== undefined
+    ? resolveProjectSkillsDir(input.projectId, input.skillsDir, dirOpts)
+    : resolveAssistantSkillsDir(input.skillsDir, dirOpts);
 
   fs.mkdirSync(rootDir, { recursive: true });
   const realRoot = fs.realpathSync(rootDir);

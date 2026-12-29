@@ -1,6 +1,8 @@
 export {
   discoverDynamicSkills,
   formatAssistantContextBlock,
+  formatSkillsSection,
+  isProjectSkill,
   loadSoulDocument,
   type DiscoverDynamicSkillsOptions,
   type DynamicSkillEntry,
@@ -50,6 +52,7 @@ export {
   VALID_SKILL_SLUG_RE,
   installApprovedSkill,
   resolveAssistantSkillsDir,
+  resolveProjectSkillsDir,
   validateSkillCandidatePayload,
   type InstallApprovedSkillInput,
   type InstallApprovedSkillResult,
@@ -73,6 +76,12 @@ export {
   type SkillRecommendation,
   type StaticSkillImpactReport,
 } from './skill-impact.ts';
+export {
+  auditSkills,
+  formatSkillAudit,
+  type SkillAuditFinding,
+  type SkillAuditInput,
+} from './skill-audit.ts';
 export {
   LessonValidationError,
   MAX_LESSON_CONTENT_CHARS,

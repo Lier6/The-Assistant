@@ -2176,7 +2176,7 @@ export class DiscordGatewayClient implements HitlNotifier {
         subcommand === 'find' ||
         (subcommand === 'profile' && (!parsedOptions.action || parsedOptions.action === 'view' || parsedOptions.action === 'proposals'))
       )) ||
-      (rawName === 'skills' && (subcommand === 'list' || subcommand === 'candidates' || subcommand === 'preview')) ||
+      (rawName === 'skills' && (subcommand === 'list' || subcommand === 'audit' || subcommand === 'candidates' || subcommand === 'preview')) ||
       (rawName === 'radar' && (subcommand === 'status' || subcommand === 'list'));
 
     // Immediately send deferred ACK (type 5) well within Discord's 3-second deadline.
