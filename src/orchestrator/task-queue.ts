@@ -5432,10 +5432,10 @@ export class SingleFlightTaskQueue {
                   recordedItems = positive;
                 } else if (deltas.length > 0) {
                   const relevant = new Set<string>(
-                    resolveRelevantUsageBuckets({
-                      modelId: resolvedModel ?? undefined,
-                      groupId: finalOnAgy ? result?.routeDecision.groupId : undefined,
-                    }),
+                    resolveRelevantUsageBuckets(
+                      resolvedModel ?? undefined,
+                      finalOnAgy ? result?.routeDecision.groupId : undefined,
+                    ),
                   );
                   const matchedRelevant = deltas.filter((d) => relevant.has(d.bucket));
                   recordedItems = matchedRelevant.length > 0 ? matchedRelevant : [deltas[0]];

@@ -312,6 +312,10 @@ export function resolveRelevantUsageBuckets(
   if (!probe) {
     return [...AGY_USAGE_BUCKETS];
   }
+  // The plain agy group names no model and runs on Gemini, so an empty third-party quota must not block it.
+  if (probe === 'agy-cli') {
+    return ['gemini-5h', 'gemini-weekly'];
+  }
   if (THIRD_PARTY_MODEL_RE.test(probe)) {
     return ['3p-5h', '3p-weekly'];
   }

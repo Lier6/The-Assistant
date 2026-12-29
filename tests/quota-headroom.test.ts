@@ -1,3 +1,4 @@
+import { evaluateAgyUsageJson, resolveRelevantUsageBuckets } from '../src/adapters/quota-classifier.ts';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { CoreCliAdapter } from '../src/adapters/index.ts';
@@ -89,4 +90,18 @@ test('weekly quota about to expire is spent first, unless a window really is low
   // Low quota stays low however soon it resets, and the 5h window still counts.
   assert.equal((await read([98, 5], [10, 0.1]))['claude-cli'], 10);
   assert.equal((await read([98, 5], [63, 1], 8))['claude-cli'], 8);
+});
+
+test('agy without a named model is not blocked by an empty third-party quota', () => {
+  const usage = JSON.stringify({ command: { data: { groups: [
+    { id: 'gemini', buckets: [{ id: 'gemini-5h', remaining_fraction: 0.79 }, { id: 'gemini-weekly', remaining_fraction: 0.9 }] },
+    { id: '3p', buckets: [{ id: '3p-5h', remaining_fraction: 1 }, { id: '3p-weekly', remaining_fraction: 0 }] },
+  ] } } });
+  const ok = (groupId: string, modelId?: string) =>
+    evaluateAgyUsageJson(usage, { groupId, provider: 'agy-cli', nowMs: 1_760_000_000_000, ...(modelId ? { modelId } : {}) }).ok;
+  assert.equal(ok('agy-cli'), true);
+  assert.equal(ok('agy-cli', 'claude-opus'), false);
+  assert.equal(ok('agy-cli', 'some-new-model'), false);
+  assert.deepEqual(resolveRelevantUsageBuckets(undefined, 'agy-cli'), ['gemini-5h', 'gemini-weekly']);
+  assert.equal(resolveRelevantUsageBuckets(undefined, 'custom').length, 4);
 });
