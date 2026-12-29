@@ -549,6 +549,8 @@ test('CoreCliAdapter.route honours cooldown groups against the real the-core CLI
     });
     const realRoute = (await realCore.route('high', {
       excludeGroups: ['heavy-medium'],
+      // The group names below belong to this file, not to the machine's own routing.local.json.
+      configPath: path.join(path.dirname(path.dirname(siblingCoreEntry)), 'config', 'routing.example.json'),
       nowMs: t0 + 40_000,
     })) as { ok: boolean; effectiveTier: string; groupId: string; excludedGroups: string[] };
     assert.equal(realRoute.ok, true);
