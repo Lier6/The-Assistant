@@ -10,7 +10,7 @@ import type { CoreCliAdapter, CoreRadarItem } from '../adapters/core-cli-adapter
 import { redactSecrets } from '../policy/redact.ts';
 import type { AssistantStore, ProjectRecord } from '../store/sqlite-store.ts';
 
-export const RADAR_PROJECT_MAX_TOPICS = 3; // one GitHub search per topic
+export const RADAR_PROJECT_MAX_TOPICS = 3; // one GitHub search per topic, up to three pages
 export const RADAR_PROJECT_MAX_READMES = 5;
 export const RADAR_PROJECT_MAX_PICKS = 2;
 export const RADAR_PROJECT_RETRY_MS = 24 * 3_600_000;
@@ -342,7 +342,12 @@ export async function scanWithProfile(input: {
     lang: 'vi',
     // Excluded before the core picks its top repos, so old cards and rejects don't crowd out new ones.
     excludeRepos: [...new Set([...base.excludeRepos, ...input.skipRepos])].filter((r) => REPO_NAME_RE.test(r)),
-    profiles: input.profile.topics.map((t, i) => ({ id: `t${i + 1}`, label: t.term, topics: [t.term] })),
+    profiles: input.profile.topics.map((t, i) => ({
+      id: `t${i + 1}`,
+      label: t.term,
+      topics: [t.term],
+      ...(input.profile.languages.length > 0 ? { languages: input.profile.languages } : {}),
+    })),
   };
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ca-radar-profile-'));
   try {

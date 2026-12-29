@@ -205,7 +205,7 @@ Radar tìm repo theo từng project đã gắn kênh, mặc định **tắt**.
 3. `/radar enable` / `/radar disable` bật tắt từng project. `/radar scan` trong kênh project quét ngay project đó (`dry_run:true` để xem thử; `limit`, `days` chỉ dùng cho quét chung).
 
 - **Riêng tư:** chỉ các chủ đề đã duyệt (tối đa 3) được gửi lên GitHub. Từ trùng hoặc chứa tên project, package hay thư mục bị chặn (tên dưới 4 ký tự: chặn khi là một đoạn của từ, như `k7q` trong `k7q-server`). Đề xuất chỉ lấy từ danh sách công nghệ phổ biến và `keywords` của `package.json`, nên hãy đọc kỹ trước khi duyệt.
-- **Giới hạn:** mỗi lần quét tối đa 3 lượt tìm, 5 README và đăng 2 thẻ. Repo đã có thẻ (kể cả đã từ chối) bị bỏ; repo không hợp project được bỏ qua 30 ngày hoặc đến khi duyệt hồ sơ mới. Không có repo đáng xem thì không gửi gì.
+- **Giới hạn:** mỗi lần quét tìm tối đa 3 chủ đề (mỗi chủ đề thêm tối đa 2 trang khi trang đầu không đủ repo mới), đọc 5 README và đăng 2 thẻ. Repo đã có thẻ (kể cả đã từ chối) bị bỏ; repo không hợp project được bỏ qua 30 ngày hoặc đến khi duyệt hồ sơ mới. Không có repo đáng xem thì không gửi gì.
 - **Thẻ:** đăng vào forum của project (hoặc chính kênh đó nếu không phải forum), ghi repo giúp được phần nào, giấy phép và ngày cập nhật cuối. Chat trong thread thẻ luôn chỉ đọc.
 - **Lịch:** đặt `THE_ASSISTANT_RADAR_ENABLED=true` để tự quét. Mỗi tick quét một project đến hạn, chu kỳ `THE_ASSISTANT_RADAR_INTERVAL_HOURS` (mặc định 168). Lỗi thì thử lại sau 24 giờ.
 - `/radar scan` ngoài kênh project, hoặc có `topic`, vẫn quét chung theo `radar.*.json` và đăng vào forum `radar`. Lịch quét chung tự động đã bỏ.

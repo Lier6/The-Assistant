@@ -306,6 +306,7 @@ test('per-project radar: approval, opt-in, private config, own forum, dedupe, si
     assert.equal(fs.existsSync(scans[0].file), false);
     assert.ok((scans[0].config.profiles as unknown[]).length <= 3);
     assert.equal(scans[0].config.maxResults, 5);
+    assert.deepEqual((scans[0].config.profiles as Array<{ languages: string[] }>)[0].languages, ['TypeScript', 'JavaScript']);
     assert.ok(scans[0].args.includes('--no-state') && scans[0].args.includes('--include-seen'));
     assert.doesNotMatch(JSON.stringify(scans[0].config), /zebra|yak|secret|Storage/i);
     assert.equal(await queue.runDueProjectRadarScan(), false);
