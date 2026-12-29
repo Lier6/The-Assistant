@@ -61,3 +61,32 @@ test('the core receives the readings on both route commands', async () => {
   assert.deepEqual(seen.map((a) => a[a.indexOf('--provider-headroom') + 1]).slice(0, 2), Array(2).fill('agy-cli=12,claude-cli=80'));
   assert.ok(!seen[2]!.includes('--provider-headroom'));
 });
+
+test('weekly quota about to expire is spent first, unless a window really is low', async () => {
+  const now = 1_700_000_000_000;
+  const day = 24 * 3_600_000;
+  const read = async (gemini: [number, number], claude: [number, number], claude5h = 85) => {
+    const quota = new QuotaHeadroom({
+      'agy-cli': async () => [
+        { bucket: 'gemini-5h', remainingPercent: 95, resetAtMs: now + day / 5 },
+        { bucket: 'gemini-weekly', remainingPercent: gemini[0], resetAtMs: now + gemini[1] * day },
+      ],
+      'claude-cli': async () => [
+        { bucket: 'Claude 5h', remainingPercent: claude5h, resetAtMs: now + day / 6 },
+        { bucket: 'Claude tuần (all models)', remainingPercent: claude[0], resetAtMs: now + claude[1] * day },
+      ],
+    }, () => now);
+    await quota.refresh();
+    return quota.snapshot()!;
+  };
+  // 63% left with a day to go beats 98% left with five days to go.
+  let s = await read([98, 5], [63, 1]);
+  assert.equal(s['claude-cli'], 85);
+  assert.ok(s['agy-cli']! >= 25 && s['agy-cli']! < 50);
+  // Right after the Claude reset the balance moves back.
+  s = await read([95, 4], [100, 7]);
+  assert.ok(s['agy-cli']! > s['claude-cli']!);
+  // Low quota stays low however soon it resets, and the 5h window still counts.
+  assert.equal((await read([98, 5], [10, 0.1]))['claude-cli'], 10);
+  assert.equal((await read([98, 5], [63, 1], 8))['claude-cli'], 8);
+});

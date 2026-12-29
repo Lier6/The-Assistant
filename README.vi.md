@@ -69,6 +69,7 @@ Token sai hoặc thiếu intent thì service dừng (mã `78`).
 - **Worktree & song song:** worktree mặc định ở `<THE_ASSISTANT_WORKDIR>/.worktrees` (bỏ qua nếu workdir nằm trong repo git chưa đặt `WORKTREE_ROOT` hoặc repo chưa có commit). Cùng thread/thư mục chạy tuần tự; riêng `harness:all` (`discord:fanout`) và subtask `workflow:decompose` (`discord:subtask`) dùng worktree riêng chạy song song tối đa `THE_ASSISTANT_MAX_CONCURRENT_TASKS`.
 - **Hết quota:** khi mọi model đều hết lượt, task quay lại hàng chờ và tự chạy khi quota reset (tối đa 3 lần, còn sau khi restart bot, bấm Stop để hủy). Task `turbo` đã bắt đầu chạy thì không tự chạy lại, tránh lặp thay đổi.
 - **Lỗi CI & comment PR:** khi branch do bot tạo bị CI fail, hoặc người có quyền trên repo (owner, member, collaborator) comment vào PR, bot gom các phản hồi trong 20 giây thành một thẻ trong thread cũ, có nút **Chạy sửa** / **Bỏ qua**. Comment gửi từ trang review cũng hiện thẻ này; chưa bấm thì chưa chạy gì. Agent được dặn không tự push; xem lại rồi bấm **Tạo PR** để cập nhật PR. Webhook GitHub cần các event `Workflow runs`, `Pull requests`, `Pull request reviews`, `Pull request review comments`, `Issue comments`, và một địa chỉ GitHub gọi vào được tới `/github` (ví dụ Tailscale Funnel chỉ mở đường dẫn này). Có `gh` đã đăng nhập thì log lỗi được gửi kèm.
+- **Review ở mọi thư mục:** task sửa file ở checkout chính, ở thư mục cha không phải git, hay ở repo khác trong workspace đều có link diff (chỉ xem) và auto-review. Bot so các repo nằm trong hoặc ngay dưới thư mục được phép, trước và sau khi chạy: commit mới ở mọi branch và file chưa commit. Link này mất khi restart bot.
 - **Thông báo & review:** bot `@mention` User ID khi chờ duyệt (HITL, pre-exec, `decompose`, hoặc `grill`) và tự đóng nút duyệt cũ khi hết giờ/hủy. Merge/PR bị từ chối khi còn task dùng cùng thread hoặc repo; ai có link review đều xem/comment được; tạo PR cần `git push` + `gh`.
 
 <details>
@@ -177,7 +178,7 @@ Trong kênh hoặc thread đã gắn project, bạn có thể nhắn tiếng Vi�
 
 Copy `the-core/config/routing.preset.agy-claude.example.json` sang `the-core/config/routing.local.json` (các nhóm `claude-*` mặc định `disabled: true`, đổi sang `false` khi bật `CLAUDE_CLI_ENABLED=true`). Bảng bậc tải nằm ở [README của the Core](https://github.com/Lier6/The-Core/blob/main/README.vi.md#preset-phân-loại-sẵn-configroutingpresetagy-claudeexamplejson).
 
-> **Tự chia việc theo quota:** khi bật cả `agy` và `claude`, bot đọc quota còn lại của hai bên (làm mới ngầm mỗi 5 phút, không làm chậm task) và gửi cho core. Project để `auto` sẽ nghiêng về CLI hợp việc và còn dư quota hơn; CLI còn dưới 20% bị xếp cuối. Chọn CLI cố định cho project thì lựa chọn đó vẫn được ưu tiên.
+> **Tự chia việc theo quota:** khi bật cả `agy` và `claude`, bot đọc quota còn lại của hai bên (làm mới ngầm mỗi 5 phút, không làm chậm task) và gửi cho core. Quota tuần được tính theo ngày reset: phần sắp hết hạn được dùng trước. Project để `auto` sẽ nghiêng về CLI hợp việc và còn dư quota hơn; CLI còn dưới 20% bị xếp cuối. Chọn CLI cố định cho project thì lựa chọn đó vẫn được ưu tiên.
 
 > **Tự khớp version mới:** Khi đã có tên họ model trong `config/routing.local.json`, **the Assistant** (`src/adapters/agy-model-resolver.ts`) tự khớp version mới từ `agy models`; alias `opus`/`sonnet`/`haiku` cũng tự bám bản mới nhất.
 

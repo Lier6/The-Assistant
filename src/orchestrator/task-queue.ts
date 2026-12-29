@@ -135,7 +135,8 @@ import {
 } from './nl-intent.ts';
 import { AdapterError } from '../adapters/types.ts';
 import { MAX_QUOTA_RESUMES, planQuotaResume } from './quota-resume.ts';
-import { buildTaskLock, locksConflict, type TaskLock } from './task-locks.ts';
+import type { createRepoFollowup } from '../review/worktree-followup.ts';
+import { buildTaskLock, locksConflict, overlaps, type TaskLock } from './task-locks.ts';
 import {
   GRILL_PROMPT_PREFIX,
   buildDecomposePrompt,
@@ -263,6 +264,8 @@ export interface SingleFlightTaskQueueOptions {
     runId: string;
     workerName: string;
   }) => Promise<void>;
+  /** Reviews edits a task made outside its worktree, in any repository of the workspace. */
+  repoFollowup?: ReturnType<typeof createRepoFollowup>;
   /** Discord user IDs to mention when waiting for approvals or input. */
   notifyUserIds?: readonly string[];
   onLog?: (level: 'info' | 'warn' | 'error', eventType: string, message: string) => void;
@@ -348,6 +351,7 @@ export class SingleFlightTaskQueue {
   private quotaWakeAtMs = 0;
   private kickPending = false;
   private readonly turboRequiresWorktree: boolean | 'auto';
+  private readonly repoFollowup?: SingleFlightTaskQueueOptions['repoFollowup'];
   private readonly onWorktreeResult?: SingleFlightTaskQueueOptions['onWorktreeResult'];
   private readonly notifyUserIds: readonly string[];
   private readonly preExecMessages = new Map<string, { channelId: string; messageId: string }>();
@@ -394,6 +398,7 @@ export class SingleFlightTaskQueue {
     const slots = options.maxConcurrentTasks ?? 1;
     this.turboRequiresWorktree = options.turboRequiresWorktree ?? false;
     this.quotaResumeMaxWaitMs = Math.max(0, options.quotaResumeMaxWaitMs ?? 0);
+    this.repoFollowup = options.repoFollowup;
     this.onWorktreeResult = options.onWorktreeResult;
     this.driveRemote = options.driveRemote;
     this.rcloneRunner = options.rcloneRunner;
@@ -5158,6 +5163,13 @@ export class SingleFlightTaskQueue {
           }
         }
 
+        const repoSnapshots = effectiveAllowEditsForTask && targetChannelId
+          ? await this.repoFollowup?.before(effectiveWorkdir).catch((err) => {
+              const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+              this.onLog('warn', 'repo_snapshot_failed', `Changes of ${task.id} outside a worktree will not be reviewed: ${safeMsg}`);
+              return undefined;
+            })
+          : undefined;
         const usageRunStartedAtMs = this.nowFn();
         const usageSteps: StepUsageInfo[] = [];
         let result: Awaited<ReturnType<TaskExecutionEngine['executeTask']>> | undefined;
@@ -5957,6 +5969,17 @@ export class SingleFlightTaskQueue {
             }).catch((err) => {
               const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
               this.onLog('warn', 'worktree_followup_failed', `Review follow-up failed for ${task.id}: ${safeMsg}`);
+            });
+          }
+          if (repoSnapshots && targetChannelId) {
+            await this.repoFollowup!.after(repoSnapshots, {
+              channelId: targetChannelId,
+              runId: result.runId,
+              workerName: result.workerName,
+              isBusy: (repo) => [...this.taskLocks].some(([id, lock]) => id !== task.id && lock.dir !== null && overlaps(lock.dir, repo)),
+            }).catch((err) => {
+              const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+              this.onLog('warn', 'repo_followup_failed', `Review follow-up failed for ${task.id}: ${safeMsg}`);
             });
           }
           await this.notifyResult(followup, task.threadId, `Task \`${task.id}\` **completed**: ${summary}`);

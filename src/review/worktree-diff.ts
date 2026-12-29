@@ -4,7 +4,7 @@ import { inspectPreExec } from '../policy/preexec-gate.ts';
 import { redactSecrets } from '../policy/redact.ts';
 import type { WorktreeRecord } from '../store/sqlite-store.ts';
 
-const MAX_DIFF_CHARS = 400_000;
+export const MAX_DIFF_CHARS = 400_000;
 
 export function run(bin: string, args: string[], cwd: string): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
@@ -15,18 +15,18 @@ export function run(bin: string, args: string[], cwd: string): Promise<{ code: n
   });
 }
 
-const git = (cwd: string, args: string[]) =>
-  run('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.quotePath=false', ...args], cwd);
+export const git = (cwd: string, args: string[]) =>
+  run('git', ['--no-optional-locks', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.quotePath=false', ...args], cwd);
 
-async function gitOk(cwd: string, args: string[]): Promise<string> {
+export async function gitOk(cwd: string, args: string[]): Promise<string> {
   const res = await git(cwd, args);
   if (res.code !== 0) throw new Error(redactSecrets((res.stderr || res.stdout).trim().slice(0, 500)));
   return res.stdout;
 }
 
-const isSensitive = (file: string) => inspectPreExec({ path: file }).length > 0;
+export const isSensitive = (file: string) => inspectPreExec({ path: file }).length > 0;
 
-const lines = (out: string) => out.split('\0').filter(Boolean);
+export const lines = (out: string) => out.split('\0').filter(Boolean);
 
 /** Diff of everything the worktree changed since its base: committed, staged, unstaged and untracked. */
 export async function readWorktreeDiff(wt: WorktreeRecord): Promise<{ diff: string; hidden: string[] }> {

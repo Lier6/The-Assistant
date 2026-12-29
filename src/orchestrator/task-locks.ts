@@ -33,7 +33,7 @@ export function buildTaskLock(input: {
   return { exclusive, threadId: isParallelIsolated ? null : input.threadId, dir };
 }
 
-function overlaps(a: string, b: string): boolean {
+export function overlaps(a: string, b: string): boolean {
   const rel = path.relative(a, b);
   const back = path.relative(b, a);
   const inside = (r: string) => r === '' || (!r.startsWith('..') && !path.isAbsolute(r));

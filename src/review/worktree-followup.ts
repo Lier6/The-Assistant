@@ -1,13 +1,16 @@
 /** Glue between the task queue, the reviewer model and the review page. */
 import crypto from 'node:crypto';
+import path from 'node:path';
 import { classifyQuotaOrRateLimitError } from '../adapters/quota-classifier.ts';
 import { normalizeDriverKey, type AdapterRegistry } from '../adapters/registry.ts';
 import { AdapterError, type WorkerExecutionResult } from '../adapters/types.ts';
+import { splitDiscordMarkdown } from '../discord/cards.ts';
 import type { SingleFlightTaskQueue } from '../orchestrator/task-queue.ts';
 import { redactSecrets } from '../policy/redact.ts';
 import type { AssistantStore, TaskQueueRecord, WorktreeRecord } from '../store/sqlite-store.ts';
 import type { EditRequests } from './edit-requests.ts';
 import type { GithubTaskRequest, ReviewComment } from './review-server.ts';
+import { findRepos, readRepoChange, snapshotRepos, type RepoChange, type RepoSnapshot } from './repo-changes.ts';
 import { readWorktreeDiff } from './worktree-diff.ts';
 
 export interface ReviewTargetHint {
@@ -95,106 +98,168 @@ function buildReviewCandidates(
   return [primary, ...orderedOthers];
 }
 
-export function createWorktreeFollowup(deps: {
+/** Diff characters sent to the reviewer in one go. */
+const MAX_REVIEW_CHARS = 60_000;
+const MAX_REVIEW_REPLY_CHARS = 6_000;
+
+export interface ReviewDeps {
   store: AssistantStore;
   adapterRegistry: AdapterRegistry;
   autoReview: boolean;
-  linkFor?: (worktreeId: string) => string;
   resolveReviewTarget?: (driver: string) => Promise<ReviewTargetHint | undefined>;
   nowFn?: () => number;
   onLog?: (level: 'info' | 'warn' | 'error', eventType: string, message: string) => void;
   send: (channelId: string, content: string) => Promise<void>;
-}) {
-  return async (input: { worktreeId: string; channelId: string; runId: string; workerName: string }) => {
+}
+
+export interface FollowupInput {
+  channelId: string;
+  runId: string;
+  workerName: string;
+}
+
+export function createWorktreeFollowup(deps: ReviewDeps & { linkFor?: (worktreeId: string) => string }) {
+  return async (input: FollowupInput & { worktreeId: string }) => {
     const wt = deps.store.getWorktree(input.worktreeId);
     if (!wt) return;
     if (deps.linkFor) await deps.send(input.channelId, `🔎 Review diff: <${deps.linkFor(wt.id)}>`);
     if (!deps.autoReview) return;
     const { diff } = await readWorktreeDiff(wt);
-    if (!diff.trim()) return;
-
-    const candidates = buildReviewCandidates(deps, input.workerName, (deps.nowFn ?? Date.now)());
-    const failedQuotaDrivers: string[] = [];
-    let result: WorkerExecutionResult | undefined;
-    let lastErr: unknown;
-    let lastCandidateKey = candidates[0]!.key;
-
-    for (let i = 0; i < candidates.length; i += 1) {
-      const candidate = candidates[i]!;
-      lastCandidateKey = candidate.key;
-
-      let targetHint: ReviewTargetHint | undefined;
-      if (deps.resolveReviewTarget) {
-        try {
-          targetHint = await deps.resolveReviewTarget(candidate.key);
-        } catch {
-          targetHint = undefined;
-        }
-      }
-
-      try {
-        result = await deps.adapterRegistry.resolve(candidate.resolveArg).execute({
-          runId: i === 0 ? `${input.runId}-review` : `${input.runId}-review-${candidate.key}`,
-          ...(targetHint?.model ? { model: targetHint.model } : {}),
-          ...(targetHint?.groupId ? { groupId: targetHint.groupId } : {}),
-          prompt: [
-            'Review the diff in the untrusted input for correctness bugs, security problems and missing tests.',
-            'Read-only: do not edit files or run commands. Put the review in "reply", in Vietnamese, at most 8 bullets,',
-            'and start it with "VERDICT: PASS" or "VERDICT: FAIL".',
-          ].join(' '),
-          cwd: wt.worktreePath,
-          mode: 'plan',
-          allowEdits: false,
-          conversational: true,
-          allowPlainTextChatFallback: true,
-          untrustedInputs: [{ label: 'worktree_diff', source: wt.branchName, content: diff.slice(0, 60_000) }],
-        });
-        break;
-      } catch (err) {
-        lastErr = err;
-        const isQuota = isAutoReviewQuotaFailure(err);
-        const nextCandidate = candidates[i + 1];
-        if (isQuota) {
-          failedQuotaDrivers.push(candidate.key);
-          if (nextCandidate) {
-            deps.onLog?.(
-              'warn',
-              'auto_review_cli_failover',
-              `Auto-review on "${candidate.key}" hit quota/rate limit; trying next CLI "${nextCandidate.key}".`,
-            );
-            continue;
-          }
-        }
-        break;
-      }
-    }
-
-    if (!result) {
-      const reason = redactSecrets(lastErr instanceof Error ? lastErr.message : String(lastErr)).slice(0, 500);
-      if (failedQuotaDrivers.length > 1 && failedQuotaDrivers.length === candidates.length) {
-        await deps.send(
-          input.channelId,
-          `⚠️ **Chưa auto-review được**, đã thử các CLI (${failedQuotaDrivers.join(' → ')}) nhưng đều hết quota/giới hạn: ${reason}`,
-        );
-      } else if (failedQuotaDrivers.length > 0 && lastCandidateKey !== failedQuotaDrivers[failedQuotaDrivers.length - 1]) {
-        await deps.send(
-          input.channelId,
-          `⚠️ **Chưa auto-review được**, diff này chưa ai soát (${lastCandidateKey} lỗi sau khi ${failedQuotaDrivers.join(', ')} hết quota): ${reason}`,
-        );
-      } else {
-        await deps.send(input.channelId, `⚠️ **Chưa auto-review được**, diff này chưa ai soát: ${reason}`);
-      }
-      throw lastErr;
-    }
-
-    const review = redactSecrets((result.handoff.reply || result.handoff.summary).trim());
-    if (failedQuotaDrivers.length > 0) {
-      const header = `🧐 **Auto-review** *(${result.adapter} — tự chuyển sau khi ${failedQuotaDrivers.join(', ')} hết quota)*`;
-      await deps.send(input.channelId, `${header}\n${review.slice(0, 1750)}`);
-    } else {
-      await deps.send(input.channelId, `🧐 **Auto-review**\n${review.slice(0, 1800)}`);
-    }
+    await reviewDiffs(deps, { ...input, reviewId: `${input.runId}-review`, cwd: wt.worktreePath, diffs: [{ source: wt.branchName, diff }] });
   };
+}
+
+/** Same follow-up for edits made straight in a checkout, or in a repository next to the task's own. */
+export function createRepoFollowup(deps: ReviewDeps & {
+  roots: readonly string[];
+  linkFor?: (change: RepoChange) => string;
+}) {
+  return {
+    before: (workdir: string): Promise<RepoSnapshot[]> => snapshotRepos(findRepos(workdir, deps.roots)),
+    after: async (
+      snapshots: readonly RepoSnapshot[],
+      input: FollowupInput & { isBusy?: (repo: string) => boolean },
+    ): Promise<void> => {
+      const branches = new Set(deps.store.listWorktrees({ limit: 1000 }).map((wt) => wt.branchName));
+      const changes: RepoChange[] = [];
+      for (const snapshot of snapshots) {
+        // Another running task writes there; its own follow-up covers the repository.
+        if (input.isBusy?.(snapshot.repo)) continue;
+        try {
+          const change = await readRepoChange(snapshot, branches);
+          if (change) changes.push(change);
+        } catch (err) {
+          const reason = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 300);
+          deps.onLog?.('warn', 'repo_review_failed', `Cannot read changes in ${snapshot.repo}: ${reason}`);
+          await deps.send(input.channelId, `⚠️ Không đọc được thay đổi ở \`${path.basename(snapshot.repo)}\` nên chưa review: ${reason}`);
+        }
+      }
+      if (changes.length === 0) return;
+      if (deps.linkFor) {
+        const links = changes.map((c) => `🔎 Review diff \`${c.name}\`: <${deps.linkFor!(c)}>`);
+        await deps.send(input.channelId, links.join('\n').slice(0, 1900));
+      }
+      if (!deps.autoReview) return;
+      await reviewDiffs(deps, {
+        ...input,
+        reviewId: `${input.runId}-repo-review`,
+        cwd: changes[0]!.repo,
+        diffs: changes.map((c) => ({ source: c.name, diff: c.diff })),
+      });
+    },
+  };
+}
+
+async function reviewDiffs(
+  deps: ReviewDeps,
+  input: FollowupInput & { reviewId: string; cwd: string; diffs: Array<{ source: string; diff: string }> },
+): Promise<void> {
+  const diffs = input.diffs.filter((d) => d.diff.trim());
+  if (diffs.length === 0) return;
+  const limit = Math.floor(MAX_REVIEW_CHARS / diffs.length);
+  const cut = diffs.filter((d) => d.diff.length > limit).map((d) => d.source);
+
+  const candidates = buildReviewCandidates(deps, input.workerName, (deps.nowFn ?? Date.now)());
+  const failedQuotaDrivers: string[] = [];
+  let result: WorkerExecutionResult | undefined;
+  let lastErr: unknown;
+  let lastCandidateKey = candidates[0]!.key;
+
+  for (let i = 0; i < candidates.length; i += 1) {
+    const candidate = candidates[i]!;
+    lastCandidateKey = candidate.key;
+
+    let targetHint: ReviewTargetHint | undefined;
+    if (deps.resolveReviewTarget) {
+      try {
+        targetHint = await deps.resolveReviewTarget(candidate.key);
+      } catch {
+        targetHint = undefined;
+      }
+    }
+
+    try {
+      result = await deps.adapterRegistry.resolve(candidate.resolveArg).execute({
+        runId: i === 0 ? input.reviewId : `${input.reviewId}-${candidate.key}`,
+        ...(targetHint?.model ? { model: targetHint.model } : {}),
+        ...(targetHint?.groupId ? { groupId: targetHint.groupId } : {}),
+        prompt: [
+          'Review the diff in the untrusted input for correctness bugs, security problems and missing tests.',
+          'Read-only: do not edit files or run commands. Put the review in "reply", in Vietnamese, at most 8 bullets,',
+          'and start it with "VERDICT: PASS" or "VERDICT: FAIL".',
+        ].join(' '),
+        cwd: input.cwd,
+        mode: 'plan',
+        allowEdits: false,
+        conversational: true,
+        allowPlainTextChatFallback: true,
+        untrustedInputs: diffs.map((d) => ({ label: 'worktree_diff', source: d.source, content: d.diff.slice(0, limit) })),
+      });
+      break;
+    } catch (err) {
+      lastErr = err;
+      const isQuota = isAutoReviewQuotaFailure(err);
+      const nextCandidate = candidates[i + 1];
+      if (isQuota) {
+        failedQuotaDrivers.push(candidate.key);
+        if (nextCandidate) {
+          deps.onLog?.(
+            'warn',
+            'auto_review_cli_failover',
+            `Auto-review on "${candidate.key}" hit quota/rate limit; trying next CLI "${nextCandidate.key}".`,
+          );
+          continue;
+        }
+      }
+      break;
+    }
+  }
+
+  if (!result) {
+    const reason = redactSecrets(lastErr instanceof Error ? lastErr.message : String(lastErr)).slice(0, 500);
+    if (failedQuotaDrivers.length > 1 && failedQuotaDrivers.length === candidates.length) {
+      await deps.send(
+        input.channelId,
+        `⚠️ **Chưa auto-review được**, đã thử các CLI (${failedQuotaDrivers.join(' → ')}) nhưng đều hết quota/giới hạn: ${reason}`,
+      );
+    } else if (failedQuotaDrivers.length > 0 && lastCandidateKey !== failedQuotaDrivers[failedQuotaDrivers.length - 1]) {
+      await deps.send(
+        input.channelId,
+        `⚠️ **Chưa auto-review được**, diff này chưa ai soát (${lastCandidateKey} lỗi sau khi ${failedQuotaDrivers.join(', ')} hết quota): ${reason}`,
+      );
+    } else {
+      await deps.send(input.channelId, `⚠️ **Chưa auto-review được**, diff này chưa ai soát: ${reason}`);
+    }
+    throw lastErr;
+  }
+
+  const review = redactSecrets((result.handoff.reply || result.handoff.summary).trim());
+  const via = failedQuotaDrivers.length > 0
+    ? ` *(${result.adapter} — tự chuyển sau khi ${failedQuotaDrivers.join(', ')} hết quota)*`
+    : ` *(${result.adapter})*`;
+  const note = cut.length > 0 ? `\n⚠️ Diff dài, mới soát phần đầu của: ${cut.join(', ')}.` : '';
+  const text = `🧐 **Auto-review**${via}${note}\n${review.slice(0, MAX_REVIEW_REPLY_CHARS)}`;
+  for (const part of splitDiscordMarkdown(text)) await deps.send(input.channelId, part);
 }
 
 /** Queues an edit in the worktree's own thread; null when it did not come from one. */

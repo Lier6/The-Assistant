@@ -41,10 +41,12 @@ import type { FeatureConfig } from './features.ts';
 import { EditRequests } from '../review/edit-requests.ts';
 import { GithubFeedbackRouter } from '../review/github-feedback.ts';
 import {
+  createRepoFollowup,
   createWorktreeFollowup,
   enqueueGithubTask,
   enqueueWorktreeEdit,
   submitReviewComments,
+  type ReviewDeps,
 } from '../review/worktree-followup.ts';
 import { ReviewServer } from '../review/review-server.ts';
 import { PreExecGate, setActivePreExecGate } from '../policy/preexec-gate.ts';
@@ -361,12 +363,11 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
       })
     : undefined;
 
-  const worktreeFollowup = features && (features.autoReview || reviewServer)
-    ? createWorktreeFollowup({
+  const reviewDeps: ReviewDeps | undefined = features && (features.autoReview || reviewServer)
+    ? {
         store,
         adapterRegistry,
         autoReview: features.autoReview,
-        ...(reviewServer ? { linkFor: (id: string) => reviewServer.linkFor(id) } : {}),
         resolveReviewTarget: async (driver) => {
           const provider = driver === 'agy' ? 'agy-cli' : driver;
           try {
@@ -387,8 +388,17 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
         },
         onLog: emitLog,
         send: sendPlain,
-      })
+      }
     : undefined;
+  const worktreeFollowup = reviewDeps && createWorktreeFollowup({
+    ...reviewDeps,
+    ...(reviewServer ? { linkFor: (id: string) => reviewServer.linkFor(id) } : {}),
+  });
+  const repoFollowup = reviewDeps && createRepoFollowup({
+    ...reviewDeps,
+    roots: options.workdirPolicy.allowedRoots,
+    ...(reviewServer ? { linkFor: (change) => reviewServer.linkForChange(change) } : {}),
+  });
 
   taskQueue = new SingleFlightTaskQueue({
     ...(features
@@ -400,6 +410,7 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
         }
       : {}),
     ...(worktreeFollowup ? { onWorktreeResult: worktreeFollowup } : {}),
+    ...(repoFollowup ? { repoFollowup } : {}),
     store,
     engine,
     workdirPolicy: options.workdirPolicy,

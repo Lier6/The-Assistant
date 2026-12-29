@@ -7,6 +7,7 @@ import http from 'node:http';
 import { redactSecrets } from '../policy/redact.ts';
 import type { WorktreeRecord } from '../store/sqlite-store.ts';
 import { vscodeUri } from './editor-link.ts';
+import type { RepoChange } from './repo-changes.ts';
 import { createPullRequest, mergeWorktree, readWorktreeDiff } from './worktree-diff.ts';
 
 export interface ReviewComment {
@@ -114,9 +115,13 @@ for (const id of ['pr', 'merge']) {
 }
 `;
 
+const MAX_CHANGE_PAGES = 50;
+
 export class ReviewServer {
   private readonly options: ReviewServerOptions;
   private readonly key = crypto.randomBytes(32);
+  /** Read-only pages for changes outside a worktree; like the links, they last until a restart. */
+  private readonly changes = new Map<string, RepoChange>();
   private server: http.Server | null = null;
   private port = 0;
 
@@ -153,6 +158,13 @@ export class ReviewServer {
     return `${base}/r/${encodeURIComponent(worktreeId)}/${this.sign(worktreeId)}`;
   }
 
+  linkForChange(change: RepoChange): string {
+    const id = `repo_${crypto.randomBytes(6).toString('hex')}`;
+    this.changes.set(id, change);
+    if (this.changes.size > MAX_CHANGE_PAGES) this.changes.delete(this.changes.keys().next().value!);
+    return this.linkFor(id);
+  }
+
   private sign(id: string): string {
     return crypto.createHmac('sha256', this.key).update(id).digest('hex').slice(0, 32);
   }
@@ -183,6 +195,12 @@ export class ReviewServer {
     const match = /^\/r\/([^/]+)\/([0-9a-f]{32})(?:\/(comment|pr|merge))?$/.exec(url);
     const id = match ? decodeURIComponent(match[1]) : '';
     const valid = match && crypto.timingSafeEqual(Buffer.from(match[2]), Buffer.from(this.sign(id)));
+    const change = valid ? this.changes.get(id) : undefined;
+    if (change) {
+      if (req.method === 'GET' && !match![3]) this.sendPage(res, change.name, this.renderDiff(change));
+      else this.send(res, 405, { message: 'Read-only page.' });
+      return;
+    }
     const wt = valid ? this.options.getWorktree(id) : null;
     if (!match || !wt || wt.status !== 'active') {
       this.send(res, 404, { message: 'Link expired or worktree removed.' });
@@ -226,7 +244,6 @@ export class ReviewServer {
 
   private async renderPage(res: http.ServerResponse, wt: WorktreeRecord): Promise<void> {
     const { diff, hidden } = await readWorktreeDiff(wt);
-    const nonce = crypto.randomBytes(16).toString('base64');
     const siblings = this.options.listSiblings(wt)
       .map((s) => `<a href="${escapeHtml(this.linkFor(s.id))}">${escapeHtml(s.harness ?? s.branchName)}</a>`)
       .join(' · ');
@@ -234,6 +251,19 @@ export class ReviewServer {
       ? '<button id="pr">Tạo PR</button> <button id="merge">Merge</button>'
       : '';
     const editor = vscodeUri(wt.worktreePath, this.options.vscodeHost);
+    this.sendPage(res, wt.branchName, `${editor ? `<p><a href="${escapeHtml(editor)}">Mở trong VS Code</a></p>` : ''}
+${siblings ? `<p>So sánh: ${siblings}</p>` : ''}
+${this.renderDiff({ diff, hidden })}
+<footer><button id="send">Gửi comment (<span id="count">0</span>)</button> ${publish}<div id="out">Chạm vào dòng để comment.</div></footer>`, PAGE_SCRIPT);
+  }
+
+  private renderDiff({ diff, hidden }: { diff: string; hidden: string[] }): string {
+    return `${hidden.length ? `<p>Ẩn ${hidden.length} file nhạy cảm.</p>` : ''}
+${renderDiffRows(diff) || '<p>Không có thay đổi.</p>'}`;
+  }
+
+  private sendPage(res: http.ServerResponse, title: string, body: string, script = ''): void {
+    const nonce = crypto.randomBytes(16).toString('base64');
     res.writeHead(200, {
       'content-type': 'text/html; charset=utf-8',
       'content-security-policy': `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; connect-src 'self'`,
@@ -241,16 +271,12 @@ export class ReviewServer {
       'cache-control': 'no-store',
     });
     res.end(`<!doctype html><html lang="vi"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(wt.branchName)}</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title>
 <style nonce="${nonce}">body{font:14px system-ui;margin:0 8px 90px;background:#111;color:#ddd}pre{margin:0;white-space:pre-wrap;word-break:break-all;padding:1px 4px}
 .a{background:#12331c}.d{background:#3b1618}.c{outline:2px solid #e3b341}.h{color:#8ab4f8}a{color:#8ab4f8}footer{position:fixed;bottom:0;left:0;right:0;background:#222;padding:8px}button{padding:10px}</style>
-<h2>${escapeHtml(wt.branchName)}</h2>
-${editor ? `<p><a href="${escapeHtml(editor)}">Mở trong VS Code</a></p>` : ''}
-${siblings ? `<p>So sánh: ${siblings}</p>` : ''}
-${hidden.length ? `<p>Ẩn ${hidden.length} file nhạy cảm.</p>` : ''}
-${renderDiffRows(diff) || '<p>Không có thay đổi.</p>'}
-<footer><button id="send">Gửi comment (<span id="count">0</span>)</button> ${publish}<div id="out">Chạm vào dòng để comment.</div></footer>
-<script nonce="${nonce}">${PAGE_SCRIPT}</script></html>`);
+<h2>${escapeHtml(title)}</h2>
+${body}
+${script ? `<script nonce="${nonce}">${script}</script>` : ''}</html>`);
   }
 
   private async handleGithub(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
