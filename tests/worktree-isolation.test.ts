@@ -10,6 +10,8 @@ import type { WorkerAdapter, WorkerExecutionResult, WorkerTaskInput } from '../s
 import {
   buildHandoffCardPayload,
   buildTaskProgressFinishedPayload,
+  buildWorktreeDetailPayload,
+  buildWorktreeListPayload,
 } from '../src/discord/cards.ts';
 import { SLASH_COMMAND_DEFINITIONS, SLASH_COMMAND_NAMES } from '../src/discord/commands.ts';
 import {
@@ -1717,6 +1719,215 @@ test('Review round 2: combined remove warnings, content-hashed force token, clea
     assert.equal(store.getWorktree(lostHarness.worktreeId)?.status, 'orphaned');
     const activeOnThread = store.listActiveWorktreesForThread('900000000000000019');
     assert.deepEqual(activeOnThread.map((w) => w.id), [resumedHarness.worktreeId]);
+  } finally {
+    store.close();
+    safeRm(base);
+  }
+});
+
+test('Review round 3: fail-closed confirm fingerprint, real node_modules & disposable ignored paths, untracked file counts, 1h idle guard, redaction, >25 list cap, and rev-list fail-closed remove', async () => {
+  const base = makeTempDir('ta-wt-r3-');
+  const workspaces = path.join(base, 'workspaces');
+  const repoDir = path.join(workspaces, 'repo');
+  const wtRoot = path.join(workspaces, '.worktrees');
+  const store = new AssistantStore({ dbPath: ':memory:' });
+  let fakeNow = Date.UTC(2026, 11, 29, 0, 0, 0);
+
+  try {
+    initGitRepo(repoDir);
+    fs.writeFileSync(path.join(repoDir, '.gitignore'), '.env\nnode_modules/\ndist/\n', 'utf8');
+    runGitSync(['add', '.gitignore'], repoDir);
+    runGitSync(['commit', '-m', 'chore: gitignore'], repoDir);
+
+    const workdirPolicy = loadWorkdirPolicy({ THE_ASSISTANT_WORKDIR: workspaces }, { requireDefaultWorkdir: true });
+    const worktreePolicy = loadWorktreePolicy(
+      { THE_ASSISTANT_WORKTREE_ROOT: wtRoot, THE_ASSISTANT_WORKTREE_MAX_ACTIVE: '12' },
+      workdirPolicy,
+    );
+    const manager = new WorktreeManager({ store, workdirPolicy, worktreePolicy, nowFn: () => fakeNow });
+    const disposableManager = new WorktreeManager({
+      store,
+      workdirPolicy,
+      worktreePolicy,
+      disposableIgnoredPaths: ['dist', '.env', '../escape'],
+      nowFn: () => fakeNow,
+    });
+    const orchestrator = new TheAssistantOrchestrator({
+      store,
+      policyGate: new PolicyGate({ maxConsecutiveErrors: 2 }),
+      hitlNotifier: {
+        async sendHandoffCard() {
+          return { channelId: '910000000000000001', messageId: 'hitl_r3' };
+        },
+      },
+    });
+    const engine = new TaskExecutionEngine({
+      store,
+      orchestrator,
+      adapterRegistry: new AdapterRegistry({ adapters: {} }),
+      workdirPolicy,
+      worktreeManager: manager,
+      defaultIsolation: 'none',
+      agyCliBin: 'agy',
+      skipBinaryExistsCheck: true,
+    });
+    const queue = new SingleFlightTaskQueue({
+      store,
+      engine,
+      workdirPolicy,
+      worktreeManager: manager,
+      defaultIsolation: 'none',
+    });
+
+    const proj = store.upsertProject({ name: 'repo', discordChannelId: '910000000000000001', workdir: repoDir });
+    const makeWt = (threadId: string) => {
+      store.upsertThread({ threadId, projectId: proj.id, title: `Thread ${threadId}` });
+      return manager.prepareWorktree({ repoWorkdir: repoDir, projectId: proj.id, projectName: 'repo', threadId });
+    };
+    const panel = (action: string, extra: { target?: string; values?: string[] } = {}) =>
+      queue.handlePanelAction({
+        scope: 'worktree',
+        action,
+        ...extra,
+        channelId: '910000000000000001',
+        userId: 'u1',
+        interactionId: 'p-r3',
+        interactionToken: 'ptok-r3',
+      });
+    const slash = (channelId: string, options: Record<string, string>) =>
+      queue.handleSlashCommand({
+        commandName: 'worktree',
+        options,
+        guildId: 'g1',
+        channelId,
+        userId: 'u1',
+        interactionId: 's-r3',
+        interactionToken: 'stok-r3',
+        applicationId: 'app1',
+      });
+    const extractForceTarget = (card: unknown): string => {
+      const m = JSON.stringify(card).match(/panel:worktree:force:([^"]+)/);
+      assert.ok(m, `Expected force button custom_id in ${JSON.stringify(card)}`);
+      return m[1];
+    };
+
+    // 1. Fail-closed when `git status` fails (e.g. maxBuffer overflow) during `force` click.
+    const errStatusWt = await makeWt('910000000000000021');
+    fs.writeFileSync(path.join(errStatusWt.worktreePath, 'wip.txt'), 'keep\n', 'utf8');
+    const warnCard = await panel('remove', { target: errStatusWt.worktreeId });
+    const validTarget = extractForceTarget(warnCard.updatedCard);
+
+    const origRunGit = (manager as unknown as { runGit: (args: string[]) => Promise<{ exitCode: number; stdout: string; stderr: string }> }).runGit.bind(manager);
+    (manager as unknown as { runGit: (args: string[]) => Promise<{ exitCode: number; stdout: string; stderr: string }> }).runGit = async (args: string[]) => {
+      if (args.includes('--ignored=matching') && args.includes('-uall')) {
+        return { exitCode: 1, stdout: '', stderr: 'stdout maxBuffer length exceeded' };
+      }
+      return origRunGit(args);
+    };
+    const fpOnFail = await manager.computeConfirmFingerprint(store.getWorktree(errStatusWt.worktreeId)!, {
+      record: store.getWorktree(errStatusWt.worktreeId)!,
+      state: 'dirty',
+      changedFiles: 1,
+      unmergedCommits: 0,
+    });
+    assert.equal(fpOnFail, null);
+    const blockedForce = await panel('force', { target: validTarget });
+    assert.match(blockedForce.updatedCard?.content ?? '', /Không thể xác minh/);
+    assert.match(blockedForce.updatedCard?.content ?? '', /\/worktree remove target:/);
+    assert.doesNotMatch(JSON.stringify(blockedForce.updatedCard), /panel:worktree:(remove|force):/);
+    assert.equal(store.getWorktree(errStatusWt.worktreeId)?.status, 'active');
+    (manager as unknown as { runGit: typeof origRunGit }).runGit = origRunGit;
+
+    // 2. Real root + nested `node_modules` stay disposable; configured `disposableIgnoredPaths` allows `dist` but never `.env`.
+    const nmWt = await makeWt('910000000000000022');
+    fs.mkdirSync(path.join(nmWt.worktreePath, 'node_modules', 'pkg'), { recursive: true });
+    fs.writeFileSync(path.join(nmWt.worktreePath, 'node_modules', 'pkg', 'index.js'), 'module.exports = 1;\n', 'utf8');
+    fs.mkdirSync(path.join(nmWt.worktreePath, 'packages', 'a', 'node_modules', 'pkg'), { recursive: true });
+    fs.writeFileSync(path.join(nmWt.worktreePath, 'packages', 'a', 'node_modules', 'pkg', 'index.js'), 'module.exports = 2;\n', 'utf8');
+    const nmStatus = await manager.readStatus(store.getWorktree(nmWt.worktreeId)!);
+    assert.equal(nmStatus.state, 'done');
+    assert.equal(nmStatus.hasIgnoredFiles, false);
+    const nmFp = await manager.computeConfirmFingerprint(store.getWorktree(nmWt.worktreeId)!, nmStatus);
+    assert.ok(nmFp && /^[0-9a-f]{16}$/.test(nmFp));
+
+    const distWt = await makeWt('910000000000000023');
+    fs.mkdirSync(path.join(distWt.worktreePath, 'dist'), { recursive: true });
+    fs.writeFileSync(path.join(distWt.worktreePath, 'dist', 'bundle.js'), 'console.log(1);\n', 'utf8');
+    assert.equal((await manager.readStatus(store.getWorktree(distWt.worktreeId)!)).hasIgnoredFiles, true);
+    assert.equal((await disposableManager.readStatus(store.getWorktree(distWt.worktreeId)!)).hasIgnoredFiles, false);
+    assert.equal(await disposableManager.hasNoLocalFiles(distWt.worktreePath), true);
+
+    // Even if `.env` was passed to disposableIgnoredPaths, it is always sanitized out and protected.
+    fs.writeFileSync(path.join(distWt.worktreePath, '.env'), 'SECRET=1\n', 'utf8');
+    assert.equal((await disposableManager.readStatus(store.getWorktree(distWt.worktreeId)!)).hasIgnoredFiles, true);
+    assert.equal(await disposableManager.hasNoLocalFiles(distWt.worktreePath), false);
+
+    // 3. Untracked directory reports actual file count (not 1).
+    const untrackedDirWt = await makeWt('910000000000000024');
+    fs.mkdirSync(path.join(untrackedDirWt.worktreePath, 'newdir'), { recursive: true });
+    for (let i = 1; i <= 5; i++) {
+      fs.writeFileSync(path.join(untrackedDirWt.worktreePath, 'newdir', `f${i}.txt`), `${i}\n`, 'utf8');
+    }
+    const untrackedStatus = await manager.readStatus(store.getWorktree(untrackedDirWt.worktreeId)!);
+    assert.equal(untrackedStatus.state, 'dirty');
+    assert.equal(untrackedStatus.changedFiles, 5);
+    const listRes = await slash('910000000000000001', { action: 'list' });
+    assert.match(listRes.content, /chưa lưu 5 file/);
+
+    // 4. Panel one-click Xóa respects 1-hour idle guard on clean `done` worktrees.
+    const recentDone = await makeWt('910000000000000025');
+    const idleWarn = await panel('remove', { target: recentDone.worktreeId });
+    assert.match(idleWarn.updatedCard?.content ?? '', /1 giờ/);
+    assert.equal(store.getWorktree(recentDone.worktreeId)?.status, 'active');
+    const idleForceTarget = extractForceTarget(idleWarn.updatedCard);
+    const idleForced = await panel('force', { target: idleForceTarget });
+    assert.match(idleForced.updatedCard?.content ?? '', /Đã xóa/);
+    assert.equal(store.getWorktree(recentDone.worktreeId)?.status, 'cleaned');
+
+    const oldDone = await makeWt('910000000000000026');
+    fakeNow += 2 * 3_600_000;
+    const oldRemoved = await panel('remove', { target: oldDone.worktreeId });
+    assert.match(oldRemoved.updatedCard?.content ?? '', /Đã xóa/);
+    assert.equal(store.getWorktree(oldDone.worktreeId)?.status, 'cleaned');
+
+    // 5. List caps at 25 options with overflow notice; list & detail payloads redact secrets.
+    const fakeToken = 'ghp_1234567890abcdefghijklmnopqrstuvwxyz';
+    const manyItems = Array.from({ length: 27 }, (_, i) => ({
+      id: `wt_${String(i).padStart(12, '0')}`,
+      projectName: i === 0 ? `proj-${fakeToken}` : `proj-${i}`,
+      threadId: null,
+      branch: i === 0 ? `work/proj/${fakeToken}` : `work/proj/t-${i}`,
+      state: 'done' as const,
+      changedFiles: 0,
+      unmergedCommits: 0,
+      taskPreview: i === 0 ? `debug ${fakeToken}` : `task ${i}`,
+    }));
+    const listPayload = buildWorktreeListPayload({ items: manyItems, max: 30 });
+    const menuOptions = ((listPayload.components?.[0] as { components: Array<{ options: unknown[] }> }).components[0]).options;
+    assert.equal(menuOptions.length, 25);
+    assert.match(listPayload.content ?? '', /… còn 2 mục/);
+    assert.doesNotMatch(JSON.stringify(listPayload), new RegExp(fakeToken));
+
+    const detailPayload = buildWorktreeDetailPayload({
+      item: manyItems[0],
+      diffStat: `file with ${fakeToken}`,
+      confirmWarning: `warn ${fakeToken}`,
+    });
+    assert.doesNotMatch(JSON.stringify(detailPayload), new RegExp(fakeToken));
+
+    // 6. removeWorktree fails closed when `rev-list` fails (even with aheadCommits=0).
+    const revFailWt = await makeWt('910000000000000027');
+    fs.writeFileSync(path.join(revFailWt.worktreePath, 'commit.txt'), 'x\n', 'utf8');
+    runGitSync(['add', 'commit.txt'], revFailWt.worktreePath);
+    runGitSync(['commit', '-m', 'feat: unmerged'], revFailWt.worktreePath);
+    const badSha = '0000000000000000000000000000000000000000';
+    (store as unknown as { db: { prepare: (sql: string) => { run: (...args: unknown[]) => void } } }).db
+      .prepare('UPDATE worktrees SET base_sha = ? WHERE id = ?')
+      .run(badSha, revFailWt.worktreeId);
+    await assert.rejects(
+      () => manager.removeWorktree({ target: revFailWt.worktreeId, force: false }),
+      (err: unknown) => err instanceof WorktreeError && err.code === 'WORKTREE_DIRTY_OR_UNMERGED',
+    );
   } finally {
     store.close();
     safeRm(base);

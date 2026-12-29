@@ -3138,9 +3138,9 @@ export function buildWorktreeListPayload(input: {
           custom_id: buildPanelCustomId('worktree', 'pick'),
           placeholder: 'Chọn một mục để xem hoặc xóa',
           options: shown.map((item, index) => ({
-            label: truncate(`${index + 1}. ${item.projectName} · ${describeWorktreeState(item).label}`, 100),
+            label: truncate(redactSecrets(`${index + 1}. ${item.projectName} · ${describeWorktreeState(item).label}`), 100),
             value: item.id,
-            ...(item.taskPreview ? { description: truncate(item.taskPreview, 100) } : {}),
+            ...(item.taskPreview ? { description: truncate(redactSecrets(item.taskPreview), 100) } : {}),
           })),
         },
       ],
@@ -3157,7 +3157,7 @@ export function buildWorktreeListPayload(input: {
   });
 
   return {
-    content: truncate(lines.join('\n'), DISCORD_MESSAGE_CONTENT_MAX_LEN),
+    content: truncate(redactSecrets(lines.join('\n')), DISCORD_MESSAGE_CONTENT_MAX_LEN),
     allowed_mentions: { parse: [] },
     embeds: [],
     components,
@@ -3171,6 +3171,8 @@ export function buildWorktreeDetailPayload(input: {
   confirmWarning?: string;
   /** Encodes the warned state so stale confirm clicks re-check before force-removing. */
   confirmStateToken?: string;
+  /** True when git state cannot be verified, so force removal from the panel must be blocked. */
+  confirmBlocked?: boolean;
 }): DiscordMessagePayload {
   const { item } = input;
   const state = describeWorktreeState(item);
@@ -3184,7 +3186,7 @@ export function buildWorktreeDetailPayload(input: {
   if (input.confirmWarning) lines.push(`⚠️ ${input.confirmWarning}`);
 
   const buttons: DiscordMessageComponent[] = [];
-  if (item.state !== 'running') {
+  if (item.state !== 'running' && !input.confirmBlocked) {
     const forceTarget = input.confirmStateToken ? `${item.id}@${input.confirmStateToken}` : item.id;
     buttons.push({
       type: 2,
@@ -3196,7 +3198,7 @@ export function buildWorktreeDetailPayload(input: {
   buttons.push({ type: 2, style: 2, label: '← Danh sách', custom_id: buildPanelCustomId('worktree', 'refresh') });
 
   return {
-    content: truncate(lines.join('\n'), DISCORD_MESSAGE_CONTENT_MAX_LEN),
+    content: truncate(redactSecrets(lines.join('\n')), DISCORD_MESSAGE_CONTENT_MAX_LEN),
     allowed_mentions: { parse: [] },
     embeds: [],
     components: [{ type: 1, components: buttons }],

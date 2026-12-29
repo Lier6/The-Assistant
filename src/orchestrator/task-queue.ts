@@ -6264,50 +6264,65 @@ export class SingleFlightTaskQueue {
           return { accepted: true, updatedCard: buildWorktreeDetailPayload({ item }) };
         }
         const noLocalFiles = entry.state !== 'error' && await manager.hasNoLocalFiles(record.worktreePath);
-        const currentToken = await manager.computeConfirmFingerprint(record, entry);
-        const safe = entry.state === 'done' && noLocalFiles;
-        const confirmed = event.action === 'force' && acknowledgedToken === currentToken;
-        if (!safe && !confirmed) {
-          const stateChanged = event.action === 'force';
-          let confirmWarning: string;
-          if (entry.state === 'error') {
-            confirmWarning = 'Không đọc được trạng thái git. Xóa sẽ mất mọi file chưa commit và file local bị ignore (vd `.env`).';
-          } else if (entry.state === 'dirty') {
-            if (entry.detachedHead && !entry.headMerged) {
-              confirmWarning = 'Worktree đang ở detached HEAD có commit chưa gắn nhánh và còn file chưa lưu. Xóa sẽ mất file chưa commit, file bị ignore (vd `.env`) và có thể mất các commit này.';
-            } else if (entry.switchedBranch && !entry.headMerged) {
-              confirmWarning = `Worktree đang ở nhánh \`${entry.switchedBranch}\` (khác \`${record.branchName}\`) và còn file chưa lưu. Xóa sẽ mất file chưa commit và file bị ignore (vd \`.env\`); các nhánh vẫn được giữ.`;
-            } else {
-              confirmWarning = 'Xóa sẽ mất file chưa commit, gồm cả file bị ignore (vd `.env`). Nhánh chưa merge được giữ.';
-            }
-          } else if (entry.state === 'unmerged') {
-            if (entry.detachedHead && !entry.headMerged) {
-              confirmWarning = !noLocalFiles
-                ? 'Worktree đang ở detached HEAD có commit chưa merge và còn file local bị ignore (vd `.env`). Xóa thư mục sẽ mất các file local và có thể làm mất commit chưa gắn nhánh.'
-                : 'Worktree đang ở detached HEAD có commit chưa merge. Xóa thư mục có thể làm mất các commit chưa gắn nhánh.';
-            } else if (entry.switchedBranch && !entry.headMerged) {
-              confirmWarning = !noLocalFiles
-                ? `Worktree đang ở nhánh \`${entry.switchedBranch}\` (khác \`${record.branchName}\`) có commit chưa merge và còn file local bị ignore (vd \`.env\`). Xóa thư mục sẽ mất các file local nhưng vẫn giữ các nhánh.`
-                : `Worktree đang ở nhánh \`${entry.switchedBranch}\` (khác \`${record.branchName}\`) có commit chưa merge. Xóa thư mục vẫn giữ các nhánh.`;
+        const isIdle = manager.isWorktreeIdle(record);
+        const safe = entry.state === 'done' && noLocalFiles && isIdle;
+        if (!safe) {
+          const currentToken = await manager.computeConfirmFingerprint(record, entry);
+          if (currentToken === null) {
+            return {
+              accepted: true,
+              updatedCard: buildWorktreeDetailPayload({
+                item,
+                confirmBlocked: true,
+                confirmWarning: `Không thể xác minh đầy đủ trạng thái git hiện tại để xóa cưỡng bức từ bảng. Hãy kiểm tra rồi dùng lệnh \`/worktree remove target:${record.id} confirm:${record.id}\`.`,
+              }),
+            };
+          }
+          const confirmed = event.action === 'force' && acknowledgedToken === currentToken;
+          if (!confirmed) {
+            const stateChanged = event.action === 'force';
+            let confirmWarning: string;
+            if (entry.state === 'error') {
+              confirmWarning = 'Không đọc được trạng thái git. Xóa sẽ mất mọi file chưa commit và file local bị ignore (vd `.env`).';
+            } else if (entry.state === 'dirty') {
+              if (entry.detachedHead && !entry.headMerged) {
+                confirmWarning = 'Worktree đang ở detached HEAD có commit chưa gắn nhánh và còn file chưa lưu. Xóa sẽ mất file chưa commit, file bị ignore (vd `.env`) và có thể mất các commit này.';
+              } else if (entry.switchedBranch && !entry.headMerged) {
+                confirmWarning = `Worktree đang ở nhánh \`${entry.switchedBranch}\` (khác \`${record.branchName}\`) và còn file chưa lưu. Xóa sẽ mất file chưa commit và file bị ignore (vd \`.env\`); các nhánh vẫn được giữ.`;
+              } else {
+                confirmWarning = 'Xóa sẽ mất file chưa commit, gồm cả file bị ignore (vd `.env`). Nhánh chưa merge được giữ.';
+              }
+            } else if (entry.state === 'unmerged') {
+              if (entry.detachedHead && !entry.headMerged) {
+                confirmWarning = !noLocalFiles
+                  ? 'Worktree đang ở detached HEAD có commit chưa merge và còn file local bị ignore (vd `.env`). Xóa thư mục sẽ mất các file local và có thể làm mất commit chưa gắn nhánh.'
+                  : 'Worktree đang ở detached HEAD có commit chưa merge. Xóa thư mục có thể làm mất các commit chưa gắn nhánh.';
+              } else if (entry.switchedBranch && !entry.headMerged) {
+                confirmWarning = !noLocalFiles
+                  ? `Worktree đang ở nhánh \`${entry.switchedBranch}\` (khác \`${record.branchName}\`) có commit chưa merge và còn file local bị ignore (vd \`.env\`). Xóa thư mục sẽ mất các file local nhưng vẫn giữ các nhánh.`
+                  : `Worktree đang ở nhánh \`${entry.switchedBranch}\` (khác \`${record.branchName}\`) có commit chưa merge. Xóa thư mục vẫn giữ các nhánh.`;
+              } else if (!noLocalFiles) {
+                confirmWarning = 'Có commit chưa merge và còn file local bị ignore (vd `.env`). Xóa thư mục sẽ mất các file local nhưng vẫn giữ nhánh.';
+              } else {
+                confirmWarning = 'Có commit chưa merge. Xóa thư mục vẫn giữ nhánh.';
+              }
             } else if (!noLocalFiles) {
-              confirmWarning = 'Có commit chưa merge và còn file local bị ignore (vd `.env`). Xóa thư mục sẽ mất các file local nhưng vẫn giữ nhánh.';
+              confirmWarning = 'Còn file local bị ignore (vd `.env`). Xóa sẽ mất hẳn các file này.';
             } else {
-              confirmWarning = 'Có commit chưa merge. Xóa thư mục vẫn giữ nhánh.';
+              confirmWarning = 'Worktree này vừa được dùng trong 1 giờ qua (có thể sắp có task chạy). Bấm Xác nhận xóa nếu bạn chắc chắn muốn xóa ngay.';
             }
-          } else {
-            confirmWarning = 'Còn file local bị ignore (vd `.env`). Xóa sẽ mất hẳn các file này.';
+            if (stateChanged) {
+              confirmWarning = `Trạng thái worktree đã thay đổi kể từ lần cảnh báo trước. ${confirmWarning}`;
+            }
+            return {
+              accepted: true,
+              updatedCard: buildWorktreeDetailPayload({
+                item,
+                confirmWarning,
+                confirmStateToken: currentToken,
+              }),
+            };
           }
-          if (stateChanged) {
-            confirmWarning = `Trạng thái worktree đã thay đổi kể từ lần cảnh báo trước. ${confirmWarning}`;
-          }
-          return {
-            accepted: true,
-            updatedCard: buildWorktreeDetailPayload({
-              item,
-              confirmWarning,
-              confirmStateToken: currentToken,
-            }),
-          };
         }
         const removed = await manager.removeWorktree({ target: id, force: !safe });
         return {

@@ -255,7 +255,12 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
         store,
         workdirPolicy: options.workdirPolicy,
         worktreePolicy: options.worktreePolicy,
-        ...(features ? { linkPaths: features.worktreeLinkPaths } : {}),
+        ...(features
+          ? {
+              linkPaths: features.worktreeLinkPaths,
+              disposableIgnoredPaths: features.worktreeDisposableIgnored,
+            }
+          : {}),
         onLog: emitLog,
       })
     : undefined;

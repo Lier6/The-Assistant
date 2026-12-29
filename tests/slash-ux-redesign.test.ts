@@ -210,6 +210,50 @@ test('Gateway parses native Discord subcommands, sets ephemeral defer, sends com
   assert.deepEqual(panelEvents[0].values, ['high']);
   assert.equal(fetchCalls[5].body.type, 7);
 
+  // Authorized panel:worktree:pick select menu and panel:worktree:force:<id>@<hex> button flow through gateway.
+  ws.emit('message', {
+    data: JSON.stringify({
+      op: 0,
+      s: 5,
+      t: 'INTERACTION_CREATE',
+      d: {
+        type: 3,
+        id: 'i5',
+        token: 't5',
+        guild_id: TEST_ENV.DISCORD_GUILD_ID,
+        channel_id: TEST_ENV.DISCORD_CHANNEL_ID,
+        data: { custom_id: 'panel:worktree:pick', values: ['wt_abc123def456'] },
+        member: { user: { id: TEST_ENV.DISCORD_ALLOWED_USER_IDS, username: 'owner', bot: false } },
+      },
+    }),
+  });
+  ws.emit('message', {
+    data: JSON.stringify({
+      op: 0,
+      s: 6,
+      t: 'INTERACTION_CREATE',
+      d: {
+        type: 3,
+        id: 'i6',
+        token: 't6',
+        guild_id: TEST_ENV.DISCORD_GUILD_ID,
+        channel_id: TEST_ENV.DISCORD_CHANNEL_ID,
+        data: { custom_id: 'panel:worktree:force:wt_abc123def456@0123456789abcdef' },
+        member: { user: { id: TEST_ENV.DISCORD_ALLOWED_USER_IDS, username: 'owner', bot: false } },
+      },
+    }),
+  });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(panelEvents.length, 3);
+  assert.equal(panelEvents[1].scope, 'worktree');
+  assert.equal(panelEvents[1].action, 'pick');
+  assert.deepEqual(panelEvents[1].values, ['wt_abc123def456']);
+  assert.equal(panelEvents[2].scope, 'worktree');
+  assert.equal(panelEvents[2].action, 'force');
+  assert.equal(panelEvents[2].target, 'wt_abc123def456@0123456789abcdef');
+  assert.equal(fetchCalls[6].body.type, 7);
+  assert.equal(fetchCalls[7].body.type, 7);
+
   assert.equal(parsePanelCustomId('panel:learn:approve_all:learn_abc123')?.target, 'learn_abc123');
   assert.equal(parsePanelCustomId('panel:bad:action'), null);
   client.disconnect();
