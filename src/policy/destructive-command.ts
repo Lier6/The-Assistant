@@ -12,6 +12,8 @@ interface Simple {
   stdin: string[];
   /** The previous command's output; a live reference, as its heredoc body is read later. */
   piped?: string[];
+  /** Stdin redirected to a `{ … }` or `( … )` group that holds this command. */
+  shared?: string[][];
 }
 
 const MAX_DEPTH = 6;
@@ -219,6 +221,9 @@ function parse(source: string, depth: number): Simple[] {
   let i = 0;
   /** Inside `(( … ))`, `<<` and `>` are operators, not redirects that would swallow later lines. */
   let arithmetic = -1;
+  /** Where each open group starts in `out`, and the group that just closed, which a redirect applies to. */
+  const groups: number[] = [];
+  let closed: { from: number; to: number } | null = null;
 
   const endWord = (): void => {
     const literal = quoted;
@@ -244,7 +249,11 @@ function parse(source: string, depth: number): Simple[] {
     if (pipe) {
       const name = basename(done.words[0]!);
       if (name === 'echo' || name === 'printf') piped = [done.words.slice(1).join(' ')];
-      else if (name === 'cat') piped = done.stdin;
+      else if (name === 'cat' || name === 'tee') {
+        // Its own heredoc is read later; without one it hands on what was piped into it.
+        const ownInput = done.stdin.length > 0 || heredocs.some((h) => h.owner === done);
+        piped = ownInput ? done.stdin : done.piped;
+      }
     }
   };
   const nested = (inner: string): void => {
@@ -343,6 +352,7 @@ function parse(source: string, depth: number): Simple[] {
       while (i + 1 < source.length && source[i + 1] !== '\n') i++;
     } else if (ch === '\n') {
       endCommand();
+      closed = null;
       // Heredoc bodies start on the line after the one that declared them.
       for (const { delimiter, owner, literal, stripTabs } of heredocs.splice(0)) {
         const lines: string[] = [];
@@ -362,6 +372,9 @@ function parse(source: string, depth: number): Simple[] {
     } else if ((ch === '<' || ch === '>') && i > arithmetic) {
       if (word !== null && /^\d+$/.test(word)) word = null;
       endWord();
+      if (closed && ch === '<' && current.words.length === 0) {
+        for (const member of out.slice(closed.from, closed.to)) (member.shared ??= []).push(current.stdin);
+      }
       if (source.startsWith('<<<', i)) {
         expect = 'herestring';
         i += 2;
@@ -377,8 +390,11 @@ function parse(source: string, depth: number): Simple[] {
       const or = source[i + 1] === '|';
       if (or) i++;
       endCommand(!or);
+      closed = null;
     } else if (/[;&()]/.test(ch) || groupBrace()) {
       endCommand();
+      if (ch === '(' || ch === '{') groups.push(out.length);
+      closed = ch === ')' || ch === '}' ? { from: groups.pop() ?? out.length, to: out.length } : null;
     } else {
       word = (word ?? '') + ch;
     }
@@ -498,45 +514,67 @@ const GH_FLAGS = new Set(['-R', '--repo', '--hostname']);
 
 /**
  * True when SQL text drops or truncates something, or deletes rows without a WHERE clause. Dialects
- * disagree on whether `\'` ends a string, so both readings are checked.
+ * disagree on whether `\'` and `\"` end a string, so each reading is checked.
  */
 function destructiveSql(sql: string): boolean {
-  return destructiveStatements(sql, false) || (sql.includes('\\') && destructiveStatements(sql, true));
+  if (destructiveStatements(sql, SQL_TOKEN_RE)) return true;
+  return sql.includes('\\')
+    && [SQL_ESCAPED_TOKEN_RE, SQL_ALL_ESCAPED_TOKEN_RE].some((re) => destructiveStatements(sql, re));
 }
 
 const SQL_TOKEN_RE = /\$([A-Za-z_]\w*)?\$([\s\S]*?)\$\1\$|'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|--[^\n]*|\/\*[\s\S]*?\*\//g;
 const SQL_ESCAPED_TOKEN_RE = new RegExp(SQL_TOKEN_RE.source.replace("'(?:[^']|'')*'", "'(?:\\\\[\\s\\S]|[^'\\\\]|'')*'"), 'g');
+/** MySQL also escapes inside double quotes. */
+const SQL_ALL_ESCAPED_TOKEN_RE = new RegExp(
+  SQL_ESCAPED_TOKEN_RE.source.replace('"(?:[^"]|"")*"', '"(?:\\\\[\\s\\S]|[^"\\\\]|"")*"'), 'g');
 
-function sqlCode(sql: string, backslashEscapes: boolean): string {
+function sqlCode(sql: string, tokens: RegExp): string {
   return sql.replace(
-    backslashEscapes ? SQL_ESCAPED_TOKEN_RE : SQL_TOKEN_RE,
+    tokens,
     (token: string, _tag: string | undefined, body: string | undefined) => {
       // A dollar-quoted body is often code (`DO $$ … $$`): keep it, but its quotes must pair up inside it.
-      if (body !== undefined) return ` ${sqlCode(body, backslashEscapes)} `;
+      if (body !== undefined) return ` ${sqlCode(body, tokens)} `;
       return token[0] === '"' ? '"_"' : token[0] === '`' ? '`_`' : ' ';
     },
   );
 }
 
-function destructiveStatements(sql: string, backslashEscapes: boolean): boolean {
+function destructiveStatements(sql: string, tokens: RegExp): boolean {
   // String literals and comments are removed first: their words are data, not statements.
   // Quoted identifiers stay as placeholders so quotes inside them cannot open a fake literal.
-  const code = sqlCode(sql, backslashEscapes);
+  const code = sqlCode(sql, tokens);
   return code.split(';').some(
     (statement) =>
       /\balter\s+table\b[\s\S]*\bdrop\s+(?!not\b|default\b|identity\b|expression\b)/i.test(statement) ||
-      /\b(drop\s+(table|tablespace|procedure|owned\s+by|database|schema|view|materialized\s+view|index|sequence|type|role|user|trigger|function|extension|column)|truncate(\s+table)?\s+["`\w[])/i.test(statement)
+      /\b(drop\s+(?:(?:temporary|temp|foreign)\s+)?(table|tablespace|procedure|owned\s+by|database|schema|view|materialized\s+view|index|sequence|type|role|user|trigger|function|extension|column)|truncate(\s+table)?\s+["`\w[])/i.test(statement)
       || (/\bdelete\s+from\b/i.test(statement) && !/\bwhere\b/i.test(statement)),
   );
 }
 
 function destructiveWrangler(args: string[]): boolean {
-  const words = positionals(args, WRANGLER_FLAGS);
+  const words: string[] = [];
+  /** Indexes of words that may be the value of a flag not listed, `--profile dev`. */
+  const maybeValues = new Set<number>();
+  let afterFlag = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (!arg.startsWith('-')) {
+      if (afterFlag) maybeValues.add(words.length);
+      words.push(arg);
+      afterFlag = false;
+    } else if (WRANGLER_FLAGS.has(arg) && !(arg === '-J' && /^delete(-vectors)?$/.test(args[i + 1] ?? ''))) {
+      // `-J` takes a value on r2 commands only; elsewhere it is a switch, so `delete` is never skipped.
+      i++;
+      afterFlag = false;
+    } else {
+      afterFlag = !arg.includes('=');
+    }
+  }
   // Only the Worker `delete` command is known to take `--dry-run`.
   if (words[0] === 'delete' && dryRun(args) === 'true') return false;
   for (let i = 0; i < words.length; i++) {
     const word = words[i]!;
-    if (WRANGLER_SAFE_VERBS.has(word)) return false;
+    if (WRANGLER_SAFE_VERBS.has(word) && !maybeValues.has(i)) return false;
     if (word === 'delete' || word === 'delete-vectors') return true;
     if (word === 'remove' && i >= 2) return true;
   }
@@ -654,17 +692,34 @@ function commandStrings(name: string, args: string[]): string[] {
   return args.map((a) => (attached ? a.replace(attached, '') : a)).filter((a) => /\s/.test(a));
 }
 
+/** ssh options that take a value, attached (`-p22`) or as the next word. */
+const SSH_VALUE_FLAGS = 'BbcDEeFIiJLlmOoPpQRSWw';
+
+/** Whether ssh names a host and no command, so the remote shell reads its script from stdin. */
+function sshReadsScript(args: string[]): boolean {
+  let operands = 0;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (!arg.startsWith('-')) operands++;
+    else {
+      const at = [...arg].findIndex((ch, j) => j > 0 && SSH_VALUE_FLAGS.includes(ch));
+      if (at === arg.length - 1 && at > 0) i++;
+    }
+  }
+  return operands === 1;
+}
+
 /**
  * `scanned` marks a suffix an outer wrapper scan already reached: that scan visits every position, so
  * scanning it again only multiplies the work.
  */
 function destructiveSimple(
-  { words, stdin: own, piped = [] }: Simple,
+  { words, stdin: own, piped = [], shared = [] }: Simple,
   depth: number,
   seen: Set<string>,
   scanned = false,
 ): boolean {
-  const stdin = [...own, ...piped];
+  const stdin = [...own, ...piped, ...shared.flat()];
   let start = 0;
   while (start < words.length && (/^[A-Za-z_]\w*\+?=/.test(words[start]!) || KEYWORDS.has(words[start]!))) start++;
   if (start >= words.length) return false;
@@ -704,6 +759,7 @@ function destructiveSimple(
   }
 
   if (commandStrings(name, args).some(recurse)) return true;
+  if (name === 'ssh' && sshReadsScript(args) && stdin.some(recurse)) return true;
 
   // pnpm, yarn and bun also start an installed CLI directly: `pnpm terraform destroy`.
   if (name === 'pnpm' || name === 'yarn' || name === 'bun') {

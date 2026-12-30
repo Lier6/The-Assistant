@@ -440,6 +440,50 @@ test('a grant for several commands outlives the single-command window, each stil
   }
 });
 
+test('unverifiable owners get the short window and long cards keep both ends', async (t) => {
+  const subjects: string[] = [];
+  let approve = true;
+  const gate: PreExecGate = new PreExecGate({
+    targets: ['claude'],
+    shimDir: '',
+    agyPluginDir: '',
+    timeoutMs: 5000,
+    onRequest: async (request) => {
+      subjects.push(request.subject);
+      setImmediate(() => gate.decide(request.id, approve, 'tester'));
+    },
+  });
+  try {
+    await gate.start();
+    t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+    const env = gate.workerEnv('run_card', {}, 'claude');
+    const ask = async (body: Record<string, unknown>) => {
+      const res = await fetch(env.THE_ASSISTANT_GATE_URL!, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${env.THE_ASSISTANT_GATE_TOKEN}` },
+        body: JSON.stringify({ runId: 'run_card', ...body }),
+      });
+      return ((await res.json()) as { allow: boolean }).allow;
+    };
+    const script = 'npm ci && npm publish';
+    const gone = { command: script, processChain: ['999999999:1'] };
+    assert.equal(await ask({ ...gone, argv: ['bash', '-c', script] }), true);
+    approve = false;
+    t.mock.timers.tick(16_000);
+    assert.equal(await ask({ ...gone, command: 'npm publish', argv: ['npm', 'publish'] }), false);
+
+    const long = `echo ${'a'.repeat(3000)}; terraform destroy`;
+    await ask({ command: long });
+    assert.ok(subjects.at(-1)!.length <= 1500);
+    assert.match(subjects.at(-1)!, /ký tự bị ẩn[\s\S]*terraform destroy$/);
+
+    await ask({ command: 'terraform destroy', argv: ['/bin/bash', '-i', '-c', 'terraform destroy'] });
+    assert.match(subjects.at(-1)!, /-i -c/);
+  } finally {
+    await gate.stop();
+  }
+});
+
 test('process-tree binding drops failed codex grants and isolates active parallel hooks', { skip: process.platform === 'win32' }, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-proc-'));
   const fakeDir = path.join(root, 'fake');

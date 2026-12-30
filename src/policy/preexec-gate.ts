@@ -115,14 +115,22 @@ export function inspectPreExec(input: { command?: string; path?: string }): stri
   }).reasons;
 }
 
-const SHELL_NAMES = new Set(['bash', 'sh', 'zsh']);
+const SHELL_NAMES = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
+const CARD_SUBJECT_MAX = 1500;
+
+/** Keeps both ends of a long command, and says how much is hidden, so a tail is never cut off unseen. */
+function fitCard(subject: string): string {
+  if (subject.length <= CARD_SUBJECT_MAX) return subject;
+  const half = (CARD_SUBJECT_MAX - 60) >> 1;
+  return `${subject.slice(0, half)}\n…[${subject.length - half * 2} ký tự bị ẩn]…\n${subject.slice(-half)}`;
+}
 
 /**
  * What the approval card shows. A shell shim sends only its `-c` script as the command, so any other
  * flag or argument (`--rcfile`, `-i`, `$0`) is shown with the whole argv.
  */
 function cardSubject(command: string | undefined, argv: readonly string[] | undefined): string | undefined {
-  if (!argv?.length || !SHELL_NAMES.has(argv[0]!) || isPlainShellCall(argv)) return command;
+  if (!argv?.length || !SHELL_NAMES.has(path.basename(argv[0]!)) || isPlainShellCall(argv)) return command;
   return argv.map(quoteArg).join(' ');
 }
 
@@ -355,6 +363,10 @@ export class PreExecGate {
         if (ownsGrant && !entry.ownerProcess && processChain[0]) {
           entry.ownerProcess = processChain[0];
           entry.ownerVerifiedInProc = isProcessAlive(entry.ownerProcess);
+          // A grant that cannot be tied to a live process falls back to the short window.
+          if (!entry.ownerVerifiedInProc) {
+            entry.expiresAtMs = Math.min(entry.expiresAtMs, Date.now() + APPROVAL_SUPPRESS_TTL_MS);
+          }
         }
         if (entry.grant.remainingShellWrappers <= 0 && entry.grant.remainingArgvs.length === 0) {
           this.recentApprovals.splice(i, 1);
@@ -410,7 +422,7 @@ export class PreExecGate {
         id: crypto.randomBytes(8).toString('hex'),
         runId,
         tool: typeof body.tool === 'string' ? body.tool : 'command',
-        subject: redactSecrets(cardSubject(command, argv) ?? filePath ?? '').slice(0, 1500),
+        subject: fitCard(redactSecrets(cardSubject(command, argv) ?? filePath ?? '')),
         reasons: reasons.map((r) => redactSecrets(r).slice(0, 300)),
       };
       const decision = new Promise<{ approved: boolean; by: string }>((resolve) => {
@@ -423,17 +435,21 @@ export class PreExecGate {
             const grant = createApprovalGrant({ command, argv });
             if (grant) {
               const ownerProcess = argv?.length ? processChain[0] : undefined;
+              const bound = ownerProcess ? isProcessAlive(ownerProcess) : false;
+              const now = Date.now();
+              const short = now + (this.options.approvalTtlMs ?? APPROVAL_SUPPRESS_TTL_MS);
+              // A hook line is bound later, by the shell that runs it; only Linux can do that.
+              const bindable = ownerProcess ? bound : process.platform === 'linux';
+              const long = this.options.approvalTtlMs === undefined && bindable
+                && waitsForEarlierCommand(grant, (line) => inspectPreExec({ command: line }).length > 0)
+                ? now + MULTI_COMMAND_APPROVAL_TTL_MS
+                : short;
               this.recentApprovals.push({
                 runId,
                 context,
                 grant,
-                ...(ownerProcess
-                  ? { ownerProcess, ownerVerifiedInProc: isProcessAlive(ownerProcess) }
-                  : {}),
-                expiresAtMs: Date.now() + (this.options.approvalTtlMs
-                  ?? (waitsForEarlierCommand(grant, (line) => inspectPreExec({ command: line }).length > 0)
-                    ? MULTI_COMMAND_APPROVAL_TTL_MS
-                    : APPROVAL_SUPPRESS_TTL_MS)),
+                ...(ownerProcess ? { ownerProcess, ownerVerifiedInProc: bound } : {}),
+                expiresAtMs: long,
               });
             }
           }

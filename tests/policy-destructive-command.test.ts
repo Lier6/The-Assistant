@@ -320,6 +320,31 @@ test('partly quoted and long heredoc delimiters, wrangler flag values and SQL qu
   ]) assert.equal(isDestructiveCommand(command), false, command);
 });
 
+test('escaped SQL quotes, ssh stdin, pipe relays, group redirects and flag values do not hide them', () => {
+  for (const command of [
+    `mysql -e 'SELECT "a\\"\'"; DROP TABLE t; SELECT "x"'`,
+    'mysql -e "DROP TEMPORARY TABLE t"',
+    'psql -c "DROP FOREIGN TABLE t"',
+    'ssh host <<EOF\nterraform destroy\nEOF',
+    'ssh -p 22 -i key user@host <<< "terraform destroy"',
+    'echo "terraform destroy" | ssh -tt host',
+    'echo "DROP TABLE t" | tee q.sql | psql',
+    'echo "DROP TABLE t" | cat | psql',
+    'cat <<EOF | tee q.sql | psql\nDROP TABLE t;\nEOF',
+    '{ psql; } <<EOF\nDROP TABLE t;\nEOF',
+    '( cd db && psql ) <<EOF\nDROP TABLE t;\nEOF',
+    '{ { psql; }; } <<< "DROP TABLE t"',
+    'wrangler --profile dev delete',
+    'wrangler d1 -J delete db',
+  ]) assert.equal(isDestructiveCommand(command), true, command);
+  for (const command of [
+    'ssh host ls <<EOF\nterraform destroy\nEOF',
+    '{ psql; }; cat <<EOF\nDROP TABLE t;\nEOF',
+    'wrangler --profile dev deploy',
+    'wrangler d1 --remote list',
+  ]) assert.equal(isDestructiveCommand(command), false, command);
+});
+
 test('isTargetEnvVar picks the variables that change what a command acts on', () => {
   for (const name of ['KUBECONFIG', 'TF_VAR_region', 'AWS_PROFILE', 'PGHOST', 'DATABASE_URL', 'npm_config_registry', 'NPM_CONFIG_USERCONFIG', 'BASH_ENV']) {
     assert.equal(isTargetEnvVar(name), true, name);
