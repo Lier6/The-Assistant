@@ -188,3 +188,60 @@ test('task replies upload files once, isolate a rejected file, and report it', (
   assert.deepEqual(noImage.map((m) => m.files), [[], ['data.csv'], ['clip.mp4'], []]);
   assert.match(noImage[3]!.text, /shot\.png/);
 }));
+
+test('outbound collects PDF and Office formats automatically and assigns UTF-8 MIME for marker-only text files', () => withTmp(({ root, put }) => {
+  const docs: Array<[string, string]> = [
+    ['a.pdf', 'application/pdf'],
+    ['b.doc', 'application/msword'],
+    ['c.docx', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
+    ['d.xls', 'application/vnd.ms-excel'],
+    ['e.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],
+    ['f.ppt', 'application/vnd.ms-powerpoint'],
+    ['g.pptx', 'application/vnd.openxmlformats-officedocument.presentationml.presentation'],
+    ['h.odt', 'application/vnd.oasis.opendocument.text'],
+    ['i.rtf', 'application/rtf'],
+  ];
+  const paths = docs.map(([name]) => put(root, name, Buffer.from('sample payload')));
+  const txt = put(root, 'notes.txt', 'hello');
+  const md = put(root, 'summary.md', '# hi');
+  const csv = put(root, 'rows.csv', 'a,b');
+  const json = put(root, 'out.json', '{}');
+
+  const proseMention = collectOutboundFiles({
+    text: `${paths.join(' ')} và file ${txt} không tự gửi.`,
+    allowedRoots: [root],
+  });
+  assert.deepEqual(proseMention.files.map((f) => [f.filename, f.contentType]), docs);
+
+  const marked = collectOutboundFiles({
+    text: `[[file:${txt}]] [[file:${md}]] [[file:${csv}]] [[file:${json}]]`,
+    allowedRoots: [root],
+  });
+  assert.deepEqual(
+    marked.files.map((f) => [f.filename, f.contentType]),
+    [
+      ['notes.txt', 'text/plain; charset=utf-8'],
+      ['summary.md', 'text/markdown; charset=utf-8'],
+      ['rows.csv', 'text/csv; charset=utf-8'],
+      ['out.json', 'application/json; charset=utf-8'],
+    ],
+  );
+}));
+
+test('sendMarkdownToChannel accepts files from both task workdir and effective worktree dir', () => withTmp(async ({ root, outside, put }) => {
+  const mainDoc = put(root, 'main.pdf', Buffer.from('%PDF-1.4\n'));
+  put(outside, 'report.pdf', Buffer.from('%PDF-1.4\n'));
+  const sent: string[][] = [];
+  const queue = Object.assign(Object.create(SingleFlightTaskQueue.prototype), {
+    onLog: () => {},
+    notifier: {
+      async sendMessageToChannel(channelId: string, _payload: unknown, files?: readonly OutboundDiscordAttachment[]) {
+        if (files?.length) sent.push(files.map((f) => f.filename));
+        return { channelId, messageId: 'm' };
+      },
+    },
+  }) as { sendMarkdownToChannel(channelId: string, text: string, workdir: string | readonly string[]): Promise<void> };
+
+  await queue.sendMarkdownToChannel('ch', `Đính kèm: ${mainDoc} và [[file:report.pdf]]`, [root, outside]);
+  assert.deepEqual(sent, [['report.pdf', 'main.pdf']]);
+}));

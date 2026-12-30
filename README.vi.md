@@ -16,7 +16,7 @@ Node.js 24+ · 0 npm dependencies · Chỉ kết nối ra ngoài tới Discord �
 
 ## Nó giúp bạn làm được gì?
 
-- **Giao việc từ điện thoại:** nhắn trong thread Discord, xem thẻ tiến độ trực tiếp, nhận `@mention` đẩy khi agent chờ bạn, gửi cho bot tối đa 10 ảnh mỗi tin (mỗi ảnh tối đa 10 MB), nhận lại ảnh/video/file trong workspace (file quá lớn gửi qua Google Drive nếu bật; chặn file chứa khóa hoặc mật khẩu), dừng hoặc đổi hướng bất cứ lúc nào.
+- **Giao việc từ điện thoại:** nhắn trong thread Discord, xem thẻ tiến độ trực tiếp, nhận `@mention` đẩy khi agent chờ bạn, gửi cho bot tối đa 10 file đính kèm mỗi tin (ảnh PNG/JPEG/WebP/GIF tối đa 10 MB; PDF & Office `.doc`/`.docx`/`.xls`/`.xlsx`/`.ppt`/`.pptx`/`.odt`/`.ods`/`.odp`/`.rtf` tối đa 25 MB, tự trích xuất văn bản sidecar cho Office/RTF/UTF-16; văn bản/code `.txt`/`.md`/`.csv`/`.json`… tối đa 10 MB; chặn file nhạy cảm như `.env`, khóa riêng, credentials), nhận lại ảnh/video/PDF/Office (gồm `.doc`/`.xls`/`.ppt`/`.odt`/`.rtf`)/`.zip`/file 3D và mọi file trong workspace/worktree (file `.txt`/code dùng cú pháp `[[file:/đường/dẫn]]`; file quá lớn gửi qua Google Drive nếu bật; chặn file chứa khóa hoặc mật khẩu), dừng hoặc đổi hướng bất cứ lúc nào.
 - **An toàn mặc định:** project mới bắt đầu ở `plan` (chỉ đọc); ở `turbo`, repo git được sửa trong worktree riêng, lệnh nguy hiểm phải duyệt **trước khi chạy**, bước tiếp theo rủi ro chờ **Approve / Reject / Pause**, và chỉ User ID Discord của bạn điều khiển được bot.
 - **Tiết kiệm quota AI đa CLI:** đi cùng [the Core](https://github.com/Lier6/The-Core/blob/main/README.vi.md), câu dễ sang model nhẹ, việc khó sang model mạnh (hoặc *lập kế hoạch trước -> thi công sau*), tự cân theo quota, tự đổi model khi lỗi và tự chạy lại khi quota reset.
 - **Review diff & vòng lặp GitHub tích hợp:** xem thay đổi trên trang review diff có link ký tên, comment theo dòng, nút Merge/Tạo PR tùy chọn, model thứ hai review chỉ đọc và thẻ sửa lỗi CI / comment PR.
@@ -116,7 +116,7 @@ Trong kênh hoặc thread đã gắn project, bạn có thể nhắn tiếng Vi�
   - `xài claude ...` / `xài claude review code này` → CLI `claude` (`auto`, không rò model ghim cũ của project; **Haiku chỉ chạy việc Opus giao**, gọi trực tiếp `xài haiku` sẽ tự nâng lên Sonnet bậc `low` kèm ghi chú)
   - `xài orchestrator neon ...` / `xài orchestrator carbon ...` / `neon high` / `carbon` / `helium` / `agy` / `codex`
   - Kết hợp modifier: `xài opus + worktree + chỉ đọc + bậc medium, ...`, `grill`, `goal`, `decompose` / `chia nhỏ` / `song song`, `chia 2 pha`, `1 lượt`.
-- **Gọi nhanh lệnh slash bằng lời** (tin đơn, không kèm ảnh): `nén thread` (hỗ trợ `tập trung vào ...`), `lưu bài học`, `phiên mới`, `dừng lại`, `xem trạng thái`, `xem quota`, `mở bảng model`, `hướng dẫn`.
+- **Gọi nhanh lệnh slash bằng lời** (tin đơn, không kèm file đính kèm): `nén thread` (hỗ trợ `tập trung vào ...`), `lưu bài học`, `phiên mới`, `dừng lại`, `xem trạng thái`, `xem quota`, `mở bảng model`, `hướng dẫn`.
 - **Đổi cấu hình project lâu dài:** `đổi mặc định sang claude|agy|codex|auto`, `ghim <model>` (`ghim haiku` bị từ chối), `gỡ ghim`, `quay về auto`, `đổi bậc mặc định sang ...`, `đổi chia pha sang ...`.
 - **Chống hiểu nhầm:** Chỉ thị ở cuối câu phải đứng sau dấu câu, trong ngoặc, hoặc có `cho prompt này`; câu phủ định (`review repo, không dùng claude`) bị bỏ qua. Các câu hỏi/so sánh (`tại sao opus tốn nhiều tiền?`, `xài claude hay neon tốt hơn?`) không tự kích hoạt override.
 
