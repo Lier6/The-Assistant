@@ -263,9 +263,22 @@ test('WorktreeManager creates worktree, reuses per thread, handles monorepo subd
     assert.equal(wt1Again.worktreePath, wt1.worktreePath);
 
     // Plant an orphan worktree directory directly on disk under wtRoot (not in SQLite).
-    const orphanDir = path.join(wtRoot, 'orphan-proj', 'task-orphan');
+    const orphanDir = path.join(wtRoot, 'orphan-proj', 'task-orphan-ab12');
     fs.mkdirSync(orphanDir, { recursive: true });
     fs.writeFileSync(path.join(orphanDir, '.git'), 'gitdir: /nonexistent\n', 'utf8');
+
+    // Worktrees made outside the bot, one or two levels deep, never use up the quota.
+    for (const dir of [['by-hand'], ['review-stop', 'my-monorepo'], ['my-app', 't-123-wt']]) {
+      const external = path.join(wtRoot, ...dir);
+      fs.mkdirSync(external, { recursive: true });
+      fs.writeFileSync(path.join(external, '.git'), 'gitdir: /nonexistent\n', 'utf8');
+    }
+    const survey = manager.surveyWorktrees();
+    assert.deepEqual(survey, { managedCount: 2, lostPaths: [orphanDir], externalCount: 3 });
+    const listed = buildWorktreeListPayload({ items: [], max: 2, ...survey }).content ?? '';
+    assert.match(listed, /\(1\/2\)/);
+    assert.ok(listed.includes(orphanDir));
+    assert.match(listed, /3 worktree tạo ngoài bot/);
 
     // Quota=2 is now full (1 DB active + 1 orphan dir on disk).
     await assert.rejects(
@@ -277,6 +290,14 @@ test('WorktreeManager creates worktree, reuses per thread, handles monorepo subd
       }),
       (err: unknown) => err instanceof WorktreeError && err.code === 'WORKTREE_QUOTA_EXCEEDED',
     );
+
+    // Without the orphan a slot is free, although three external worktrees are still there.
+    fs.rmSync(orphanDir, { recursive: true });
+    const wt2 = await manager.prepareWorktree({ repoWorkdir: repoDir, projectId: proj.id, projectName: proj.name, taskId: 'task_fits' });
+    assert.equal(wt2.reused, false);
+    // Proves the name pattern matches what the bot really creates.
+    store.updateWorktree(wt2.worktreeId, { status: 'cleaned' });
+    assert.deepEqual(manager.surveyWorktrees().lostPaths, [wt2.worktreePath]);
   } finally {
     store.close();
     safeRm(base);

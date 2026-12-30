@@ -3169,6 +3169,10 @@ function worktreePlace(item: WorktreePanelItem): string {
 export function buildWorktreeListPayload(input: {
   items: WorktreePanelItem[];
   max: number;
+  /** Bot-made worktrees on disk that the DB lost; they count toward max but have no menu entry. */
+  lostPaths?: string[];
+  /** Worktrees the bot did not make; they do not count toward max. */
+  externalCount?: number;
   note?: string;
 }): DiscordMessagePayload {
   // Over the menu limit, hide finished ones first: the cleanup button still handles them.
@@ -3176,7 +3180,8 @@ export function buildWorktreeListPayload(input: {
   const byProject = (a: WorktreePanelItem, b: WorktreePanelItem): number => a.projectName.localeCompare(b.projectName);
   const items = [...input.items].sort((a, b) => rank(a) - rank(b));
   const shown = items.slice(0, WORKTREE_PANEL_MAX_ITEMS).sort(byProject);
-  const lines = [`**Worktree đang mở** (${items.length}/${input.max})`];
+  const lines = [`**Worktree đang mở** (${items.length + (input.lostPaths?.length ?? 0)}/${input.max})`];
+  const lost = input.lostPaths ?? [];
   let project: string | undefined;
   shown.forEach((item, index) => {
     if (item.projectName !== project) {
@@ -3190,7 +3195,13 @@ export function buildWorktreeListPayload(input: {
   if (items.length > shown.length) {
     lines.push(`… còn ${items.length - shown.length} mục bị ẩn (xem bằng \`/worktree inspect target:<id|branch>\`)`);
   }
-  if (items.length === 0) lines.push('Không có worktree nào.');
+  if (items.length === 0 && lost.length === 0) lines.push('Không có worktree nào.');
+  if (lost.length > 0) {
+    lines.push('', `⚠️ ${lost.length} worktree của bot còn trên đĩa nhưng không có trong database, vẫn tính vào giới hạn:`);
+    lines.push(...lost.slice(0, 5).map((dir) => `- \`${dir}\``));
+    if (lost.length > 5) lines.push(`… còn ${lost.length - 5} mục`);
+  }
+  if (input.externalCount) lines.push('', `Ngoài ra có ${input.externalCount} worktree tạo ngoài bot, không tính vào giới hạn.`);
   if (input.note) lines.push('', input.note);
 
   const components: NonNullable<DiscordMessagePayload['components']> = [];
