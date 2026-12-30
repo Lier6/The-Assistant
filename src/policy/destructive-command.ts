@@ -142,9 +142,18 @@ function arithmeticEnd(source: string, at: number): number {
 function quoteAwareEnd(source: string, at: number, nesting = 0): number {
   if (nesting > MAX_NESTING) return -1;
   let level = 0;
-  const delimiters: string[] = [];
+  let arithmetic = -1;
+  const delimiters: Array<{ delimiter: string; stripTabs: boolean }> = [];
   for (let i = at; i < source.length; i++) {
     const ch = source[i]!;
+    if (
+      ch === '('
+      && source[i + 1] === '('
+      && i > arithmetic
+      && (source[i - 1] === '$' || /^[\s;&|(\n]?$/.test(source[i - 1] ?? ''))
+    ) {
+      arithmetic = arithmeticEnd(source, i);
+    }
     if (ch === '\\') i++;
     else if (ch === '$' && source[i + 1] === "'") {
       for (i += 2; i < source.length && source[i] !== "'"; i++) if (source[i] === '\\') i++;
@@ -161,20 +170,21 @@ function quoteAwareEnd(source: string, at: number, nesting = 0): number {
       }
     } else if (ch === '#' && /^[\s;&|()]?$/.test(source[i - 1] ?? '')) {
       while (i + 1 < source.length && source[i + 1] !== '\n') i++;
-    } else if (ch === '<' && source[i - 1] !== '<') {
-      const heredoc = /^<<-?[ \t]*\\?(["']?)([A-Za-z_][\w.-]*)\1/.exec(source.slice(i, i + 128));
+    } else if (ch === '<' && source[i - 1] !== '<' && i > arithmetic) {
+      const heredoc = /^<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|\\?([^\s;&|()<>'"]+))/.exec(source.slice(i, i + 128));
       if (heredoc) {
-        delimiters.push(heredoc[2]!);
+        const delimiter = heredoc[2] ?? heredoc[3] ?? heredoc[4]!.replace(/\\/g, '');
+        delimiters.push({ delimiter, stripTabs: heredoc[1] === '-' });
         i += heredoc[0].length - 1;
       }
     } else if (ch === '\n') {
-      for (const delimiter of delimiters.splice(0)) {
+      for (const { delimiter, stripTabs } of delimiters.splice(0)) {
         while (i + 1 < source.length) {
           const end = source.indexOf('\n', i + 1);
           const stop = end < 0 ? source.length : end;
-          const line = source.slice(i + 1, stop);
+          const line = source.slice(i + 1, stop).replace(/\r$/, '');
           i = stop;
-          if (line.trim() === delimiter) break;
+          if ((stripTabs ? line.replace(/^\t+/, '') : line) === delimiter) break;
         }
       }
     } else if (ch === '(') level++;
@@ -189,8 +199,8 @@ function parse(source: string, depth: number): Simple[] {
   let current: Simple = { words: [], stdin: [] };
   let word: string | null = null;
   /** What the next word is: a redirect target (dropped), a here-string, or a heredoc delimiter. */
-  let expect: '' | 'redirect' | 'herestring' | 'heredoc' = '';
-  const heredocs: Array<{ delimiter: string; owner: Simple; literal: boolean }> = [];
+  let expect: '' | 'redirect' | 'herestring' | 'heredoc' | 'heredoc-strip' = '';
+  const heredocs: Array<{ delimiter: string; owner: Simple; literal: boolean; stripTabs: boolean }> = [];
   /** Whether the current word was quoted: a quoted heredoc delimiter makes its body plain text. */
   let quoted = false;
   let piped: string[] | undefined;
@@ -203,7 +213,9 @@ function parse(source: string, depth: number): Simple[] {
     quoted = false;
     if (word === null) return;
     if (expect === 'herestring') current.stdin.push(word);
-    else if (expect === 'heredoc') heredocs.push({ delimiter: word, owner: current, literal });
+    else if (expect === 'heredoc' || expect === 'heredoc-strip') {
+      heredocs.push({ delimiter: word, owner: current, literal, stripTabs: expect === 'heredoc-strip' });
+    }
     else if (expect === '') current.words.push(word);
     expect = '';
     word = null;
@@ -320,14 +332,15 @@ function parse(source: string, depth: number): Simple[] {
     } else if (ch === '\n') {
       endCommand();
       // Heredoc bodies start on the line after the one that declared them.
-      for (const { delimiter, owner, literal } of heredocs.splice(0)) {
+      for (const { delimiter, owner, literal, stripTabs } of heredocs.splice(0)) {
         const lines: string[] = [];
         while (i + 1 < source.length) {
           const end = source.indexOf('\n', i + 1);
           const stop = end < 0 ? source.length : end;
           const line = source.slice(i + 1, stop);
           i = stop;
-          if (line.trim() === delimiter) break;
+          const normalized = line.replace(/\r$/, '');
+          if ((stripTabs ? normalized.replace(/^\t+/, '') : normalized) === delimiter) break;
           lines.push(line);
         }
         const body = lines.join('\n');
@@ -341,8 +354,9 @@ function parse(source: string, depth: number): Simple[] {
         expect = 'herestring';
         i += 2;
       } else if (source.startsWith('<<', i)) {
-        expect = 'heredoc';
-        i += source[i + 2] === '-' ? 2 : 1;
+        const strip = source[i + 2] === '-';
+        expect = strip ? 'heredoc-strip' : 'heredoc';
+        i += strip ? 2 : 1;
       } else {
         expect = 'redirect';
         if (source[i + 1] === '>' || source[i + 1] === '&') i++;
@@ -389,6 +403,7 @@ const SQL_CLIENTS = new Set([
 const WRAPPERS = new Set([
   'env', 'xargs', 'sudo', 'doas', 'nohup', 'nice', 'ionice', 'time', 'timeout', 'stdbuf', 'setsid',
   'command', 'exec', 'builtin', 'flock', 'watch', 'parallel', 'npx', 'bunx', 'su', 'ssh',
+  'runuser', 'chroot', 'systemd-run', 'unbuffer',
 ]);
 const KEYWORDS = new Set(['if', 'then', 'else', 'elif', 'while', 'until', 'do', '!']);
 const TARGETS = new Set([
@@ -397,7 +412,7 @@ const TARGETS = new Set([
   'dropdb', 'dropuser', 'mysqladmin',
 ]);
 /** Where a wrapper's scan starts reading again: programs, and wrappers that take a command string. */
-const SCANNED = new Set([...TARGETS, 'ssh', 'su', 'env', 'flock', 'watch', 'npx', 'parallel']);
+const SCANNED = new Set([...TARGETS, 'ssh', 'su', 'runuser', 'env', 'flock', 'watch', 'npx', 'parallel']);
 
 /** Drops flags, and the value of the listed ones, leaving subcommands and operands in order. */
 function positionals(args: string[], valueFlags: ReadonlySet<string>): string[] {
@@ -423,6 +438,35 @@ const DOCKER_FLAGS = new Set([
   '-H', '--host', '--context', '-c', '--config', '-l', '--log-level', '--tlscacert', '--tlscert', '--tlskey',
 ]);
 const WRANGLER_FLAGS = new Set(['-c', '--config', '-e', '--env', '--cwd', '--env-file']);
+const WRANGLER_SAFE_VERBS = new Set([
+  'get', 'put', 'list', 'info', 'create', 'add', 'set', 'update', 'deploy', 'dev', 'tail',
+  'login', 'logout', 'whoami', 'init', 'generate', 'types', 'execute', 'export', 'upload',
+  'download', 'view', 'describe', 'rename', 'push', 'pull', 'build', 'check', 'status',
+  'logs', 'help',
+]);
+const TERRAGRUNT_FLAGS = new Set([
+  '--working-dir', '--config', '--tf-path', '--download-dir', '--source', '--source-map',
+  '--log-level', '--log-format', '--log-custom-format', '--iam-role',
+  '--iam-assume-role-duration', '--iam-assume-role-session-name', '--iam-web-identity-token',
+  '--queue-include-dir', '--queue-exclude-dir', '--queue-include-units-reading',
+  '--queue-excludes-file', '--parallelism', '--provider-cache-dir',
+  '--provider-cache-hostname', '--provider-cache-port', '--provider-cache-token',
+  '--provider-cache-registry-names', '--feature', '--auth-provider-cmd', '--out-dir',
+  '--json-out-dir', '--experiment', '--graph-root', '--filter', '--filter-file',
+  '--units-that-include', '--tf-cli-args',
+  '--terragrunt-working-dir', '--terragrunt-config', '--terragrunt-tfpath',
+  '--terragrunt-download-dir', '--terragrunt-source', '--terragrunt-source-map',
+  '--terragrunt-log-level', '--terragrunt-log-format', '--terragrunt-log-custom-format',
+  '--terragrunt-iam-role', '--terragrunt-iam-assume-role-duration',
+  '--terragrunt-iam-assume-role-session-name', '--terragrunt-iam-web-identity-token',
+  '--terragrunt-include-dir', '--terragrunt-exclude-dir', '--terragrunt-excludes-file',
+  '--terragrunt-parallelism', '--terragrunt-modules-that-include',
+  '--terragrunt-units-that-include', '--terragrunt-provider-cache-dir',
+  '--terragrunt-provider-cache-hostname', '--terragrunt-provider-cache-port',
+  '--terragrunt-provider-cache-token', '--terragrunt-provider-cache-registry-names',
+  '--terragrunt-feature', '--terragrunt-auth-provider-cmd', '--terragrunt-out-dir',
+  '--terragrunt-json-out-dir', '--terragrunt-experiment', '--terragrunt-graph-root',
+]);
 const COMPOSE_FLAGS = new Set([
   '-f', '--file', '-p', '--project-name', '--project-directory', '--env-file', '--profile',
   '--ansi', '--progress', '--parallel',
@@ -439,13 +483,29 @@ const GH_FLAGS = new Set(['-R', '--repo', '--hostname']);
 /** True when SQL text drops or truncates something, or deletes rows without a WHERE clause. */
 function destructiveSql(sql: string): boolean {
   // String literals and comments are removed first: their words are data, not statements.
-  const code = sql.replace(/'(?:[^']|'')*'|--[^\n]*|\/\*[\s\S]*?\*\//g, ' ');
+  // Quoted identifiers stay as placeholders so quotes inside them cannot open a fake literal.
+  const code = sql.replace(
+    /'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|--[^\n]*|\/\*[\s\S]*?\*\//g,
+    (token) => (token[0] === '"' ? '"_"' : token[0] === '`' ? '`_`' : ' '),
+  );
   return code.split(';').some(
     (statement) =>
       /\balter\s+table\b[\s\S]*\bdrop\s+(?!not\b|default\b|identity\b|expression\b)/i.test(statement) ||
       /\b(drop\s+(table|tablespace|procedure|owned\s+by|database|schema|view|materialized\s+view|index|sequence|type|role|user|trigger|function|extension|column)|truncate(\s+table)?\s+["`\w[])/i.test(statement)
       || (/\bdelete\s+from\b/i.test(statement) && !/\bwhere\b/i.test(statement)),
   );
+}
+
+function destructiveWrangler(args: string[]): boolean {
+  if (dryRun(args) === 'true') return false;
+  const words = positionals(args, WRANGLER_FLAGS).slice(0, 4);
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i]!;
+    if (WRANGLER_SAFE_VERBS.has(word)) return false;
+    if (word === 'delete' || word === 'delete-vectors') return true;
+    if (word === 'remove' && i >= 2) return true;
+  }
+  return false;
 }
 
 /**
@@ -469,7 +529,7 @@ function destructiveProgram(name: string, args: string[]): boolean {
     case 'terraform':
     case 'tofu':
     case 'terragrunt': {
-      const words = positionals(args, new Set());
+      const words = positionals(args, name === 'terragrunt' ? TERRAGRUNT_FLAGS : new Set());
       const wrapped = words[0] === 'run-all' || (name === 'terragrunt' && words[0] === 'run');
       const verb = words[wrapped ? 1 : 0];
       return verb === 'destroy' || verb === 'apply';
@@ -553,9 +613,9 @@ function commandStrings(name: string, args: string[]): string[] {
     }
     return [];
   }
-  // `su -c"…"`, `ssh host "…"` and `parallel "…"` carry a whole command line in one argument.
-  const attached = name === 'su' ? /^(?:-[a-zA-Z]*?c|--(?:session-)?command=)/ : undefined;
-  if (!['su', 'ssh', 'watch', 'parallel'].includes(name)) return [];
+  // `su -c"…"`, `runuser -c"…"`, `ssh host "…"` and `parallel "…"` carry a whole command line in one argument.
+  const attached = name === 'su' || name === 'runuser' ? /^(?:-[a-zA-Z]*?c|--(?:session-)?command=)/ : undefined;
+  if (!['su', 'runuser', 'ssh', 'watch', 'parallel'].includes(name)) return [];
   return args.map((a) => (attached ? a.replace(attached, '') : a)).filter((a) => /\s/.test(a));
 }
 
@@ -632,10 +692,8 @@ function destructiveSimple(
     if (WRAPPERS.has(name)) return false;
   }
 
-  // `wrangler delete`, `d1 delete`, `r2 bucket delete`, `kv key delete`: the verb is among the first three.
-  if (name === 'wrangler' && positionals(args, WRANGLER_FLAGS).slice(0, 3).includes('delete') && dryRun(args) !== 'true') {
-    return true;
-  }
+  // `wrangler delete`, `d1 delete`, `r2 bucket delete`, `r2 bucket notification delete`, etc.
+  if (name === 'wrangler' && destructiveWrangler(args)) return true;
 
   if (SQL_CLIENTS.has(name)) {
     // Each argument is read on its own; `--command=…` and `-e…` carry the SQL after the flag.
@@ -872,14 +930,24 @@ export function createApprovalGrant(
   return null;
 }
 
+function isExpandedWrapper(argv: readonly string[]): boolean {
+  const name = argv[0] ?? '';
+  if (SHELLS.has(name)) {
+    const parsed = parseShellInvocation(argv.slice(1), name);
+    return parsed.plain && parsed.scriptIndex >= 0 && parsed.scriptIndex === argv.length - 2;
+  }
+  return PASS_THROUGH.has(name) && unwrapPassThrough(name, argv) !== undefined;
+}
+
 /**
  * Whether a command that needs approval sits behind another one in the grant, so it may start long
- * after the decision. Shells and wrappers such as `env` only start what follows, so they do not count.
+ * after the decision. Plain `-c` shells and pass-through wrappers only start what follows, so they
+ * do not count; a shell running a script (`bash build.sh`) does.
  */
 export function waitsForEarlierCommand(grant: ApprovalGrant, needsApproval: (line: string) => boolean): boolean {
   return grant.remainingArgvs
     .map((entry) => JSON.parse(entry) as string[])
-    .filter(([name]) => !SHELLS.has(name!) && !PASS_THROUGH.has(name!))
+    .filter((argv) => !isExpandedWrapper(argv))
     .slice(1)
     .some((argv) => needsApproval(argv.map(quoteArg).join(' ')));
 }

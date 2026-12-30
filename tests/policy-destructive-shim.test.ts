@@ -408,12 +408,129 @@ test('a grant for several commands outlives the single-command window, each stil
     t.mock.timers.tick(16_000);
     assert.equal(await run('terraform', ['destroy']), 126, 'a wrapped command expires after 15 s');
 
+    // A shell running a script before a destructive command keeps the 10-minute window.
+    approve = true;
+    assert.equal(await agyHook('bash build.sh && npm publish --tag sh'), 'allow');
+    approve = false;
+    t.mock.timers.tick(9 * 60_000);
+    assert.equal(await run('npm', ['publish', '--tag', 'sh']), 0, 'script shell keeps 10-minute grant');
+    assert.equal(await run('npm', ['publish', '--tag', 'sh']), 126, 'single use');
+
     // The next hook line ends the previous one, even when it needs no approval itself.
     approve = true;
     assert.equal(await agyHook('npm ci && npm publish --tag y'), 'allow');
     approve = false;
     assert.equal(await agyHook('ls'), 'allow');
     assert.equal(await run('npm', ['publish', '--tag', 'y']), 126, 'a later hook line revokes the grant');
+  } finally {
+    process.env.PATH = originalPath;
+    await gate.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('process-tree binding drops failed codex grants and isolates active parallel hooks', { skip: process.platform === 'win32' }, async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-proc-'));
+  const fakeDir = path.join(root, 'fake');
+  const shimDir = path.join(root, 'shims');
+  const started = path.join(root, 'started');
+  const release = path.join(root, 'release');
+  const modeFile = path.join(root, 'mode');
+  fs.mkdirSync(fakeDir);
+  fs.writeFileSync(
+    path.join(fakeDir, 'npm'),
+    [
+      '#!/bin/sh',
+      'if [ "$1" = "ci" ]; then',
+      `  mode=$(cat '${modeFile}' 2>/dev/null || echo ok)`,
+      '  if [ "$mode" = "fail" ]; then exit 1; fi',
+      '  if [ "$mode" = "wait" ]; then',
+      `    echo started > '${started}'`,
+      '    i=0',
+      `    while [ ! -f '${release}' ] && [ $i -lt 300 ]; do sleep 0.01; i=$((i+1)); done`,
+      '  fi',
+      'fi',
+      'exit 0',
+      '',
+    ].join('\n'),
+    { mode: 0o755 },
+  );
+  const originalPath = process.env.PATH;
+  let approve = true;
+  let holdNext: ((approved: boolean) => void) | null = null;
+  let holdNextActive = false;
+  let heldReady: (() => void) | null = null;
+  const gate: PreExecGate = new PreExecGate({
+    targets: ['agy', 'codex'],
+    shimDir,
+    agyPluginDir: '',
+    timeoutMs: 5000,
+    onRequest: async (request) => {
+      if (holdNextActive) {
+        holdNextActive = false;
+        holdNext = (ok) => gate.decide(request.id, ok, 'tester');
+        heldReady?.();
+        return;
+      }
+      setImmediate(() => gate.decide(request.id, approve, 'tester'));
+    },
+  });
+  try {
+    process.env.PATH = `${fakeDir}${path.delimiter}${originalPath}`;
+    await gate.start();
+    const env = gate.workerEnv('run_proc', process.env, 'agy');
+    const agyHook = (command: string) => new Promise<string>((resolve, reject) => {
+      const child = execFile(process.execPath, [CLIENT, '--agy-hook'], { env }, (_err, stdout) => {
+        try {
+          resolve((JSON.parse(stdout.trim()) as { decision: string }).decision);
+        } catch (e) {
+          reject(e);
+        }
+      });
+      child.stdin!.end(JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: command, Cwd: root } } }));
+    });
+    const run = (name: string, args: string[]) => new Promise<number>((resolve) => {
+      execFile(path.join(shimDir, name), args, { env, cwd: root }, (err) => resolve(err ? Number(err.code) : 0));
+    });
+
+    // 1. Codex shim-only flow: when `npm ci` fails and bash exits, the leftover grant must not survive.
+    fs.writeFileSync(modeFile, 'fail');
+    approve = true;
+    const failedCode = await run('bash', ['-c', 'npm ci && npm publish']);
+    assert.notEqual(failedCode, 0, 'npm ci failed so bash exits non-zero');
+    approve = false;
+    assert.equal(await run('npm', ['publish']), 126, 'leftover grant died with the failed bash shell');
+
+    // 2. Parallel hook arriving while a bound shell is running must not cancel the active shell's grant.
+    fs.writeFileSync(modeFile, 'wait');
+    approve = true;
+    assert.equal(await agyHook('npm ci && npm publish'), 'allow');
+    approve = false;
+    const runningShell = run('bash', ['-c', 'npm ci && npm publish']);
+    for (let i = 0; i < 300 && !fs.existsSync(started); i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(fs.existsSync(started), true, 'npm ci should have started');
+    assert.equal(await agyHook('ls'), 'allow', 'parallel hook runs cleanly');
+    fs.writeFileSync(release, 'go');
+    assert.equal(await runningShell, 0, 'bound shell kept its grant across the parallel hook');
+    assert.equal(await run('npm', ['publish']), 126, 'bare publish after shell exit still denied');
+
+    // 3. Hook B arriving while Hook A is pending does not interfere with A's grant once approved.
+    fs.writeFileSync(modeFile, 'ok');
+    let markReady!: () => void;
+    const ready = new Promise<void>((resolve) => { markReady = resolve; });
+    heldReady = markReady;
+    holdNextActive = true;
+    const pendingA = agyHook('npm ci && npm publish --tag race');
+    await ready;
+    assert.equal(await agyHook('ls'), 'allow', 'hook B arrives while A awaits decision');
+    holdNext!(true);
+    holdNext = null;
+    assert.equal(await pendingA, 'allow', 'hook A approved after hook B');
+    approve = false;
+    assert.equal(await run('bash', ['-c', 'npm ci && npm publish --tag race']), 0, 'A still runs without re-prompting');
+    assert.equal(await run('npm', ['publish', '--tag', 'race']), 126, 'A grant is exhausted after use');
   } finally {
     process.env.PATH = originalPath;
     await gate.stop();

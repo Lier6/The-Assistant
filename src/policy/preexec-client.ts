@@ -21,6 +21,37 @@ function realDir(dir: string): string {
   }
 }
 
+function readProcStat(pid: number): { state: string; ppid: number; startTime: string } | null {
+  if (process.platform !== 'linux' || !Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    const raw = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const close = raw.lastIndexOf(')');
+    if (close < 0) return null;
+    const fields = raw.slice(close + 2).split(' ');
+    const state = fields[0] ?? '';
+    const ppid = Number(fields[1]);
+    const startTime = fields[19] ?? '';
+    if (!state || !Number.isInteger(ppid) || !startTime) return null;
+    return { state, ppid, startTime };
+  } catch {
+    return null;
+  }
+}
+
+function readProcessChain(startPid: number): string[] {
+  const chain: string[] = [];
+  const seen = new Set<number>();
+  let pid = startPid;
+  for (let i = 0; i < 64 && pid > 1 && !seen.has(pid); i += 1) {
+    seen.add(pid);
+    const stat = readProcStat(pid);
+    if (!stat) break;
+    chain.push(`${pid}:${stat.startTime}`);
+    pid = stat.ppid;
+  }
+  return chain;
+}
+
 function ask(payload: Record<string, unknown>): Promise<{ allow: boolean; reason?: string }> {
   const url = process.env.THE_ASSISTANT_GATE_URL;
   if (!url) return Promise.resolve({ allow: false, reason: 'approval gate unavailable' });
@@ -46,6 +77,7 @@ function ask(payload: Record<string, unknown>): Promise<{ allow: boolean; reason
       cwd: realDir(cwd),
       envHash: targetEnvHash(),
       runId: process.env.THE_ASSISTANT_GATE_RUN ?? '',
+      processChain: readProcessChain(process.ppid),
     }));
   });
 }

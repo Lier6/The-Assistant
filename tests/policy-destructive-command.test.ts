@@ -1,7 +1,13 @@
 /** Strings only: nothing here runs any of the commands under test. */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { commandArgvs, isDestructiveCommand, shellScriptIndex } from '../src/policy/destructive-command.ts';
+import {
+  commandArgvs,
+  createApprovalGrant,
+  isDestructiveCommand,
+  shellScriptIndex,
+  waitsForEarlierCommand,
+} from '../src/policy/destructive-command.ts';
 import { PolicyGate } from '../src/policy/policy-gate.ts';
 
 const decide = (command: string) => new PolicyGate().evaluate({
@@ -217,4 +223,75 @@ test('pinned runners, wrangler delete, docker TLS flags and quoted substitutions
   ]);
   const argvs = commandArgvs('echo $(echo ")"); terraform destroy');
   assert.equal(argvs.filter(([name]) => name === 'terraform').length, 1);
+});
+
+test('terragrunt flags, quoted SQL identifiers, extra wrappers, wrangler nested deletes, arithmetic heredocs and script shells', () => {
+  expectAll('HITL_REQUIRED', [
+    // Terragrunt value flags
+    'terragrunt --working-dir prod destroy',
+    'terragrunt --log-level debug apply',
+    'terragrunt --terragrunt-working-dir prod --terragrunt-config tg.hcl destroy',
+    'terragrunt --working-dir prod run --all destroy',
+    'terragrunt --non-interactive destroy',
+    // SQL quoted identifiers
+    `psql -c 'SELECT 1 AS "it'\\''s"; DROP TABLE t; SELECT '\\''x'\\'''`,
+    "mysql -e 'SELECT 1 AS `it'\\''s`; DROP TABLE t; SELECT '\\''x'\\'''",
+    'psql -c \'DELETE FROM "where"\'',
+    'psql -c \'TRUNCATE "users"\'',
+    // Extra wrappers
+    'runuser -u postgres -- dropdb app',
+    'runuser -u postgres -c "terraform destroy"',
+    'runuser -u postgres --command="psql -c \'DROP TABLE t\'"',
+    'sudo runuser -u postgres -c "dropdb app"',
+    'chroot /mnt dropdb app',
+    'systemd-run --user terraform destroy',
+    'unbuffer terraform destroy',
+    // Wrangler nested deletes and removes
+    'wrangler r2 bucket notification delete b',
+    'wrangler --env prod r2 bucket notification delete b',
+    'wrangler r2 bucket cors delete b',
+    'wrangler r2 bucket domain remove b',
+    'wrangler r2 bucket lifecycle remove b',
+    'wrangler queues consumer worker remove q w',
+    'wrangler secret delete MY_KEY',
+    'wrangler vectorize delete-vectors idx',
+    // Arithmetic `<<` and strict heredoc delimiters inside and outside substitutions
+    "echo $(x=$((1<<n)); echo ')';\nterraform destroy)",
+    'echo $((1<<n\n + 1)); terraform destroy',
+    'echo $( ((1<<n))\nterraform destroy )',
+    "echo $(cat <<'EOF'\n  EOF\n)'\nEOF\nterraform destroy)",
+    "cat <<'EOF'\n  EOF\n'\nEOF\nterraform destroy",
+    "echo $(cat <<-'EOF'\n\tEOF\n); terraform destroy",
+  ]);
+  expectAll('AUTO_APPROVE', [
+    'terragrunt --working-dir prod plan',
+    `psql -c 'SELECT 1 AS "it'\\''s", '\\''DROP TABLE t'\\'''`,
+    'psql -c \'SELECT 1 AS "drop table"\'',
+    'runuser -u postgres -- psql -c "SELECT 1"',
+    'unbuffer npm test',
+    'chroot /mnt ls',
+    'systemd-run --user ls',
+    'wrangler kv key get delete',
+    'wrangler kv key put delete val',
+    'wrangler kv:key get delete',
+    'wrangler d1 info delete',
+    'wrangler r2 object get delete',
+    'wrangler r2 bucket notification get b',
+    'wrangler r2 bucket notification delete b --dry-run',
+    "echo $(x=$((1<<n)); echo ')')",
+    "cat <<'EOF'\n  EOF\nterraform destroy\nEOF",
+  ]);
+  const arithArgvs = commandArgvs("echo $(x=$((1<<n)); echo ')'); terraform destroy");
+  assert.equal(arithArgvs.filter(([name]) => name === 'terraform').length, 1);
+
+  const waits = (line: string) => {
+    const grant = createApprovalGrant({ command: line });
+    assert.ok(grant, line);
+    return waitsForEarlierCommand(grant, (cmd) => decide(cmd) !== 'AUTO_APPROVE');
+  };
+  assert.equal(waits('bash build.sh && npm publish'), true);
+  assert.equal(waits('sh -e build.sh && npm publish'), true);
+  assert.equal(waits('env -i ./build.sh && npm publish'), true);
+  assert.equal(waits("bash -c 'terraform destroy'"), false);
+  assert.equal(waits('env terraform destroy'), false);
 });

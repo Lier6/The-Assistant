@@ -52,6 +52,35 @@ interface StoredApproval {
   context: string;
   grant: ApprovalGrant;
   expiresAtMs: number;
+  /** Process token (`pid:startTime`) of the shell shim that owns this grant, if bound. */
+  ownerProcess?: string;
+  ownerVerifiedInProc?: boolean;
+}
+
+function readProcStat(pid: number): { state: string; ppid: number; startTime: string } | null {
+  if (process.platform !== 'linux' || !Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    const raw = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const close = raw.lastIndexOf(')');
+    if (close < 0) return null;
+    const fields = raw.slice(close + 2).split(' ');
+    const state = fields[0] ?? '';
+    const ppid = Number(fields[1]);
+    const startTime = fields[19] ?? '';
+    if (!state || !Number.isInteger(ppid) || !startTime) return null;
+    return { state, ppid, startTime };
+  } catch {
+    return null;
+  }
+}
+
+function isProcessAlive(token: string): boolean {
+  const sep = token.indexOf(':');
+  if (sep <= 0) return false;
+  const pid = Number(token.slice(0, sep));
+  const startTime = token.slice(sep + 1);
+  const stat = readProcStat(pid);
+  return stat !== null && stat.startTime === startTime && stat.state !== 'Z' && stat.state !== 'X';
 }
 
 export interface PreExecRequest {
@@ -287,7 +316,11 @@ export class PreExecGate {
 
   private pruneRecentApprovals(nowMs: number): void {
     for (let i = this.recentApprovals.length - 1; i >= 0; i -= 1) {
-      if (this.recentApprovals[i]!.expiresAtMs <= nowMs) {
+      const entry = this.recentApprovals[i]!;
+      if (
+        entry.expiresAtMs <= nowMs
+        || (entry.ownerProcess && entry.ownerVerifiedInProc && !isProcessAlive(entry.ownerProcess))
+      ) {
         this.recentApprovals.splice(i, 1);
       }
     }
@@ -295,26 +328,36 @@ export class PreExecGate {
 
   private revokeApprovals(runId: string): void {
     for (let i = this.recentApprovals.length - 1; i >= 0; i -= 1) {
-      if (this.recentApprovals[i]!.runId === runId) this.recentApprovals.splice(i, 1);
+      const entry = this.recentApprovals[i]!;
+      if (entry.runId !== runId) continue;
+      if (entry.ownerProcess && entry.ownerVerifiedInProc && isProcessAlive(entry.ownerProcess)) continue;
+      this.recentApprovals.splice(i, 1);
     }
   }
 
   /**
-   * Consumes one matching single-use grant entry for an inner shim call in the same run, directory
-   * and target environment. Hook calls never consume prior approvals.
+   * Consumes one matching single-use grant entry for an inner shim call in the same run, directory,
+   * target environment, and owning shell process tree. Hook calls never consume prior approvals.
    */
   private consumeRecentApproval(
     runId: string,
     command: string | undefined,
     argv: readonly string[] | undefined,
     context: string,
+    processChain: readonly string[],
   ): boolean {
     if (!runId || !command || !argv?.length) return false;
     this.pruneRecentApprovals(Date.now());
     for (let i = 0; i < this.recentApprovals.length; i += 1) {
       const entry = this.recentApprovals[i]!;
       if (entry.runId !== runId || entry.context !== context) continue;
+      if (entry.ownerProcess && !processChain.includes(entry.ownerProcess)) continue;
+      const wrappersBefore = entry.grant.remainingShellWrappers;
       if (consumeApproval(entry.grant, command, argv)) {
+        if (entry.grant.remainingShellWrappers < wrappersBefore && !entry.ownerProcess && processChain[0]) {
+          entry.ownerProcess = processChain[0];
+          entry.ownerVerifiedInProc = isProcessAlive(entry.ownerProcess);
+        }
         if (entry.grant.remainingShellWrappers <= 0 && entry.grant.remainingArgvs.length === 0) {
           this.recentApprovals.splice(i, 1);
         }
@@ -349,16 +392,19 @@ export class PreExecGate {
       const argv = Array.isArray(body.argv) && body.argv.every((a) => typeof a === 'string')
         ? body.argv as string[]
         : undefined;
+      const processChain = Array.isArray(body.processChain) && body.processChain.every((v) => typeof v === 'string')
+        ? body.processChain as string[]
+        : [];
       const context = JSON.stringify([body.cwd, body.envHash]);
-      // Only hooks send a line without argv. A new one means the previous line is over, so whatever it
-      // left unused (its first command failed) must not cover anything later.
+      // Only hooks send a line without argv. A new one means the previous unbound line is over, so
+      // whatever it left unused must not cover anything later. Active bound shells keep their grant.
       if (runId && command && !argv) this.revokeApprovals(runId);
       const reasons = inspectPreExec({ command, path: filePath });
       if (reasons.length === 0) {
         reply(200, { allow: true });
         return;
       }
-      if (this.consumeRecentApproval(runId, command, argv, context)) {
+      if (this.consumeRecentApproval(runId, command, argv, context, processChain)) {
         reply(200, { allow: true });
         return;
       }
@@ -378,10 +424,14 @@ export class PreExecGate {
             this.pruneRecentApprovals(Date.now());
             const grant = createApprovalGrant({ command, argv });
             if (grant) {
+              const ownerProcess = argv?.length ? processChain[0] : undefined;
               this.recentApprovals.push({
                 runId,
                 context,
                 grant,
+                ...(ownerProcess
+                  ? { ownerProcess, ownerVerifiedInProc: isProcessAlive(ownerProcess) }
+                  : {}),
                 expiresAtMs: Date.now() + (this.options.approvalTtlMs
                   ?? (waitsForEarlierCommand(grant, (line) => inspectPreExec({ command: line }).length > 0)
                     ? MULTI_COMMAND_APPROVAL_TTL_MS
