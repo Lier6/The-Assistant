@@ -72,7 +72,7 @@ sudo bash ~/apps/the-assistant/deploy/install-linux.sh
 | `/run prompt [workflow:plan\|grill\|goal\|decompose] [workdir] [isolation] [harness] [tier] [split]` | queue a new task (`plan` reads safely, `grill` asks clarifying questions first, `goal` carries out the work, `decompose` splits a big task into 2–6 independent worktree subtasks with a **Run in parallel** button). Auto-creates a thread in bound channels (or reuses the active thread), posts the full reply inside the thread, and removes the Stop button once finished. |
 | `/stop` | stop the task running right now. |
 | `/compact [focus]` | summarize a long thread into a short note and start a fresh session to save quota. |
-| `/new` | clear the current thread's session and start completely fresh. |
+| `/new` | clear the current thread's session and start completely fresh. A Radar thread resumes its session only when the CLI about to run is the one that created it (Claude Code also needs the same directory); otherwise a new session starts. |
 
 **Models & Routing**
 

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { pickRadarSession } from '../src/orchestrator/task-queue.ts';
 import {
   AdapterError,
   CoreCliAdapter,
@@ -1543,6 +1544,28 @@ test('Radar v2 Batch 2: free-form chat in #radar thread with conversationId cont
     assert.equal(observedTasks[1].conversationId, 'conv_chat_1');
     assert.doesNotMatch(observedTasks[1].prompt, /<untrusted_radar_summary>/);
 
+    // A session owned by another CLI, or saved before drivers were recorded, is never resumed.
+    const staleSessions = [{ driver: 'claude-cli', cwd: projectRepoDir }, undefined];
+    for (const [i, session] of staleSessions.entries()) {
+      runtime.store.updateHotRepoConversationId(prop.id, 'conv_foreign', session);
+      for (const [j, expected] of [undefined, `conv_fresh_${i}`].entries()) {
+        nextConvIds.push(`conv_fresh_${i}`);
+        await runtime.taskQueue.handleMessageCreate({
+          messageId: `m_stale_${i}_${j}`,
+          channelId: radarThreadId,
+          guildId: BASE_DISCORD_ENV.DISCORD_GUILD_ID,
+          authorId: BASE_DISCORD_ENV.DISCORD_ALLOWED_USER_IDS,
+          content: 'triển khai lại',
+        });
+        await runtime.taskQueue.waitForIdle();
+        const last = observedTasks[observedTasks.length - 1]!;
+        assert.equal(last.conversationId, expected);
+        assert.equal(/<untrusted_radar_summary>/.test(last.prompt), expected === undefined);
+      }
+    }
+    observedTasks.length = 2;
+    runtime.store.updateHotRepoConversationId(prop.id, 'conv_chat_1', { driver: 'agy' });
+
     // 2) /status & /new inside #radar thread.
     const statusRes = await runtime.taskQueue.handleSlashCommand({
       commandName: 'status',
@@ -1961,4 +1984,14 @@ test('Radar v2 Phase 1B: multi-project sibling extraDirs without attachment bump
     await runtime.stop();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('Radar chat session: resumed only by the CLI that owns it; Claude Code also needs the same cwd', () => {
+  const dir = os.tmpdir();
+  const saved = { conversationId: 'c1', conversationDriver: 'claude-cli', conversationCwd: dir };
+  assert.equal(pickRadarSession(saved, 'claude-cli', dir), 'c1');
+  assert.equal(pickRadarSession(saved, 'claude-cli', path.join(dir, 'other')), null);
+  assert.equal(pickRadarSession(saved, 'agy', dir), null);
+  assert.equal(pickRadarSession({ conversationId: 'c1' }, 'agy', dir), null);
+  assert.equal(pickRadarSession({ ...saved, conversationDriver: 'agy' }, 'agy', path.join(dir, 'other')), 'c1');
 });

@@ -72,7 +72,7 @@ sudo bash ~/apps/the-assistant/deploy/install-linux.sh
 | `/run prompt [workflow:plan\|grill\|goal\|decompose] [workdir] [isolation] [harness] [tier] [split]` | xếp hàng tác vụ mới (`plan` chỉ đọc an toàn, `grill` hỏi chốt yêu cầu trước, `goal` tự chủ triển khai, `decompose` chia việc lớn thành 2–6 subtask độc lập kèm nút **Chạy song song**). Tự tạo thread mới trong kênh đã gắn project (hoặc dùng lại thread hiện tại), gửi đầy đủ `reply` vào thread và gỡ nút `Stop` khi hoàn tất. |
 | `/stop` | dừng ngay tác vụ đang chạy. |
 | `/compact [focus]` | tóm tắt thread dài thành bản ghi ngắn rồi mở phiên mới cho nhẹ quota. |
-| `/new` | xóa phiên hội thoại hiện tại để bắt đầu mới hoàn toàn. |
+| `/new` | xóa phiên hội thoại hiện tại để bắt đầu mới hoàn toàn. Thread Radar chỉ nối lại phiên khi CLI sắp chạy đúng là CLI đã tạo phiên đó (Claude Code còn phải cùng thư mục), nếu không thì tự mở phiên mới. |
 
 **Chọn Model & Định tuyến**
 

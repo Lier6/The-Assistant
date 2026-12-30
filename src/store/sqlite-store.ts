@@ -3610,7 +3610,12 @@ export class AssistantStore {
     return Number(row?.cnt ?? 0);
   }
 
-  updateHotRepoConversationId(id: string, conversationId: string | null): ProposalRecord | null {
+  /** `session` records which CLI (and cwd) owns the ID, so another CLI never tries to resume it. */
+  updateHotRepoConversationId(
+    id: string,
+    conversationId: string | null,
+    session?: { driver: string; cwd?: string | null },
+  ): ProposalRecord | null {
     const normalized = conversationId === null ? '' : conversationId.trim();
     this.db.exec('BEGIN IMMEDIATE;');
     try {
@@ -3625,10 +3630,16 @@ export class AssistantStore {
       const basePayload = existing.payload && typeof existing.payload === 'object' && !Array.isArray(existing.payload)
         ? { ...(existing.payload as Record<string, unknown>) }
         : {};
+      delete basePayload.conversationDriver;
+      delete basePayload.conversationCwd;
       if (!normalized) {
         delete basePayload.conversationId;
       } else {
         basePayload.conversationId = normalized;
+        if (session) {
+          basePayload.conversationDriver = session.driver;
+          if (session.cwd) basePayload.conversationCwd = session.cwd;
+        }
       }
       const ts = nowIso();
       const payloadJson = JSON.stringify(redactUnknown(basePayload));

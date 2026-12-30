@@ -337,6 +337,40 @@ interface ActiveTaskState {
 const DEFAULT_PROGRESS_EDIT_THROTTLE_MS = 1_500;
 /** setTimeout fires at once above this. */
 const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
+type RadarSessionDriver = 'agy' | 'claude-cli' | 'codex-cli';
+
+function radarSessionDriver(workerName: string): RadarSessionDriver {
+  const norm = workerName.trim().toLowerCase();
+  if (norm.startsWith('claude')) return 'claude-cli';
+  if (norm.startsWith('codex')) return 'codex-cli';
+  return 'agy';
+}
+
+function sameDirectory(a: string, b: string): boolean {
+  const real = (dir: string): string => {
+    try {
+      return fs.realpathSync(dir);
+    } catch {
+      return path.resolve(dir);
+    }
+  };
+  return real(a) === real(b);
+}
+
+/** The radar chat session to resume, only when the CLI about to run owns it. */
+export function pickRadarSession(payload: unknown, driver: RadarSessionDriver, cwd: string): string | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const s = payload as { conversationId?: unknown; conversationDriver?: unknown; conversationCwd?: unknown };
+  const id = typeof s.conversationId === 'string' ? s.conversationId.trim() : '';
+  // IDs saved without a driver could belong to any CLI: start a new session instead.
+  if (!id || s.conversationDriver !== driver) return null;
+  // Claude Code sessions are stored per working directory.
+  if (driver === 'claude-cli' && !(typeof s.conversationCwd === 'string' && sameDirectory(s.conversationCwd, cwd))) {
+    return null;
+  }
+  return id;
+}
+
 const RADAR_RESEARCH_TASK_SOURCES = new Set(['hot-repo-radar', 'hot_repo_compare', 'hot_repo_chat']);
 
 function deriveTaskTitle(rawText: string, maxLen = 80): string {
@@ -1844,7 +1878,6 @@ export class SingleFlightTaskQueue {
         );
       }
 
-      const existingConvId = this.extractRadarConversationId(radarProp);
       let radarTask: ReturnType<AssistantStore['enqueueTask']>;
       try {
         radarTask = this.store.enqueueTask({
@@ -1856,7 +1889,8 @@ export class SingleFlightTaskQueue {
           requestedBy: event.authorId,
           threadId: event.channelId,
           channelId: event.channelId,
-          conversationId: existingConvId,
+          // Resolved at run time, once the CLI that will run the task is known.
+          conversationId: null,
         });
       } catch (err) {
         cleanupAttachmentDir(prepared.batchDir, this.attachmentsDir);
@@ -5080,7 +5114,6 @@ export class SingleFlightTaskQueue {
       const radarChatProp = task.source === 'hot_repo_chat' && task.threadId
         ? this.store.findHotRepoProposalByChannelId(task.threadId)
         : null;
-      const radarChatConvId = this.extractRadarConversationId(radarChatProp);
       const convHarness = effectiveHarness === 'auto' ? (this.engine.defaultHarness?.() ?? 'agy') : effectiveHarness;
       const convDriverKey =
         convHarness === 'claude'
@@ -5088,6 +5121,15 @@ export class SingleFlightTaskQueue {
           : convHarness === 'codex'
             ? 'codex-cli'
             : 'agy';
+      let radarChatDir: ReturnType<TaskQueueOrchestrator['resolveRadarChatWorkdir']> | null = null;
+      try {
+        radarChatDir = radarChatProp ? this.resolveRadarChatWorkdir(radarChatProp) : null;
+      } catch {
+        // Resolved again inside the task's try block, which reports the failure.
+      }
+      const radarChatConvId = radarChatProp && radarChatDir
+        ? pickRadarSession(radarChatProp.payload, convDriverKey, radarChatDir.workdir)
+        : null;
       const isMetaTask = task.source === 'discord:compact' || task.source === 'discord:learn';
       const isParallelIsolated = task.source === 'discord:fanout' || task.source === 'discord:subtask';
       const effectiveConversationId = isMetaTask || isParallelIsolated
@@ -5241,7 +5283,7 @@ export class SingleFlightTaskQueue {
         }
 
         if (task.source === 'hot_repo_chat' && radarChatProp) {
-          const resolved = this.resolveRadarChatWorkdir(radarChatProp);
+          const resolved = radarChatDir ?? this.resolveRadarChatWorkdir(radarChatProp);
           effectiveWorkdir = resolved.workdir;
           effectiveIsolationForTask = 'none';
           effectivePrompt = this.buildRadarChatPrompt(radarChatProp, task.prompt, {
@@ -5618,7 +5660,10 @@ export class SingleFlightTaskQueue {
                     ? (radarChatProp ?? (task.threadId ? this.store.findHotRepoProposalByChannelId(task.threadId) : null))
                     : null;
           if (radarPropForConv) {
-            this.store.updateHotRepoConversationId(radarPropForConv.id, outcome.conversationId);
+            this.store.updateHotRepoConversationId(radarPropForConv.id, outcome.conversationId, {
+              driver: radarSessionDriver(result.workerName),
+              cwd: result.effectiveCwd,
+            });
           }
         }
 
