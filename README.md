@@ -191,16 +191,16 @@ Inside any project-bound channel or thread, you can type plain English or Vietna
 - `agy`: native `PreToolUse` plugin hook (created/removed dynamically) plus shims.
 - `codex`: `PATH`/`SHELL` (`bash`/`sh`/`zsh`) + fast-filtered shims for `node`/`python`/`python3`/`perl`/`ruby`.
 - Catches absolute paths (`/bin/rm`, `/usr/bin/git push`) and script deletions (`os.remove`, `shutil.rmtree`, `fs.rmSync`, `find -delete`, `shred`).
-- Suppresses duplicate prompts for 15s when an approved wrapper command runs inner tools (each inner program is **single-use**; repeating it asks again): applies only to plain `bash -c` (no rcfile/interactive flags or extra parameters) and inner programs with **exactly the same arguments**, in the **same directory** with the same target variables (`HOME`, `XDG_CONFIG_HOME`, `BASH_ENV`, `TF_WORKSPACE`, `TF_VAR_*`, `KUBECONFIG`/`KUBE_*`, `AWS_*`, `AZURE_*`, `VAULT_*`, `PULUMI_*`, `DOCKER_*`, `PG*`, `GH_*`/`GITHUB_TOKEN`, `npm_config_*`/`NPM_CONFIG_*`, `YARN_*`, `BUN_CONFIG_*`…; only a SHA-256 hash is sent). An approved line that changes context (`cd`/`pushd`, inline target vars, `env -i`/`-u`/`-C`, `sudo`) never covers bare inner commands.
+- Suppresses duplicate prompts for 15s (10 minutes for a line with several commands, such as `npm ci && npm publish`) when an approved wrapper command runs inner tools (each inner program is **single-use**; repeating it asks again): applies only to plain `bash -c` (no rcfile/interactive flags or extra parameters) and inner programs with **exactly the same arguments**, in the **same directory** with the same target variables (`HOME`, `XDG_CONFIG_HOME`, `BASH_ENV`, `TF_WORKSPACE`, `TF_VAR_*`, `KUBECONFIG`/`KUBE_*`, `AWS_*`, `AZURE_*`, `VAULT_*`, `PULUMI_*`, `DOCKER_*`, `PG*`, `GH_*`/`GITHUB_TOKEN`, `npm_config_*`/`NPM_CONFIG_*`, `YARN_*`, `BUN_CONFIG_*`, `DATABASE_URL`, `NPM_TOKEN`, `NODE_AUTH_TOKEN`…; only a SHA-256 hash is sent). An approved line that changes context (`cd`/`pushd`, `declare`/`read`/`printf -v`/`set -a`, inline target vars or `PATH`, `env -i`/`-u`/`-C`, `sudo`; `set -euo pipefail` does not count) never covers bare inner commands.
 
 **Commands that destroy or publish outside the worktree** (`src/policy/destructive-command.ts`) always need approval:
 
 - Infrastructure: `terraform`/`tofu`/`terragrunt` `apply`, `destroy`; `kubectl delete`, `drain`; `helm uninstall`; `docker compose down -v`, `docker … prune`, `docker volume rm`.
-- Databases (`psql`, `sqlite3`, `mysql`, `duckdb`, `wrangler d1`…): `DROP`, `TRUNCATE`, `DELETE` without `WHERE`, `dropdb`.
+- Databases (`psql`, `sqlite3`, `mysql`, `duckdb`, `wrangler d1`…): `DROP` (including `PROCEDURE`, `OWNED BY`, `TABLESPACE`), `TRUNCATE`, `DELETE` without `WHERE`, `dropdb`.
 - Publishing & GitHub: `npm`/`pnpm`/`yarn`/`bun publish`; `gh pr merge`, `gh repo delete`, `gh release delete`, `gh api -X DELETE`.
 - Dry runs do not ask: `kubectl delete|drain --dry-run=client|server`, `npm`/`pnpm`/`bun publish --dry-run`.
 
-The gate reads the line as a shell would (leading flags, `&&`, `;`, pipes, heredocs, `${VAR}`, `$'…'`, `(( … ))`, `bash -c`, `docker exec`, `npm exec`, `find -exec`…), so `grep "DROP TABLE" src`, `terraform plan`, `kubectl get` and `SELECT` still run straight away. For `agy`/`codex` these programs get `PATH` shims through `SHIMMED_COMMANDS`.
+The gate reads the line as a shell would (leading flags, `&&`, `;`, pipes, heredocs, `${VAR}`, `$'…'`, `(( … ))`, `bash -c`, `docker exec`, `npm exec`, `pnpm terraform …`, `env -S`, `flock -c`, `su -c`, `find -exec`…), so `grep "DROP TABLE" src`, `terraform plan`, `kubectl get` and `SELECT` still run straight away. For `agy`/`codex` these programs get `PATH` shims through `SHIMMED_COMMANDS`.
 
 **Known limits** (a safety net against mistakes, not a sandbox):
 

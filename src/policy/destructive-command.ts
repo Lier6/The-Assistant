@@ -21,7 +21,7 @@ const SHELL_OPTION = '[abefhiklmnoprstuvxBCEHOPT]';
 export const SHELL_COMMAND_FLAG = new RegExp(`^-${SHELL_OPTION}*c${SHELL_OPTION}*$`);
 
 /** Variables that choose which infrastructure, cluster, database, registry, account or shell init runs. */
-const TARGET_ENV_RE = /^(?:HOME|XDG_CONFIG_HOME|BASH_ENV|ENV|ZDOTDIR|TF_WORKSPACE|TF_DATA_DIR|TF_CLI_CONFIG_FILE|KUBECONFIG|CONTAINER_HOST|PNPM_HOME|GITHUB_TOKEN|GITHUB_ENTERPRISE_TOKEN|GITHUB_HOST|GITHUB_API_URL)$|^(?:TF_VAR_|TF_CLI_ARGS|TG_|TERRAGRUNT_|KUBE_|HELM_|AWS_|ARM_|AZURE_|CLOUDSDK_|GOOGLE_|CLOUDFLARE_|WRANGLER_|VAULT_|PULUMI_|DOCKER_|COMPOSE_|PODMAN_|PG|MYSQL_|MARIADB_|SQLCMD|CLICKHOUSE_|COCKROACH_|GH_|YARN_|BUN_CONFIG_)/;
+const TARGET_ENV_RE = /^(?:HOME|XDG_CONFIG_HOME|BASH_ENV|ENV|ZDOTDIR|TF_WORKSPACE|TF_DATA_DIR|TF_CLI_CONFIG_FILE|KUBECONFIG|CONTAINER_HOST|PNPM_HOME|GITHUB_TOKEN|GITHUB_ENTERPRISE_TOKEN|GITHUB_HOST|GITHUB_API_URL|DATABASE_URL|NPM_TOKEN|NODE_AUTH_TOKEN)$|^(?:TF_VAR_|TF_CLI_ARGS|TG_|TERRAGRUNT_|KUBE_|HELM_|AWS_|ARM_|AZURE_|CLOUDSDK_|GOOGLE_|CLOUDFLARE_|WRANGLER_|VAULT_|PULUMI_|DOCKER_|COMPOSE_|PODMAN_|PG|MYSQL_|MARIADB_|SQLCMD|CLICKHOUSE_|COCKROACH_|GH_|YARN_|BUN_CONFIG_)/;
 
 export function isTargetEnvVar(name: string): boolean {
   return TARGET_ENV_RE.test(name) || /^npm_config_/i.test(name);
@@ -33,7 +33,7 @@ interface ShellInvocation {
 }
 
 const PLAIN_LONG_SHELL_FLAGS = new Set(['--login', '--norc', '--noprofile', '--posix']);
-const VALUE_LONG_SHELL_FLAGS = new Set(['--rcfile', '--init-file']);
+const VALUE_LONG_SHELL_FLAGS = new Set(['--rcfile', '--init-file', '--emulate']);
 const UNSAFE_SHELL_OPT_VALUES = new Set(['interactive', 'rcs', 'globalrcs']);
 
 function parseShellInvocation(args: readonly string[], shell?: string): ShellInvocation {
@@ -133,6 +133,20 @@ function arithmeticEnd(source: string, at: number): number {
   return -1;
 }
 
+/** Index of the `)` closing the `(` at `at`, skipping quoted text; -1 when it never closes. */
+function quoteAwareEnd(source: string, at: number): number {
+  let level = 0;
+  for (let i = at; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === '\\') i++;
+    else if (ch === "'" || ch === '"') {
+      for (i++; i < source.length && source[i] !== ch; i++) if (ch === '"' && source[i] === '\\') i++;
+    } else if (ch === '(') level++;
+    else if (ch === ')' && --level === 0) return i;
+  }
+  return -1;
+}
+
 /** Splits a shell command line into simple commands. Substitutions are returned as commands too. */
 function parse(source: string, depth: number): Simple[] {
   const out: Simple[] = [];
@@ -192,6 +206,10 @@ function parse(source: string, depth: number): Simple[] {
       else if (text[j] === ')' && --level === 0) break;
     }
     nested(text.slice(at + 2, j));
+    // A quoted `)` ends the scan above too early, so also read up to the quote-aware end. The early
+    // stop is kept: an apostrophe in a heredoc body must not swallow what follows it.
+    const end = quoteAwareEnd(text, at + 1);
+    if (end > j) nested(text.slice(at + 2, end));
     return j;
   };
   const substitution = (): boolean => {
@@ -330,6 +348,8 @@ const TARGETS = new Set([
   'docker', 'podman', 'docker-compose', 'podman-compose', 'npm', 'pnpm', 'yarn', 'bun', 'gh',
   'dropdb', 'dropuser', 'mysqladmin',
 ]);
+/** Where a wrapper's scan starts reading again: programs, and wrappers that take a command string. */
+const SCANNED = new Set([...TARGETS, 'ssh', 'su', 'env', 'flock', 'watch', 'npx', 'parallel']);
 
 /** Drops flags, and the value of the listed ones, leaving subcommands and operands in order. */
 function positionals(args: string[], valueFlags: ReadonlySet<string>): string[] {
@@ -358,7 +378,8 @@ const COMPOSE_FLAGS = new Set([
 ]);
 const PACKAGE_FLAGS = new Set([
   '--registry', '--tag', '--access', '--otp', '--userconfig', '--prefix', '--cache', '--loglevel',
-  '--workspace', '-C', '--dir', '--filter', '-F', '--cwd',
+  '--workspace', '-C', '--dir', '--filter', '-F', '--cwd', '--scope', '--auth-type', '--globalconfig',
+  '--publish-branch',
 ]);
 /** `-w <name>` picks a workspace in npm; in pnpm it is the value-less `--workspace-root`. */
 const NPM_FLAGS = new Set([...PACKAGE_FLAGS, '-w']);
@@ -371,7 +392,7 @@ function destructiveSql(sql: string): boolean {
   return code.split(';').some(
     (statement) =>
       /\balter\s+table\b[\s\S]*\bdrop\s+(?!not\b|default\b|identity\b|expression\b)/i.test(statement) ||
-      /\b(drop\s+(table|database|schema|view|materialized\s+view|index|sequence|type|role|user|trigger|function|extension|column)|truncate(\s+table)?\s+["`\w[])/i.test(statement)
+      /\b(drop\s+(table|tablespace|procedure|owned\s+by|database|schema|view|materialized\s+view|index|sequence|type|role|user|trigger|function|extension|column)|truncate(\s+table)?\s+["`\w[])/i.test(statement)
       || (/\bdelete\s+from\b/i.test(statement) && !/\bwhere\b/i.test(statement)),
   );
 }
@@ -424,6 +445,7 @@ function destructiveProgram(name: string, args: string[]): boolean {
     case 'bun': {
       const words = positionals(args, name === 'npm' ? NPM_FLAGS : PACKAGE_FLAGS);
       if (words[0] === 'npm') words.shift(); // yarn npm publish
+      if (name === 'pnpm' && ['recursive', 'multi', 'm'].includes(words[0] ?? '')) words.shift();
       if (words[0] === 'workspace') words.splice(0, 2); // yarn workspace <name> publish
       if (words[0] === 'workspaces' && words[1] === 'foreach') return words.includes('publish');
       if (words[0] === 'publish') return name === 'yarn' || dryRun(args) !== 'true';
@@ -454,14 +476,55 @@ function destructiveCompose(args: string[]): boolean {
   return verb === 'down' && args.some((a) => a === '--volumes' || /^--volumes=(?!false)/.test(a) || /^-[a-z]*v[a-z]*$/.test(a));
 }
 
-function destructiveSimple({ words, stdin: own, piped = [] }: Simple, depth: number): boolean {
+/** The command lines `env -S`, `flock -c`, `su -c` and `parallel` take as a single argument. */
+function commandStrings(name: string, args: string[]): string[] {
+  if (name === 'env') {
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i]!;
+      const match = /^(?:-[a-zA-Z0-9]*?S|--split-string(?:=|$))([\s\S]*)$/.exec(arg);
+      // The split words are followed by the rest of env's own arguments.
+      if (match) return [[match[1], ...args.slice(i + 1)].filter(Boolean).join(' ')];
+      if (arg === '-u' || arg === '--unset' || arg === '-C' || arg === '--chdir') i++;
+      // Past the program name the flags are that program's, not env's.
+      else if (!arg.startsWith('-') && !ASSIGNMENT_RE.test(arg)) break;
+    }
+    return [];
+  }
+  if (name === 'flock') {
+    // `-c` follows the lock file directly; later on it belongs to the program being run.
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i]!;
+      if (arg === '-c' || arg === '--command') return [args[i + 1] ?? ''];
+      if (arg.startsWith('--command=')) return [arg.slice(10)];
+      if (['-w', '--timeout', '--wait', '-E', '--conflict-exit-code'].includes(arg)) i++;
+      else if (!arg.startsWith('-') && !['-c', '--command'].includes(args[i + 1] ?? '')
+        && !args[i + 1]?.startsWith('--command=')) break;
+    }
+    return [];
+  }
+  // `su -c"…"`, `ssh host "…"` and `parallel "…"` carry a whole command line in one argument.
+  const attached = name === 'su' ? /^(?:-[a-zA-Z]*?c|--(?:session-)?command=)/ : undefined;
+  if (!['su', 'ssh', 'watch', 'parallel'].includes(name)) return [];
+  return args.map((a) => (attached ? a.replace(attached, '') : a)).filter((a) => /\s/.test(a));
+}
+
+/**
+ * `scanned` marks a suffix an outer wrapper scan already reached: that scan visits every position, so
+ * scanning it again only multiplies the work.
+ */
+function destructiveSimple(
+  { words, stdin: own, piped = [] }: Simple,
+  depth: number,
+  seen: Set<string>,
+  scanned = false,
+): boolean {
   const stdin = [...own, ...piped];
   let start = 0;
   while (start < words.length && (/^[A-Za-z_]\w*\+?=/.test(words[start]!) || KEYWORDS.has(words[start]!))) start++;
   if (start >= words.length) return false;
   const name = basename(words[start]!);
   const args = words.slice(start + 1);
-  const recurse = (text: string): boolean => depth < MAX_DEPTH && inspect(text, depth + 1);
+  const recurse = (text: string): boolean => depth < MAX_DEPTH && inspect(text, depth + 1, seen);
 
   if (SHELLS.has(name)) {
     const script = shellScript(args, name);
@@ -470,9 +533,9 @@ function destructiveSimple({ words, stdin: own, piped = [] }: Simple, depth: num
   if (name === 'eval') return recurse(args.join(' '));
   if (name === 'command' && /^-[a-zA-Z]*[vV]/.test(args[0] ?? '')) return false; // a lookup
   const runInner = (rest: string[]): boolean => {
-    if (depth >= MAX_DEPTH) return false;
+    if (scanned) return false;
     for (let i = 0; i < rest.length; i++) {
-      if (TARGETS.has(basename(rest[i]!)) && destructiveSimple({ words: rest.slice(i), stdin }, depth + 1)) {
+      if (SCANNED.has(basename(rest[i]!)) && destructiveSimple({ words: rest.slice(i), stdin }, depth, seen, true)) {
         return true;
       }
     }
@@ -494,14 +557,26 @@ function destructiveSimple({ words, stdin: own, piped = [] }: Simple, depth: num
     if (execs && runInner(args.slice(args.indexOf(verb!) + 1))) return true;
   }
 
+  if (commandStrings(name, args).some(recurse)) return true;
+
+  // pnpm, yarn and bun also start an installed CLI directly: `pnpm terraform destroy`.
+  if (name === 'pnpm' || name === 'yarn' || name === 'bun') {
+    // Shell mode is pnpm's own flag: it sits before the command line that `exec` or `dlx` takes.
+    const verbAt = args.findIndex((a) => a === 'exec' || a === 'dlx');
+    let own = verbAt + 1;
+    while (args[own]?.startsWith('-')) own++;
+    const shellMode = name === 'pnpm' && verbAt >= 0
+      && args.slice(0, own).some((a) => a === '-c' || a === '--shell-mode');
+    if (shellMode && args.some((a) => /\s/.test(a) && recurse(a))) return true;
+    if (runInner(args)) return true;
+  }
+
   // A program run by a wrapper, or inside a container or pod.
   const runsInside = ['docker', 'podman', 'kubectl', 'oc', 'docker-compose', 'podman-compose', 'pnpm', 'yarn'].includes(name)
     ? args.findIndex((a) => a === 'exec' || a === 'run' || a === 'dlx')
     : -1;
   if (WRAPPERS.has(name) || runsInside >= 0) {
     const rest = args.slice(runsInside + 1);
-    // `su -c "…"` and `ssh host "…"` carry a whole command line in one argument.
-    if ((name === 'su' || name === 'ssh' || name === 'watch') && rest.some((a) => /\s/.test(a) && recurse(a))) return true;
     if (runInner(rest)) return true;
     if (WRAPPERS.has(name)) return false;
   }
@@ -514,18 +589,53 @@ function destructiveSimple({ words, stdin: own, piped = [] }: Simple, depth: num
   return destructiveProgram(name, args);
 }
 
-function inspect(command: string, depth: number): boolean {
-  return parse(command, depth).some((simple) => destructiveSimple(simple, depth));
+/** `seen` skips text already read at this depth: a hit there would have ended the whole check. */
+function inspect(command: string, depth: number, seen: Set<string>): boolean {
+  const key = `${depth}\0${command}`;
+  if (seen.has(key)) return false;
+  seen.add(key);
+  return parse(command, depth).some((simple) => destructiveSimple(simple, depth, seen));
 }
 
 export function isDestructiveCommand(command: string): boolean {
-  return inspect(command, 0);
+  return inspect(command, 0, new Set());
 }
 
 /** Builtins that alter cwd, env or shell state for later commands on the same line. */
 const CONTEXT_CHANGERS = new Set([
   'cd', 'pushd', 'popd', 'chdir', 'export', 'unset', 'source', '.', 'eval', 'alias', 'set', 'shopt',
+  'declare', 'typeset', 'readonly', 'local', 'builtin', 'read', 'mapfile', 'readarray',
 ]);
+
+/** `set -euo pipefail` only changes how failures are reported, not what a later command does. */
+function harmlessSet(args: readonly string[]): boolean {
+  for (let i = 0; i < args.length; i++) {
+    if (/^[-+][eEux]+$/.test(args[i]!)) continue;
+    if (!/^[-+][eEux]*o$/.test(args[i]!) || !/^(pipefail|errexit|nounset|xtrace|errtrace)$/.test(args[++i] ?? '')) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function changesContext(words: readonly string[]): boolean {
+  let start = 0;
+  while (basename(words[start] ?? '') === 'command') {
+    start++;
+    while (words[start] === '-p' || words[start] === '--') start++;
+  }
+  const name = basename(words[start] ?? '');
+  const args = words.slice(start + 1);
+  if (name === 'printf') return args[0]?.startsWith('-v') === true;
+  if (name === 'set') return !harmlessSet(args);
+  return CONTEXT_CHANGERS.has(name);
+}
+
+/**
+ * Assignments that make an inner command a different action. `PATH` counts only when the line sets it:
+ * a login shell rewrites it, so hashing it would ask again for every inner call.
+ */
+const retargets = (name: string): boolean => name === 'PATH' || isTargetEnvVar(name);
 
 /** Programs that pass their arguments on unchanged, so approving the line covers the inner program. */
 const PASS_THROUGH = new Set(['env', 'nohup', 'nice', 'time', 'timeout', 'stdbuf', 'setsid', 'command', 'exec']);
@@ -543,7 +653,7 @@ function unwrapPassThrough(name: string, argv: readonly string[]): string[] | un
         if (!endOpts && arg.startsWith('-')) return undefined;
         const match = ASSIGNMENT_RE.exec(arg);
         if (match) {
-          if (isTargetEnvVar(match[1]!)) return undefined;
+          if (retargets(match[1]!)) return undefined;
           continue;
         }
         break;
@@ -636,7 +746,7 @@ export function commandArgvs(line: string, depth = 0): string[][] {
     while (start < words.length) {
       const match = ASSIGNMENT_RE.exec(words[start]!);
       if (match) {
-        if (isTargetEnvVar(match[1]!)) hasBareTargetAssign = true;
+        if (retargets(match[1]!)) hasBareTargetAssign = true;
         start++;
       } else if (KEYWORDS.has(words[start]!)) {
         start++;
@@ -646,7 +756,7 @@ export function commandArgvs(line: string, depth = 0): string[][] {
     }
     if (start >= words.length) {
       if (hasBareTargetAssign) return [];
-    } else if (CONTEXT_CHANGERS.has(basename(words[start]!))) {
+    } else if (changesContext(words.slice(start))) {
       return [];
     }
   }
@@ -657,7 +767,7 @@ export function commandArgvs(line: string, depth = 0): string[][] {
     while (start < words.length) {
       const match = ASSIGNMENT_RE.exec(words[start]!);
       if (match) {
-        if (isTargetEnvVar(match[1]!)) setsTargetEnv = true;
+        if (retargets(match[1]!)) setsTargetEnv = true;
         start++;
       } else if (KEYWORDS.has(words[start]!)) {
         start++;

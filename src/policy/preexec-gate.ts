@@ -41,6 +41,8 @@ const AGY_PRETOOL_MATCHER =
   'run_command|read_file|write_file|edit_file|view_file|replace_file_content|multi_replace_file_content|write_to_file';
 
 const APPROVAL_SUPPRESS_TTL_MS = 15_000;
+/** A line with several commands reaches the later ones only after the earlier ones (`npm ci`) finish. */
+const MULTI_COMMAND_APPROVAL_TTL_MS = 600_000;
 
 interface StoredApproval {
   runId: string;
@@ -369,7 +371,8 @@ export class PreExecGate {
                 runId,
                 context,
                 grant,
-                expiresAtMs: Date.now() + (this.options.approvalTtlMs ?? APPROVAL_SUPPRESS_TTL_MS),
+                expiresAtMs: Date.now() + (this.options.approvalTtlMs
+                  ?? (grant.remainingArgvs.length > 1 ? MULTI_COMMAND_APPROVAL_TTL_MS : APPROVAL_SUPPRESS_TTL_MS)),
               });
             }
           }

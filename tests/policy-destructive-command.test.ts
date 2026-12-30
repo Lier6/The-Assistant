@@ -1,7 +1,7 @@
 /** Strings only: nothing here runs any of the commands under test. */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { shellScriptIndex } from '../src/policy/destructive-command.ts';
+import { commandArgvs, isDestructiveCommand, shellScriptIndex } from '../src/policy/destructive-command.ts';
 import { PolicyGate } from '../src/policy/policy-gate.ts';
 
 const decide = (command: string) => new PolicyGate().evaluate({
@@ -146,4 +146,56 @@ test('podman-compose, target-named containers, shell scripts and zsh -o flags ar
   assert.equal(shellScriptIndex(['-c', '-opipefail', 'terraform destroy'], 'zsh'), 2);
   assert.equal(shellScriptIndex(['-opipefail', '-c', 'terraform destroy'], 'zsh'), 2);
   assert.equal(shellScriptIndex(['-oc', 'pipefail', 'terraform destroy'], 'bash'), 2);
+});
+
+test('direct package-runner calls, command strings, extra flags and SQL objects do not hide them', () => {
+  expectAll('HITL_REQUIRED', [
+    'pnpm terraform destroy', 'yarn wrangler d1 execute db --command "DROP TABLE t"', 'bun gh pr merge 1',
+    'pnpm -c exec "terraform destroy"', 'pnpm --shell-mode exec "cd a && kubectl delete pod x"',
+    "zsh --emulate sh -c 'terraform destroy'",
+    'npm --scope @a publish', 'npm --auth-type legacy publish', 'npm --globalconfig /tmp/rc publish',
+    'pnpm --publish-branch main publish', 'pnpm recursive publish', 'pnpm multi publish', 'pnpm m publish',
+    'env -S "terraform destroy"', 'env -S"terraform destroy"', 'env --split-string="helm uninstall web"',
+    'env -iS "terraform" destroy', 'flock /tmp/l -c "terraform destroy"', 'flock /tmp/l --command="npm publish"',
+    'parallel "terraform destroy {}" ::: a', 'su -c"terraform destroy"', 'su root --command="dropdb app"',
+    'sudo env -S "terraform destroy"', 'sudo ssh host "terraform destroy"', 'nohup su -c "npm publish"',
+    'xargs flock /tmp/l -c "terraform destroy"', 'sudo npx -c "terraform destroy"',
+    `echo "$(echo ')'; terraform destroy)"`, `x=$(printf "%s" ")" && npm publish)`,
+    "cat <<EOF\n$(echo it's)\n$(terraform destroy)\nEOF",
+    'psql -c "DROP PROCEDURE p"', 'psql -c "DROP OWNED BY bob"', 'psql -c "DROP TABLESPACE t"',
+  ]);
+  expectAll('AUTO_APPROVE', ['pnpm test', 'yarn add left-pad', 'bun run build', 'env -S "node app.js"', 'su -c"ls -la"',
+    'env grep -rS "terraform destroy" docs', 'env LC_ALL=C grep -S "npm publish" f',
+    'flock /tmp/l grep -c "npm publish" f', 'pnpm exec grep -c "npm publish" f',
+  ]);
+  expectAll('HITL_REQUIRED', [
+    'env -u A -C /tmp -S "terraform destroy"', 'env A=1 -S "terraform destroy"', 'flock -w 5 /tmp/l -c "terraform destroy"',
+    'pnpm --filter web -c exec "terraform destroy"', 'pnpm exec -c "terraform destroy"',
+  ]);
+});
+
+test('a long argv is scanned once, not once per nesting level', () => {
+  const started = Date.now();
+  assert.equal(isDestructiveCommand('docker run '.repeat(200)), false);
+  assert.equal(isDestructiveCommand(`${'sudo ssh h '.repeat(100)}"ls -la"`), false);
+  assert.ok(Date.now() - started < 1000, `took ${Date.now() - started} ms`);
+});
+
+test('lines that change shell state or target variables grant nothing for bare inner commands', () => {
+  for (const line of [
+    'declare -x TF_WORKSPACE=dev; terraform destroy', 'typeset -x A=1; terraform destroy',
+    'readonly A=1; terraform destroy', 'f() { local A=1; }; terraform destroy', 'builtin cd a && terraform destroy',
+    'command cd a && terraform destroy', 'command -p -- cd a && terraform destroy', 'read TF_WORKSPACE; terraform destroy',
+    'mapfile A; terraform destroy', 'readarray A; terraform destroy', 'printf -v TF_WORKSPACE dev; terraform destroy',
+    'set -a; terraform destroy', 'set -k; terraform destroy A=1', 'set -o allexport; terraform destroy',
+  ]) assert.deepEqual(commandArgvs(line), [], line);
+  for (const line of ['set -euo pipefail; terraform destroy', 'set -e && terraform destroy', 'printf hi; terraform destroy']) {
+    assert.ok(commandArgvs(line).some((argv) => argv[0] === 'terraform'), line);
+  }
+  for (const line of [
+    'DATABASE_URL=x psql -c "DROP TABLE t"', 'NPM_TOKEN=x npm publish', 'NODE_AUTH_TOKEN=x npm publish',
+    'PATH=/tmp/x terraform destroy',
+  ]) assert.deepEqual(commandArgvs(line), [], line);
+  // The `env` call itself stays covered, the bare program under another PATH does not.
+  assert.deepEqual(commandArgvs('env PATH=/tmp/x terraform destroy').map((argv) => argv[0]), ['env']);
 });

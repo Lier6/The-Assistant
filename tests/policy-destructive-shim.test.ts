@@ -262,6 +262,9 @@ test('agy/codex shims hold destructive commands and pass everyday ones', { skip:
       ['kubectl', ['delete', 'pod', 'x'], 'KUBE_CTX', 'prod'],
       ['terraform', ['destroy'], 'TF_CLI_CONFIG_FILE', '/tmp/other.tfrc'],
       ['terraform', ['apply'], 'AZURE_SUBSCRIPTION_ID', 'sub-2'],
+      ['psql', ['-c', '"DROP TABLE t"'], 'DATABASE_URL', 'postgres://other'],
+      ['npm', ['publish'], 'NPM_TOKEN', 'other'],
+      ['npm', ['publish'], 'NODE_AUTH_TOKEN', 'other'],
       ['terraform', ['apply'], 'VAULT_ADDR', 'https://v'],
       ['terraform', ['apply'], 'PULUMI_STACK', 'prod'],
       ['yarn', ['publish'], 'YARN_NPM_REGISTRY_SERVER', 'https://evil.example'],
@@ -269,10 +272,11 @@ test('agy/codex shims hold destructive commands and pass everyday ones', { skip:
     ];
     for (const [name, args, key, value] of envVariants) {
       const cmd = name === 'bash' ? args[1]! : [name, ...args].join(' ');
+      const argv = args.map((a) => a.replace(/^"|"$/g, ''));
       approve = true;
       assert.equal(await agyHook(cmd, { cwd: root, env }), 'allow', `${key} approve`);
       approve = false;
-      assert.equal(await run(name, args, { cwd: root, env: { ...env, [key]: value } }), 126, `${key}=${value}`);
+      assert.equal(await run(name, argv, { cwd: root, env: { ...env, [key]: value } }), 126, `${key}=${value}`);
     }
 
     // Different runId never shares an approval.
@@ -333,6 +337,69 @@ test('approvals expire after approvalTtlMs', { skip: process.platform === 'win32
     });
     assert.equal(code, 126);
     assert.equal(requests.length, 2);
+  } finally {
+    process.env.PATH = originalPath;
+    await gate.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+
+test('a grant for several commands outlives the single-command window, each still once', { skip: process.platform === 'win32' }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-multi-'));
+  const fakeDir = path.join(root, 'fake');
+  const shimDir = path.join(root, 'shims');
+  fs.mkdirSync(fakeDir);
+  for (const name of ['npm', 'terraform']) {
+    fs.writeFileSync(path.join(fakeDir, name), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  }
+  const originalPath = process.env.PATH;
+  let approve = true;
+  const gate: PreExecGate = new PreExecGate({
+    targets: ['agy'],
+    shimDir,
+    agyPluginDir: '',
+    timeoutMs: 5000,
+    onRequest: async (request) => {
+      setImmediate(() => gate.decide(request.id, approve, 'tester'));
+    },
+  });
+  try {
+    process.env.PATH = `${fakeDir}${path.delimiter}${originalPath}`;
+    await gate.start();
+    t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+    const env = gate.workerEnv('run_multi', process.env, 'agy');
+    const agyHook = (command: string) => new Promise<string>((resolve, reject) => {
+      const child = execFile(process.execPath, [CLIENT, '--agy-hook'], { env }, (_err, stdout) => {
+        try {
+          resolve((JSON.parse(stdout.trim()) as { decision: string }).decision);
+        } catch (e) {
+          reject(e);
+        }
+      });
+      child.stdin!.end(JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: command, Cwd: root } } }));
+    });
+    const run = (name: string, args: string[]) => new Promise<number>((resolve) => {
+      execFile(path.join(shimDir, name), args, { env, cwd: root }, (err) => resolve(err ? Number(err.code) : 0));
+    });
+
+    assert.equal(await agyHook('npm ci && npm publish'), 'allow');
+    approve = false;
+    t.mock.timers.tick(9 * 60_000);
+    assert.equal(await run('npm', ['publish']), 0, 'still covered after a long npm ci');
+    assert.equal(await run('npm', ['publish']), 126, 'single use');
+
+    approve = true;
+    assert.equal(await agyHook('terraform destroy'), 'allow');
+    approve = false;
+    t.mock.timers.tick(16_000);
+    assert.equal(await run('terraform', ['destroy']), 126, 'single command expires after 15 s');
+
+    approve = true;
+    assert.equal(await agyHook('npm ci && npm publish --tag x'), 'allow');
+    approve = false;
+    t.mock.timers.tick(10 * 60_000 + 1);
+    assert.equal(await run('npm', ['publish', '--tag', 'x']), 126, 'multi-command grant expires too');
   } finally {
     process.env.PATH = originalPath;
     await gate.stop();
