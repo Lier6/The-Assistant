@@ -513,27 +513,35 @@ export function splitDiscordReply(rawText: string, maxLen = 1900): DiscordReplyM
 }
 
 const BARE_SEPARATOR_RE = /^-{5,}$/;
+const STEP_SEPARATOR_RE = /^-{3,}\s*(?:bước|step)\s*\d+(?:\/\d+)?\s*-{3,}$/i;
 const STEP_LABEL_RE = /(?:bước|step)\s*\d/i;
 
 /**
- * Agents mark a sequence of commands with a bare dashed line, which does not say how many there are or
- * where the first one is. Commands without that line are alternatives or examples and stay as written.
+ * Puts "----------bước 1----------" before every command of a sequence. Agents mark a sequence with
+ * dashed lines, but often leave out the number or the line before the first command. Commands without
+ * any such line are alternatives or examples and stay as written.
  */
 function numberSteps(messages: DiscordReplyMessage[]): DiscordReplyMessage[] {
   const commands = messages.flatMap((m, i) => (m.copyOnly ? [i] : []));
   if (commands.length < 2) return messages;
-  const between = messages.slice(commands[0], commands.at(-1)).filter((m) => !m.copyOnly).flatMap((m) => m.content.split('\n'));
-  if (!between.some((line) => BARE_SEPARATOR_RE.test(line.trim()))) return messages;
-  if (messages.some((m) => !m.copyOnly && STEP_LABEL_RE.test(m.content))) return messages;
+  const [first, last] = [commands[0]!, commands.at(-1)!];
+  // A bare line outside the sequence is an ordinary rule.
+  const isSeparator = (line: string, i: number): boolean =>
+    STEP_SEPARATOR_RE.test(line.trim()) || (i > first && i < last && BARE_SEPARATOR_RE.test(line.trim()));
+  let found = false;
+  const prose = messages.map((message, i) => {
+    if (message.copyOnly) return message.content;
+    const lines = message.content.split('\n');
+    const kept = lines.filter((line) => !isSeparator(line, i));
+    if (kept.length < lines.length) found = true;
+    return kept.join('\n').trim();
+  });
+  // Steps the agent numbered in its own words are not numbered twice.
+  if (!found || messages.some((m, i) => !m.copyOnly && STEP_LABEL_RE.test(prose[i]!))) return messages;
   let step = 0;
   return messages.flatMap((message, i) => {
-    if (message.copyOnly) {
-      step += 1;
-      return [{ content: `**Bước ${step}/${commands.length}**`, copyOnly: false }, message];
-    }
-    if (i < commands[0]! || i > commands.at(-1)!) return [message];
-    const content = message.content.split('\n').filter((line) => !BARE_SEPARATOR_RE.test(line.trim())).join('\n').trim();
-    return content ? [{ ...message, content }] : [];
+    if (message.copyOnly) return [{ content: `----------bước ${(step += 1)}----------`, copyOnly: false }, message];
+    return prose[i] ? [{ content: prose[i], copyOnly: false }] : [];
   });
 }
 
