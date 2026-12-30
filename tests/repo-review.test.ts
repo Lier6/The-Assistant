@@ -72,6 +72,11 @@ test('changes are found on new branches and in uncommitted files, without what w
     ws.one.write('new.txt', 'fresh\n');
     const change = (await readRepoChange(one!, new Set()))!;
     assert.match(change.diff, /\+two/);
+    if (process.getuid) {
+      // The same commit made by another account is not the task's work; uncommitted files still are.
+      const foreign = (await readRepoChange(one!, new Set(), process.getuid() + 1))!;
+      assert.doesNotMatch(foreign.diff, /\+two/);
+    }
     assert.match(change.diff, /\+fresh/);
     assert.ok(!/before the task|old-untracked|SECRET_VALUE/.test(change.diff));
     assert.deepEqual(change.hidden, ['.env']);

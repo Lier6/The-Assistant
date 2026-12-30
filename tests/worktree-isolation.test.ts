@@ -2263,6 +2263,16 @@ test('Worktrees made outside the bot are registered, kept out of the limit, prot
     // Nothing is old enough yet.
     assert.deepEqual((await manager.sweepWorktrees()).removed, []);
 
+    // A full limit never takes a finished external worktree: that would free no slot.
+    fakeNow += 2 * 3_600_000;
+    fs.writeFileSync(path.join(own.worktreePath, 'wip.txt'), 'wip\n', 'utf8');
+    await assert.rejects(
+      () => manager.prepareWorktree({ repoWorkdir: repoDir, projectId: proj.id, projectName: proj.name, taskId: 'full' }),
+      (err: unknown) => err instanceof WorktreeError && err.code === 'WORKTREE_QUOTA_EXCEEDED',
+    );
+    assert.ok([finished, byAgent].every((dir) => fs.existsSync(dir)));
+    fs.rmSync(path.join(own.worktreePath, 'wip.txt'));
+
     fakeNow += 73 * 3_600_000;
     store.claimNextQueuedTask(task.id);
     const swept = await manager.sweepWorktrees();

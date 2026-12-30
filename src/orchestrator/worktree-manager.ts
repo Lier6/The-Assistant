@@ -1618,7 +1618,8 @@ export class WorktreeManager {
     const candidates = this.store
       .listWorktrees({ status: 'active', limit: 200 })
       // The idle window also covers worktrees just prepared for a task that is not marked running yet.
-      .filter((rec) => this.isWorktreeIdle(rec))
+      // External worktrees do not count, so removing one frees nothing.
+      .filter((rec) => !rec.external && this.isWorktreeIdle(rec))
       .sort((a, b) => Date.parse(a.lastUsedAt) - Date.parse(b.lastUsedAt));
 
     for (const rec of candidates) {

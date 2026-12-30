@@ -110,8 +110,23 @@ export async function snapshotRepos(repos: readonly RepoRef[]): Promise<RepoSnap
   return settled.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []));
 }
 
-/** `skipBranches` are reviewed on their own: worktree branches and those of tasks running alongside. */
-export async function readRepoChange(before: RepoSnapshot, skipBranches: Pick<ReadonlySet<string>, 'has'>): Promise<RepoChange | null> {
+/** True when another account wrote the commit. Packed or missing objects tell nothing, so they are not. */
+function isForeignCommit(ref: RepoRef, sha: string, ownUid: number | undefined): boolean {
+  if (ownUid === undefined) return false;
+  const file = path.join(ref.gitDir ?? path.join(ref.repo, '.git'), 'objects', sha.slice(0, 2), sha.slice(2));
+  const stat = fs.statSync(file, { throwIfNoEntry: false });
+  return stat !== undefined && stat.uid !== ownUid;
+}
+
+/**
+ * `skipBranches` are reviewed on their own: worktree branches and those of tasks running alongside.
+ * Agents run as this process's account, so commits another account made meanwhile are not theirs.
+ */
+export async function readRepoChange(
+  before: RepoSnapshot,
+  skipBranches: Pick<ReadonlySet<string>, 'has'>,
+  ownUid: number | undefined = process.getuid?.(),
+): Promise<RepoChange | null> {
   const { repo } = before;
   const hidden = new Set<string>();
   const parts: string[] = [];
@@ -133,7 +148,7 @@ export async function readRepoChange(before: RepoSnapshot, skipBranches: Pick<Re
     const since = Math.floor(before.atMs / 1000);
     const commits = (await gitOk(before, [
       'rev-list', '--reverse', '--topo-order', '--no-merges', `--since=${since}`, '--ignore-missing', tip, '--not', ...seen,
-    ])).split('\n').filter(Boolean);
+    ])).split('\n').filter((sha) => sha && !isForeignCommit(before, sha, ownUid));
     seen.push(tip);
     if (commits.length === 0) continue;
     const parent = (await git(before, ['rev-parse', '--verify', '-q', `${commits[0]}^`])).stdout.trim() || EMPTY_TREE;
