@@ -58,6 +58,8 @@ export interface TaskProgressCardInput {
   tierLabel?: string;
   modelLabel?: string;
   modeLabel?: string;
+  /** Where the task writes: the isolated branch, or why there is none. */
+  worktreeLabel?: string;
 }
 
 export interface RunUsageItem {
@@ -95,6 +97,8 @@ export interface TaskProgressFinishedInput {
   tierLabel?: string;
   modelLabel?: string;
   modeLabel?: string;
+  /** Where the task writes: the isolated branch, or why there is none. */
+  worktreeLabel?: string;
   phaseTrace?: readonly string[];
   worktree?: WorktreeCardSummary;
   runUsage?: readonly RunUsageItem[];
@@ -1716,6 +1720,9 @@ export function buildTaskProgressCardPayload(input: TaskProgressCardInput): Disc
   if (input.modeLabel?.trim()) {
     fields.push({ name: 'Mode', value: truncate(input.modeLabel.trim(), 100), inline: true });
   }
+  if (input.worktreeLabel?.trim()) {
+    fields.push({ name: 'Worktree', value: truncate(input.worktreeLabel.trim(), 200), inline: true });
+  }
   if (input.runId) {
     fields.push({ name: 'Run ID', value: truncate(`\`${input.runId}\``, 100), inline: true });
   }
@@ -1906,6 +1913,10 @@ export function buildTaskProgressFinishedPayload(
   }
   if (input.modeLabel?.trim()) {
     fields.push({ name: 'Mode', value: truncate(input.modeLabel.trim(), 100), inline: true });
+  }
+  // The full worktree summary below already names the branch.
+  if (!input.worktree && input.worktreeLabel?.trim()) {
+    fields.push({ name: 'Worktree', value: truncate(input.worktreeLabel.trim(), 200), inline: true });
   }
   if (input.phaseTrace && input.phaseTrace.length > 0) {
     fields.push({

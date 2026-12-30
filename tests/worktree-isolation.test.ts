@@ -2071,3 +2071,118 @@ test('A worktree started from a side branch counts as merged once its work is in
     safeRm(base);
   }
 });
+
+test('Discord task card says which worktree a turbo task uses, or why there is none', async () => {
+  const base = makeTempDir('ta-wt-card-');
+  const workspaces = path.join(base, 'workspaces');
+  const store = new AssistantStore({ dbPath: ':memory:' });
+
+  try {
+    const repo = path.join(workspaces, 'app');
+    const plain = path.join(workspaces, 'plain');
+    initGitRepo(repo);
+    fs.mkdirSync(plain, { recursive: true });
+    const unborn = path.join(workspaces, 'unborn');
+    initGitRepo(unborn, { withCommit: false });
+    const many = path.join(workspaces, 'many');
+    fs.mkdirSync(path.join(many, 'a', '.git'), { recursive: true });
+    const workdirPolicy = loadWorkdirPolicy({ THE_ASSISTANT_WORKDIR: workspaces }, { requireDefaultWorkdir: true });
+    const worktreePolicy = loadWorktreePolicy(
+      { THE_ASSISTANT_WORKTREE_ROOT: path.join(workspaces, '.worktrees') },
+      workdirPolicy,
+    );
+    const worktreeManager = new WorktreeManager({ store, workdirPolicy, worktreePolicy });
+    const fakeWorker: WorkerAdapter = {
+      name: 'agy',
+      async execute(): Promise<WorkerExecutionResult> {
+        return {
+          adapter: 'agy',
+          exitCode: 0,
+          durationMs: 5,
+          handoff: {
+            schemaVersion: 1,
+            source: 'agy',
+            status: 'ok',
+            summary: 'ok',
+            reply: 'Done.',
+            touchedFiles: [],
+            commands: [],
+            actions: [],
+            verifyStatus: 'PASS',
+          },
+        };
+      },
+    };
+    const orchestrator = new TheAssistantOrchestrator({
+      store,
+      policyGate: new PolicyGate({ maxConsecutiveErrors: 2 }),
+      hitlNotifier: {
+        async sendHandoffCard() {
+          return { channelId: '500000000000000001', messageId: 'hitl_msg_card' };
+        },
+      },
+    });
+    const engine = new TaskExecutionEngine({
+      store,
+      orchestrator,
+      adapterRegistry: new AdapterRegistry({ adapters: { agy: fakeWorker } }),
+      workdirPolicy,
+      worktreeManager,
+      agyCliBin: 'agy',
+      skipBinaryExistsCheck: true,
+    });
+    type Card = { embeds: Array<{ title: string; fields: Array<{ name: string; value: string }> }> };
+    const cards: Card[] = [];
+    const queue = new SingleFlightTaskQueue({
+      store,
+      engine,
+      workdirPolicy,
+      worktreeManager,
+      turboRequiresWorktree: 'auto',
+      progressEditThrottleMs: 0,
+      notifier: {
+        async sendMessageToChannel(channelId) {
+          return { channelId, messageId: 'card_1' };
+        },
+        async editChannelMessage(_channelId, _messageId, payload) {
+          cards.push(payload as Card);
+          return true;
+        },
+      },
+    });
+
+    const run = async (workdir: string, mode: 'plan' | 'turbo', isolation?: 'none' | 'worktree') => {
+      cards.length = 0;
+      const task = queue.enqueueFromCommand({
+        prompt: 'Do it', workdir, mode, ...(isolation ? { isolation } : {}), source: 'discord', requestedBy: 'u1', channelId: '500000000000000001',
+      });
+      await queue.waitForIdle();
+      assert.equal(store.getTask(task.id)?.status, 'completed');
+      const field = (card: Card | undefined, name: string) => card?.embeds[0]?.fields.find((f) => f.name === name)?.value;
+      const live = cards.filter((c) => c.embeds[0]?.title.startsWith('[TASK RUNNING]')).map((c) => field(c, 'Worktree'));
+      const done = cards.find((c) => c.embeds[0]?.title.startsWith('[TASK COMPLETED]'));
+      return { live: live.at(-1), done: field(done, 'Worktree'), branch: field(done, 'Worktree Branch') };
+    };
+
+    queue.start();
+    try {
+      const isolated = await run(repo, 'turbo');
+      assert.match(isolated.live ?? '', /^✅ `[^`]+`/);
+      assert.equal(isolated.done, undefined);
+      assert.ok(isolated.branch);
+
+      const direct = await run(plain, 'turbo');
+      assert.equal(direct.live, '⚠️ Không, sửa trực tiếp `plain` (không phải repo git)');
+      assert.equal(direct.done, direct.live);
+
+      assert.equal((await run(repo, 'plan')).live, '➖ Không cần (chỉ đọc)');
+      assert.equal((await run(unborn, 'turbo', 'none')).live, '⚠️ Không, sửa trực tiếp `unborn` (repo chưa có commit)');
+      assert.match((await run(many, 'turbo', 'worktree')).live ?? '', /^⚠️ Thư mục có nhiều repo/);
+    } finally {
+      await queue.stop();
+    }
+  } finally {
+    store.close();
+    safeRm(base);
+  }
+});
