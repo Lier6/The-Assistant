@@ -3,12 +3,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import zlib from 'node:zlib';
 import {
   batchOutboundFiles,
+  buildZipArchive,
+  bundleOutboundPrintFiles,
   collectOutboundFiles,
   detectPrintFileFormat,
   stripFileMarkers,
   type OutboundDiscordAttachment,
+  type OutboundFileRef,
 } from '../src/discord/index.ts';
 import { SingleFlightTaskQueue } from '../src/orchestrator/index.ts';
 import { containsCredential } from '../src/policy/redact.ts';
@@ -244,4 +248,175 @@ test('sendMarkdownToChannel accepts files from both task workdir and effective w
 
   await queue.sendMarkdownToChannel('ch', `Đính kèm: ${mainDoc} và [[file:report.pdf]]`, [root, outside]);
   assert.deepEqual(sent, [['report.pdf', 'main.pdf']]);
+}));
+
+function readZipEntries(buf: Buffer): Array<{ name: string; method: number; data: Buffer }> {
+  const eocdOffset = buf.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+  assert.ok(eocdOffset >= 0, 'EOCD missing');
+  const count = buf.readUInt16LE(eocdOffset + 10);
+  let offset = buf.readUInt32LE(eocdOffset + 16);
+  const out: Array<{ name: string; method: number; data: Buffer }> = [];
+  for (let i = 0; i < count; i += 1) {
+    assert.equal(buf.readUInt32LE(offset), 0x02014b50);
+    const flags = buf.readUInt16LE(offset + 8);
+    assert.equal(flags & 0x0800, 0x0800, 'UTF-8 flag should be set');
+    const method = buf.readUInt16LE(offset + 10);
+    const crc = buf.readUInt32LE(offset + 16);
+    const compSize = buf.readUInt32LE(offset + 20);
+    const uncompSize = buf.readUInt32LE(offset + 24);
+    const nameLen = buf.readUInt16LE(offset + 28);
+    const extraLen = buf.readUInt16LE(offset + 30);
+    const commentLen = buf.readUInt16LE(offset + 32);
+    const localOffset = buf.readUInt32LE(offset + 42);
+    const name = buf.toString('utf8', offset + 46, offset + 46 + nameLen);
+    offset += 46 + nameLen + extraLen + commentLen;
+
+    assert.equal(buf.readUInt32LE(localOffset), 0x04034b50);
+    const localNameLen = buf.readUInt16LE(localOffset + 26);
+    const localExtraLen = buf.readUInt16LE(localOffset + 28);
+    const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+    const slice = buf.subarray(dataStart, dataStart + compSize);
+    const data = method === 8 ? zlib.inflateRawSync(slice) : Buffer.from(slice);
+    assert.equal(data.length, uncompSize);
+    assert.equal(zlib.crc32(data) >>> 0, crc);
+    out.push({ name, method, data });
+  }
+  return out;
+}
+
+test('buildZipArchive supports DEFLATE, STORE, UTF-8 names, and valid CRC-32', () => {
+  const repeated = Buffer.from('solid part\n'.repeat(200), 'utf8');
+  const rawBytes = Buffer.from([0x00, 0x01, 0x02, 0x03]);
+  const archive = buildZipArchive([
+    { name: 'mô_hình_chính.stl', data: repeated, compress: true },
+    { name: 'model.3mf', data: rawBytes, compress: false },
+    { name: 'empty.stl', data: Buffer.alloc(0) },
+  ]);
+  const entries = readZipEntries(archive);
+  assert.equal(entries.length, 3);
+  assert.equal(entries[0]!.name, 'mô_hình_chính.stl');
+  assert.equal(entries[0]!.method, 8);
+  assert.deepEqual(entries[0]!.data, repeated);
+  assert.equal(entries[1]!.name, 'model.3mf');
+  assert.equal(entries[1]!.method, 0);
+  assert.deepEqual(entries[1]!.data, rawBytes);
+  assert.equal(entries[2]!.name, 'empty.stl');
+  assert.equal(entries[2]!.method, 0);
+  assert.equal(entries[2]!.data.length, 0);
+});
+
+test('bundleOutboundPrintFiles bundles 2+ print files with smart naming and collision avoidance', () => withTmp(({ root, put }) => {
+  const makeRef = (filename: string, contentType: string, data: Buffer): OutboundFileRef => {
+    const filePath = put(root, filename, data);
+    return { filename, contentType, filePath, size: data.length };
+  };
+
+  // Single print file stays unbundled.
+  const single = makeRef('part.stl', 'model/stl', binaryStl(1));
+  const pdf = makeRef('report.pdf', 'application/pdf', Buffer.from('%PDF-1.4\n'));
+  const singleOut = bundleOutboundPrintFiles([single, pdf]);
+  assert.deepEqual(singleOut.map((f) => f.filename), ['part.stl', 'report.pdf']);
+  assert.equal(singleOut[0]!.data, undefined);
+
+  // Common prefix naming: stand_base.stl + stand_arm.stl + stand.3mf -> stand.zip
+  const base = makeRef('stand_base.stl', 'model/stl', binaryStl(2));
+  const arm = makeRef('stand_arm.stl', 'model/stl', binaryStl(3));
+  const mf = makeRef('stand.3mf', 'model/3mf', THREE_MF);
+  const bundled = bundleOutboundPrintFiles([pdf, base, arm, mf]);
+  assert.deepEqual(bundled.map((f) => f.filename), ['report.pdf', 'stand.zip']);
+  assert.equal(bundled[1]!.contentType, 'application/zip');
+  assert.deepEqual(bundled[1]!.bundledNames, ['stand_base.stl', 'stand_arm.stl', 'stand.3mf']);
+  const inner = readZipEntries(Buffer.from(bundled[1]!.data!));
+  assert.deepEqual(inner.map((e) => e.name), ['stand_base.stl', 'stand_arm.stl', 'stand.3mf']);
+  assert.equal(inner[2]!.method, 0, '.3mf should be stored without re-deflating');
+
+  // Collision avoidance when stand.zip already exists in non-print files.
+  const existingZip = makeRef('stand.zip', 'application/zip', THREE_MF);
+  const collided = bundleOutboundPrintFiles([existingZip, base, arm, mf]);
+  assert.deepEqual(collided.map((f) => f.filename), ['stand.zip', 'stand_2.zip']);
+
+  // Fallback naming when there is no common prefix >= 3 chars.
+  const a = makeRef('a.stl', 'model/stl', binaryStl(1));
+  const b = makeRef('b.3mf', 'model/3mf', THREE_MF);
+  const fallback = bundleOutboundPrintFiles([a, b]);
+  assert.deepEqual(fallback.map((f) => f.filename), ['3d-models.zip']);
+
+  // Supports .obj, .step, .stp, .gcode too.
+  const obj = makeRef('case_top.obj', 'model/obj', Buffer.from('v 0 0 0\n'));
+  const step = makeRef('case_bot.step', 'model/step', Buffer.from('ISO-10303-21;\n'));
+  const stp = makeRef('case_pin.stp', 'model/step', Buffer.from('ISO-10303-21;\n'));
+  const gcode = makeRef('case_test.gcode', 'text/x-gcode', Buffer.from('G28\n'));
+  const multiExt = bundleOutboundPrintFiles([obj, step, stp, gcode]);
+  assert.deepEqual(multiExt.map((f) => f.filename), ['case.zip']);
+  assert.deepEqual(multiExt[0]!.bundledNames, ['case_top.obj', 'case_bot.step', 'case_pin.stp', 'case_test.gcode']);
+
+  // Falls back to unbundled when maxRawBytes or maxZipBytes is exceeded.
+  assert.deepEqual(bundleOutboundPrintFiles([base, arm], { maxRawBytes: 10 }).map((f) => f.filename), ['stand_base.stl', 'stand_arm.stl']);
+  assert.deepEqual(bundleOutboundPrintFiles([base, arm], { maxZipBytes: 10 }).map((f) => f.filename), ['stand_base.stl', 'stand_arm.stl']);
+}));
+
+test('sendMarkdownToChannel bundles multiple print files into one zip while keeping single print file raw', () => withTmp(async ({ root, put }) => {
+  const image = put(root, 'preview.png', PNG);
+  const stl1 = put(root, 'bracket_left.stl', binaryStl(2));
+  const stl2 = put(root, 'bracket_right.stl', binaryStl(2));
+  const mf = put(root, 'bracket.3mf', THREE_MF);
+  const pdf = put(root, 'report.pdf', Buffer.from('%PDF-1.4\n'));
+
+  const send = async (text: string) => {
+    const sent: Array<{ text: string; files: OutboundDiscordAttachment[] }> = [];
+    const queue = Object.assign(Object.create(SingleFlightTaskQueue.prototype), {
+      onLog: () => {},
+      notifier: {
+        async sendMessageToChannel(channelId: string, payload: unknown, files?: readonly OutboundDiscordAttachment[]) {
+          sent.push({ text: String(payload), files: [...(files ?? [])] });
+          return { channelId, messageId: 'm' };
+        },
+      },
+    }) as { sendMarkdownToChannel(channelId: string, text: string, workdir: string): Promise<void> };
+    await queue.sendMarkdownToChannel('ch', text, root);
+    return sent;
+  };
+
+  const multi = await send(`Xong:\n${image}\n${stl1}\n${stl2}\n${mf}\n${pdf}`);
+  assert.deepEqual(multi.map((m) => m.files.map((f) => f.filename)), [['preview.png'], ['bracket.zip', 'report.pdf']]);
+  assert.match(multi[1]!.text, /bracket\.zip.*3 file:.*bracket_left\.stl.*bracket_right\.stl.*bracket\.3mf/);
+  const zipAtt = multi[1]!.files[0]!;
+  assert.equal(zipAtt.contentType, 'application/zip');
+  assert.deepEqual(
+    readZipEntries(Buffer.from(zipAtt.data)).map((e) => e.name),
+    ['bracket_left.stl', 'bracket_right.stl', 'bracket.3mf'],
+  );
+
+  const single = await send(`Chỉ 1 file:\n${stl1}`);
+  assert.deepEqual(single.map((m) => m.files.map((f) => f.filename)), [[], ['bracket_left.stl']]);
+}));
+
+test('a zip rejected as too large is resent as the original files', () => withTmp(async ({ root, put }) => {
+  const left = put(root, 'bracket_left.stl', binaryStl(2));
+  const right = put(root, 'bracket_right.stl', binaryStl(2));
+
+  const reply = async (reject: readonly string[]) => {
+    const sent: Array<{ text: string; files: string[] }> = [];
+    const queue = Object.assign(Object.create(SingleFlightTaskQueue.prototype), {
+      onLog: () => {},
+      notifier: {
+        async sendMessageToChannel(channelId: string, payload: unknown, files?: readonly OutboundDiscordAttachment[]) {
+          const names = (files ?? []).map((f) => f.filename);
+          if (names.some((n) => reject.includes(n))) throw new Error('Discord API send message failed (HTTP 413): too large');
+          sent.push({ text: String(payload), files: names });
+          return { channelId, messageId: 'm' };
+        },
+      },
+    }) as { sendMarkdownToChannel(channelId: string, text: string, workdir: string): Promise<void> };
+    await queue.sendMarkdownToChannel('ch', `Xong:\n${left}\n${right}`, root);
+    return sent.filter((m) => m.files.length > 0 || m.text.startsWith('⚠️'));
+  };
+
+  const resent = await reply(['bracket.zip']);
+  assert.deepEqual(resent.map((m) => m.files), [['bracket_left.stl', 'bracket_right.stl']]);
+
+  const partial = await reply(['bracket.zip', 'bracket_right.stl']);
+  assert.deepEqual(partial.map((m) => m.files), [['bracket_left.stl'], []]);
+  assert.match(partial[1]!.text, /bracket_right\.stl.*vượt giới hạn/);
+  assert.doesNotMatch(partial[1]!.text, /bracket\.zip|bracket_left/);
 }));

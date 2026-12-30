@@ -13,6 +13,7 @@ import type { CoreCliAdapter, CoreMemorySearchHit, CoreRadarItem } from '../adap
 import {
   cleanupAttachmentDir,
   batchOutboundFiles,
+  bundleOutboundPrintFiles,
   collectOutboundDiscordImages,
   collectOutboundFiles,
   MAX_DISCORD_FILE_BYTES,
@@ -2344,6 +2345,14 @@ export class SingleFlightTaskQueue {
    * Send files named in a reply as separate messages, and say which ones could not be sent.
    * Files too large for Discord go to Google Drive when it is configured.
    */
+  private static formatOutboundFileLabel(file: OutboundFileRef): string {
+    if (file.bundledNames && file.bundledNames.length > 0) {
+      const inner = file.bundledNames.map((n) => `\`${n}\``).join(', ');
+      return `\`${file.filename}\` (${file.bundledNames.length} file: ${inner})`;
+    }
+    return `\`${file.filename}\``;
+  }
+
   private async sendFilesToChannel(
     channelId: string,
     rawText: string,
@@ -2358,11 +2367,14 @@ export class SingleFlightTaskQueue {
       excludePaths,
       ...(this.driveRemote ? { maxBytes: MAX_DRIVE_FILE_BYTES } : {}),
     });
+    const preparedFiles = bundleOutboundPrintFiles(files, {
+      ...(this.driveRemote ? { maxZipBytes: MAX_DRIVE_FILE_BYTES } : {}),
+    });
     const problems = skipped.map((s) => `\`${s.filename}\` (${s.reason})`);
-    const tooLarge: OutboundFileRef[] = files.filter((f) => f.size > MAX_DISCORD_FILE_BYTES);
+    const tooLarge: OutboundFileRef[] = preparedFiles.filter((f) => f.size > MAX_DISCORD_FILE_BYTES);
     const upload = async (batch: readonly OutboundFileRef[]): Promise<void> => {
       try {
-        const names = batch.map((f) => `\`${f.filename}\``).join(', ');
+        const names = batch.map(SingleFlightTaskQueue.formatOutboundFileLabel).join(', ');
         await send(channelId, `📎 ${names}`.slice(0, 1900), batch.map(loadOutboundFile));
       } catch (err) {
         const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
@@ -2377,12 +2389,15 @@ export class SingleFlightTaskQueue {
           problems.push(`\`${file.filename}\` (Discord từ chối hoặc lỗi mạng)`);
         } else if (this.driveRemote) {
           tooLarge.push(file);
+        } else if (file.bundledFiles) {
+          // The originals carry no bundledFiles, so this cannot recurse again.
+          for (const originals of batchOutboundFiles(file.bundledFiles)) await upload(originals);
         } else {
           problems.push(`\`${file.filename}\` (${formatSizeMiB(file.size)}, vượt giới hạn của server Discord này)`);
         }
       }
     };
-    for (const batch of batchOutboundFiles(files.filter((f) => f.size <= MAX_DISCORD_FILE_BYTES))) await upload(batch);
+    for (const batch of batchOutboundFiles(preparedFiles.filter((f) => f.size <= MAX_DISCORD_FILE_BYTES))) await upload(batch);
     await this.reportUnsentFiles(channelId, problems);
     if (this.driveRemote && tooLarge.length > 0) {
       // Large uploads can take minutes; do not hold the task slot for them.
@@ -2401,10 +2416,18 @@ export class SingleFlightTaskQueue {
       `☁️ Quá lớn cho Discord, đang tải lên Google Drive: ${files.map((f) => `\`${f.filename}\` (${formatSizeMiB(f.size)})`).join(', ')}`.slice(0, 1900),
     );
     for (const file of files) {
+      let tempDir: string | undefined;
       try {
+        let uploadFile: Pick<OutboundFileRef, 'filePath' | 'filename'> = file;
+        if (file.data && !file.filePath) {
+          tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'the-assistant-drive-'));
+          const tempPath = path.join(tempDir, path.basename(file.filename) || 'bundle.zip');
+          fs.writeFileSync(tempPath, file.data, { mode: 0o600 });
+          uploadFile = { filePath: tempPath, filename: file.filename };
+        }
         const url = await uploadToDrive({
           remote,
-          file,
+          file: uploadFile,
           nowMs: this.nowFn(),
           ...(this.rcloneRunner ? { runner: this.rcloneRunner } : {}),
         });
@@ -2413,6 +2436,14 @@ export class SingleFlightTaskQueue {
         const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
         this.onLog('warn', 'drive_upload_failed', `Drive upload failed for ${file.filename}: ${safeMsg}`);
         problems.push(`\`${file.filename}\` (${err instanceof DriveUploadError ? err.reason : 'lỗi mạng'})`);
+      } finally {
+        if (tempDir) {
+          try {
+            fs.rmSync(tempDir, { recursive: true, force: true });
+          } catch {
+            // Best-effort temp cleanup.
+          }
+        }
       }
     }
     await this.reportUnsentFiles(channelId, problems);
