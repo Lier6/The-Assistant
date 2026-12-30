@@ -22,7 +22,7 @@ Node.js 24+ · 0 npm dependencies · Outbound-only Discord · MIT License · Com
 - **Built-in diff review & GitHub loop:** inspect changes on a signed diff review page with line comments, optional Merge/PR buttons, second-model read-only auto-review, and CI failure / PR comment follow-up cards.
 - **Remember what worked:** personal notes stay separate from per-project lessons, and new skill guides always wait for your approval.
 - **Per-project skills:** a task loads shared skills plus that project's own, which keeps prompts short ([details](#shared-and-per-project-skills)).
-- **Lightweight and private:** Node.js 24 with **0 npm packages**, outbound-only connection to Discord (no open ports unless you opt in to the GitHub webhook), your own `agy` / `claude` / `codex` accounts, and mobile-friendly rules in `config/SOUL.example.md` (command blocks split with `---------`, plus a 1-line Context & Quota Guard).
+- **Lightweight and private:** Node.js 24 with **0 npm packages**, outbound-only connection to Discord (no open ports unless you opt in to the GitHub webhook), your own `agy` / `claude` / `codex` accounts, and mobile-friendly rules in `config/SOUL.example.md` (each command in its own message, numbered `Bước 1/3`, plus a 1-line Context & Quota Guard).
 
 ---
 

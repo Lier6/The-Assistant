@@ -345,6 +345,22 @@ test('escaped SQL quotes, ssh stdin, pipe relays, group redirects and flag value
   ]) assert.equal(isDestructiveCommand(command), false, command);
 });
 
+test('a quoted command line passes its stdin on to the shell or SQL client it starts', () => {
+  for (const command of [
+    "ssh host 'bash -s' <<'EOF'\nterraform destroy\nEOF",
+    'echo "terraform destroy" | ssh host "sudo bash"',
+    'ssh -p 22 host "cd /srv && bash -s prod" <<< "terraform destroy"',
+    "ssh host 'psql -d app' <<EOF\nDROP TABLE t;\nEOF",
+    "su -c 'bash -s' deploy <<EOF\nterraform destroy\nEOF",
+    `bash -c 'psql app' <<< "DROP TABLE t"`,
+  ]) assert.equal(isDestructiveCommand(command), true, command);
+  for (const command of [
+    "ssh host 'bash -s' <<EOF\nuptime\nEOF",
+    "ssh host 'cat > notes.txt' <<EOF\nterraform destroy\nEOF",
+    `ssh host 'psql -d app' <<< "select 1"`,
+  ]) assert.equal(isDestructiveCommand(command), false, command);
+});
+
 test('isTargetEnvVar picks the variables that change what a command acts on', () => {
   for (const name of ['KUBECONFIG', 'TF_VAR_region', 'AWS_PROFILE', 'PGHOST', 'DATABASE_URL', 'npm_config_registry', 'NPM_CONFIG_USERCONFIG', 'BASH_ENV']) {
     assert.equal(isTargetEnvVar(name), true, name);

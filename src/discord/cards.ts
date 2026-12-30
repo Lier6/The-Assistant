@@ -509,7 +509,32 @@ export function splitDiscordReply(rawText: string, maxLen = 1900): DiscordReplyM
     i = end;
   }
   flushProse();
-  return messages;
+  return numberSteps(messages);
+}
+
+const BARE_SEPARATOR_RE = /^-{5,}$/;
+const STEP_LABEL_RE = /(?:bước|step)\s*\d/i;
+
+/**
+ * Agents mark a sequence of commands with a bare dashed line, which does not say how many there are or
+ * where the first one is. Commands without that line are alternatives or examples and stay as written.
+ */
+function numberSteps(messages: DiscordReplyMessage[]): DiscordReplyMessage[] {
+  const commands = messages.flatMap((m, i) => (m.copyOnly ? [i] : []));
+  if (commands.length < 2) return messages;
+  const between = messages.slice(commands[0], commands.at(-1)).filter((m) => !m.copyOnly).flatMap((m) => m.content.split('\n'));
+  if (!between.some((line) => BARE_SEPARATOR_RE.test(line.trim()))) return messages;
+  if (messages.some((m) => !m.copyOnly && STEP_LABEL_RE.test(m.content))) return messages;
+  let step = 0;
+  return messages.flatMap((message, i) => {
+    if (message.copyOnly) {
+      step += 1;
+      return [{ content: `**Bước ${step}/${commands.length}**`, copyOnly: false }, message];
+    }
+    if (i < commands[0]! || i > commands.at(-1)!) return [message];
+    const content = message.content.split('\n').filter((line) => !BARE_SEPARATOR_RE.test(line.trim())).join('\n').trim();
+    return content ? [{ ...message, content }] : [];
+  });
 }
 
 export function buildHitlCustomId(action: HitlButtonAction, hitlId: string): string {

@@ -32,3 +32,15 @@ test('oversized commands stay fenced and secrets stay redacted', () => {
   const [secret] = splitDiscordReply('```bash\nexport T=ghp_123456789012345678901234567890123456\n```');
   assert.doesNotMatch(secret!.content, /ghp_1234/);
 });
+
+test('commands parted by a bare dashed line are numbered, the first one too', () => {
+  const block = (command: string) => `\`\`\`bash\n${command}\n\`\`\``;
+  const texts = (raw: string) => splitDiscordReply(raw).map((m) => m.content);
+  assert.deepEqual(texts(`SSH vào trước:\n${block('one')}\n---------\n${block('two')}\n---------\nRồi public:\n${block('three')}\nXong.`), [
+    'SSH vào trước:', '**Bước 1/3**', 'one', '**Bước 2/3**', 'two', 'Rồi public:', '**Bước 3/3**', 'three', 'Xong.',
+  ]);
+  // Already labelled, alternatives, a single command: as written.
+  assert.deepEqual(texts(`**Bước 1:** a\n${block('one')}\n---------\n${block('two')}`), ['**Bước 1:** a', 'one', '---------', 'two']);
+  assert.deepEqual(texts(`Linux:\n${block('one')}\nWindows:\n${block('two')}`), ['Linux:', 'one', 'Windows:', 'two']);
+  assert.deepEqual(texts(`A\n---------\n${block('one')}`), ['A\n---------', 'one']);
+});
