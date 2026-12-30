@@ -22,6 +22,18 @@ import type { AssistantStore, WorktreeRecord } from '../store/sqlite-store.ts';
 /** A worktree must be unused this long before a full quota may reclaim it. */
 const RECLAIM_MIN_IDLE_MS = 3_600_000;
 
+/** Directory names createOrReuseWorktree gives: <scope>-<id>-<4 hex digits>. */
+const BOT_WORKTREE_DIR = /^(?:t|task|agy|claude|codex)-.+-[0-9a-f]{4}$/;
+
+export interface WorktreeSurvey {
+  /** Counts toward the quota. */
+  managedCount: number;
+  /** Bot-made worktrees on disk without an active DB record; included in managedCount. */
+  lostPaths: string[];
+  /** Worktrees under the same root that the bot did not make; not in managedCount. */
+  externalCount: number;
+}
+
 export interface ValidatedGitRepo {
   repoWorkdir: string;
   repoTopLevel: string;
@@ -161,6 +173,14 @@ function sleepMs(ms: number): Promise<void> {
 function normalizePathKey(p: string): string {
   const resolved = path.resolve(p);
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function realPathKey(p: string): string {
+  try {
+    return normalizePathKey(fs.realpathSync(p));
+  } catch {
+    return normalizePathKey(p);
+  }
 }
 
 function isInsideAnyAllowedRoot(realPath: string, workdirPolicy: WorkdirPolicy): boolean {
@@ -431,58 +451,41 @@ export class WorktreeManager {
     };
   }
 
-  private async countLiveManagedWorktrees(
-    worktreeRootReal: string,
-    repoTopLevel?: string,
-  ): Promise<number> {
-    const seen = new Set<string>();
-
-    // Scan 2 levels deep (<root>/<projectSlug>/<wtKey>) for orphan worktree directories.
-    try {
-      const projectEntries = fs.readdirSync(worktreeRootReal, { withFileTypes: true });
-      for (const projEntry of projectEntries) {
-        if (!projEntry.isDirectory() && !projEntry.isSymbolicLink()) continue;
-        const projPath = path.join(worktreeRootReal, projEntry.name);
-        let wtEntries: fs.Dirent[];
-        try {
-          wtEntries = fs.readdirSync(projPath, { withFileTypes: true });
-        } catch {
-          continue;
-        }
-        for (const wtEntry of wtEntries) {
-          if (!wtEntry.isDirectory() && !wtEntry.isSymbolicLink()) continue;
-          const wtPath = path.join(projPath, wtEntry.name);
-          const dotGit = path.join(wtPath, '.git');
-          if (fs.existsSync(dotGit)) {
-            seen.add(normalizePathKey(wtPath));
-          }
-        }
+  /**
+   * What the quota counts: active DB records plus bot-made directories that lost their record.
+   * Worktrees made by hand or by other tools under the same root are only reported, because
+   * the bot cannot list, reclaim or remove them.
+   */
+  surveyWorktrees(): WorktreeSurvey {
+    const active = new Set(
+      this.store.listWorktrees({ status: 'active', limit: 1000 }).map((rec) => realPathKey(rec.worktreePath)),
+    );
+    const lostPaths: string[] = [];
+    let externalCount = 0;
+    const root = this.policy.worktreeRoot;
+    const subdirs = (dir: string): string[] => {
+      try {
+        return fs.readdirSync(dir, { withFileTypes: true })
+          .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
+          .map((entry) => path.join(dir, entry.name));
+      } catch {
+        return []; // Not created yet or unreadable; the DB count still applies.
       }
-    } catch {
-      // Root directory was just created or unreadable; DB count still applies.
-    }
+    };
+    const isWorktree = (dir: string): boolean => fs.existsSync(path.join(dir, '.git'));
 
-    if (repoTopLevel) {
-      const listRes = await this.runGit(['-C', repoTopLevel, 'worktree', 'list', '--porcelain']);
-      if (listRes.exitCode === 0) {
-        for (const line of listRes.stdout.split(/\r?\n/)) {
-          if (!line.startsWith('worktree ')) continue;
-          const wtPath = line.slice('worktree '.length).trim();
-          if (!wtPath) continue;
-          try {
-            const realWt = fs.realpathSync(path.resolve(wtPath));
-            if (isPathInsideRoot(realWt, worktreeRootReal)) {
-              seen.add(normalizePathKey(realWt));
-            }
-          } catch {
-            // Skip vanished path.
-          }
-        }
+    for (const projectDir of root ? subdirs(root) : []) {
+      if (isWorktree(projectDir)) {
+        externalCount++;
+        continue;
+      }
+      for (const dir of subdirs(projectDir)) {
+        if (!isWorktree(dir) || active.has(realPathKey(dir))) continue;
+        if (BOT_WORKTREE_DIR.test(path.basename(dir))) lostPaths.push(dir);
+        else externalCount++;
       }
     }
-
-    const dbActive = this.store.countActiveWorktrees();
-    return Math.max(dbActive, seen.size);
+    return { managedCount: this.store.countActiveWorktrees() + lostPaths.length, lostPaths, externalCount };
   }
 
   private async verifyReusedWorktree(
@@ -633,10 +636,10 @@ export class WorktreeManager {
       }
     }
 
-    // 2. Hard quota check against both DB and live worktrees under worktreeRoot.
-    let activeCount = await this.countLiveManagedWorktrees(worktreeRootReal, repo.repoTopLevel);
+    // 2. Hard quota check on the worktrees this bot made, whether or not the DB still knows them.
+    let activeCount = this.surveyWorktrees().managedCount;
     if (activeCount >= this.policy.maxActiveWorktrees && !input.dryRun) {
-      activeCount = await this.reclaimFinishedWorktrees(worktreeRootReal, repo.repoTopLevel, activeCount);
+      activeCount = await this.reclaimFinishedWorktrees(activeCount);
     }
     if (activeCount >= this.policy.maxActiveWorktrees) {
       throw new WorktreeError(
@@ -1520,11 +1523,7 @@ export class WorktreeManager {
    * Only touches worktrees with nothing to lose: idle, no uncommitted, untracked or ignored
    * files, and every commit already in the base branch. Never forces a removal.
    */
-  private async reclaimFinishedWorktrees(
-    worktreeRootReal: string,
-    repoTopLevel: string,
-    initialCount: number,
-  ): Promise<number> {
+  private async reclaimFinishedWorktrees(initialCount: number): Promise<number> {
     let activeCount = initialCount;
     const candidates = this.store
       .listWorktrees({ status: 'active', limit: 200 })
@@ -1548,7 +1547,7 @@ export class WorktreeManager {
         }
         continue;
       }
-      activeCount = await this.countLiveManagedWorktrees(worktreeRootReal, repoTopLevel);
+      activeCount = this.surveyWorktrees().managedCount;
     }
     return activeCount;
   }

@@ -3224,7 +3224,7 @@ export class SingleFlightTaskQueue {
         extras.push(`Harnesses: ${enabledHarnesses.map((h) => `\`${h}\``).join(', ')}`);
       }
       if (this.worktreeManager) {
-        const activeWt = this.store.countActiveWorktrees();
+        const activeWt = this.worktreeManager.surveyWorktrees().managedCount;
         extras.push(`Worktrees: ${activeWt}/${this.worktreeManager.policy.maxActiveWorktrees} active`);
       }
       extras.push(...sessionLines);
@@ -6309,7 +6309,10 @@ export class SingleFlightTaskQueue {
   private async buildWorktreeList(note?: string): Promise<DiscordMessagePayload> {
     const manager = this.worktreeManager!;
     const entries = await manager.listStatuses();
+    const { lostPaths, externalCount } = manager.surveyWorktrees();
     return buildWorktreeListPayload({
+      lostPaths,
+      externalCount,
       items: entries.map((entry) => this.toWorktreePanelItem(entry)),
       max: manager.policy.maxActiveWorktrees,
       ...(note ? { note } : {}),
