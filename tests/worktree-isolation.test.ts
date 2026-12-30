@@ -278,7 +278,7 @@ test('WorktreeManager creates worktree, reuses per thread, handles monorepo subd
     const listed = buildWorktreeListPayload({ items: [], max: 2, ...survey }).content ?? '';
     assert.match(listed, /\(1\/2\)/);
     assert.ok(listed.includes(orphanDir));
-    assert.match(listed, /3 worktree tạo ngoài bot/);
+    assert.match(listed, /3 worktree bot không quản lý được/);
 
     // Quota=2 is now full (1 DB active + 1 orphan dir on disk).
     await assert.rejects(
@@ -2181,6 +2181,108 @@ test('Discord task card says which worktree a turbo task uses, or why there is n
     } finally {
       await queue.stop();
     }
+  } finally {
+    store.close();
+    safeRm(base);
+  }
+});
+
+test('Worktrees made outside the bot are registered, kept out of the limit, protected, and removed once finished', async () => {
+  const base = makeTempDir('ta-wt-adopt-');
+  const workspaces = path.join(base, 'workspaces');
+  const wtRoot = path.join(workspaces, '.worktrees');
+  const repoDir = path.join(workspaces, 'repo');
+  const store = new AssistantStore({ dbPath: ':memory:' });
+  let fakeNow = Date.now();
+
+  try {
+    initGitRepo(repoDir);
+    fs.writeFileSync(path.join(repoDir, '.gitignore'), '*.sqlite\n.env\n', 'utf8');
+    runGitSync(['add', '.gitignore'], repoDir);
+    runGitSync(['commit', '-m', 'chore: ignore'], repoDir);
+    const proj = store.upsertProject({ name: 'Repo', discordChannelId: '100000000000000001', workdir: repoDir });
+    const task = store.enqueueTask({ prompt: 'Many repos', workdir: workspaces, source: 'test', requestedBy: 'u1' });
+    const workdirPolicy = loadWorkdirPolicy({ THE_ASSISTANT_WORKDIR: workspaces }, { requireDefaultWorkdir: true });
+    const worktreePolicy = loadWorktreePolicy(
+      { THE_ASSISTANT_WORKTREE_ROOT: wtRoot, THE_ASSISTANT_WORKTREE_MAX_ACTIVE: '1', THE_ASSISTANT_WORKTREE_TTL_HOURS: '72' },
+      workdirPolicy,
+    );
+    const manager = new WorktreeManager({ store, workdirPolicy, worktreePolicy, nowFn: () => fakeNow });
+    const add = (branch: string, ...dir: string[]): string => {
+      const target = path.join(wtRoot, ...dir);
+      runGitSync(['worktree', 'add', '-b', branch, target], repoDir);
+      return target;
+    };
+    const commit = (dir: string, file: string): void => {
+      fs.writeFileSync(path.join(dir, file), 'x\n', 'utf8');
+      runGitSync(['add', file], dir);
+      runGitSync(['commit', '-m', `feat: ${file}`], dir);
+    };
+
+    const finished = add('fix/finished', 'topic', 'repo');
+    commit(finished, 'done.txt');
+    runGitSync(['merge', '--ff-only', 'fix/finished'], repoDir);
+    fs.mkdirSync(path.join(finished, 'data', 'memory'), { recursive: true });
+    fs.writeFileSync(path.join(finished, 'data', 'memory', 'index.sqlite'), 'rebuildable', 'utf8');
+    const unmerged = add('fix/unmerged', 'unmerged');
+    commit(unmerged, 'wip.txt');
+    const dirty = add('fix/dirty', 'dirty');
+    fs.writeFileSync(path.join(dirty, 'README.md'), 'edit\n', 'utf8');
+    const secret = add('fix/secret', 'secret');
+    fs.writeFileSync(path.join(secret, '.env'), 'KEEP=1\n', 'utf8');
+    const byAgent = add('ca/repo-task', `repo-${task.id}`);
+    // Not manageable: no branch to keep the commits.
+    runGitSync(['worktree', 'add', '--detach', path.join(wtRoot, 'detached')], repoDir);
+    // Registered in git but invisible to this process, like another service's private /tmp.
+    const elsewhere = path.join(base, 'elsewhere');
+    runGitSync(['worktree', 'add', '-b', 'fix/elsewhere', elsewhere], repoDir);
+    fs.renameSync(elsewhere, `${elsewhere}-hidden`);
+
+    await manager.adoptWorktrees();
+    await manager.adoptWorktrees(); // Refreshes, never duplicates.
+    const record = (dir: string) => store.getWorktreeByPath(fs.realpathSync(dir))!;
+    const records = [finished, unmerged, dirty, secret, byAgent].map(record);
+    assert.equal(store.listWorktrees({ status: 'active' }).length, 5);
+    assert.ok(records.every((rec) => rec.external && rec.projectId === proj.id && rec.threadId === null));
+    assert.equal(record(byAgent).taskQueueId, task.id);
+    assert.deepEqual(manager.surveyWorktrees(), { managedCount: 0, lostPaths: [], externalCount: 1 });
+    const states = Object.fromEntries((await manager.listStatuses()).map((e) => [e.record.branchName, e.state]));
+    assert.deepEqual(states, {
+      'fix/finished': 'done', 'fix/unmerged': 'unmerged', 'fix/dirty': 'dirty', 'fix/secret': 'done', 'ca/repo-task': 'done',
+    });
+
+    // Five external worktrees leave the only slot free, and a lost record comes back as the bot's own.
+    const own = await manager.prepareWorktree({ repoWorkdir: repoDir, projectId: proj.id, projectName: proj.name, taskId: 'own' });
+    store.updateWorktree(own.worktreeId, { status: 'orphaned' });
+    await manager.adoptWorktrees();
+    const restored = store.getWorktree(own.worktreeId);
+    assert.equal(restored?.status, 'active');
+    assert.equal(restored?.external, false);
+    assert.equal(manager.surveyWorktrees().managedCount, 1);
+
+    // Nothing is old enough yet.
+    assert.deepEqual((await manager.sweepWorktrees()).removed, []);
+
+    fakeNow += 73 * 3_600_000;
+    store.claimNextQueuedTask(task.id);
+    const swept = await manager.sweepWorktrees();
+    assert.deepEqual(swept.removed.map((r) => r.branch).sort(), ['fix/finished', own.branch].sort());
+    assert.deepEqual(swept.skippedInUse.map((s) => s.branch), ['ca/repo-task']);
+    assert.ok([unmerged, dirty, secret, byAgent].every((dir) => fs.existsSync(dir)));
+    assert.equal(fs.readFileSync(path.join(secret, '.env'), 'utf8'), 'KEEP=1\n');
+    assert.match(runGitSync(['worktree', 'list'], repoDir), /fix\/elsewhere/);
+
+    // A directory someone deleted leaves the list.
+    fs.rmSync(dirty, { recursive: true });
+    await manager.adoptWorktrees();
+    assert.equal(store.listWorktrees({ status: 'active' }).some((rec) => rec.branchName === 'fix/dirty'), false);
+
+    const card = buildWorktreeListPayload({
+      items: [{ id: 'wt_1', projectName: 'Repo', threadId: null, branch: 'fix/x', state: 'done', changedFiles: 0, unmergedCommits: 0, external: true }],
+      max: 20,
+    }).content ?? '';
+    assert.match(card, /\(0\/20\)/);
+    assert.match(card, /tạo ngoài/);
   } finally {
     store.close();
     safeRm(base);

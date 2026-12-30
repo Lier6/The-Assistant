@@ -30,7 +30,7 @@ export interface WorktreeSurvey {
   managedCount: number;
   /** Bot-made worktrees on disk without an active DB record; included in managedCount. */
   lostPaths: string[];
-  /** Worktrees under the same root that the bot did not make; not in managedCount. */
+  /** Worktrees that could not be registered (not a linked worktree, detached, unreadable); not in managedCount. */
   externalCount: number;
 }
 
@@ -90,6 +90,8 @@ export interface WorktreeCleanupOptions {
   ttlHours?: number;
   force?: boolean;
   deleteBranch?: boolean;
+  /** Default true. False leaves git's list alone: prune also forgets worktrees this process cannot see. */
+  prune?: boolean;
 }
 
 export type WorktreeState = 'running' | 'dirty' | 'unmerged' | 'done' | 'error';
@@ -313,6 +315,12 @@ export class WorktreeManager {
     const finalArgs = process.platform === 'win32'
       ? ['-c', 'core.longpaths=true', ...args]
       : [...args];
+    // Worktrees made by another account of this machine: git refuses them unless named. Only for
+    // paths under the worktree root; validateRepo still checks that their repository is allowed.
+    const target = args[0] === '-C' ? args[1] : undefined;
+    if (target && this.policy.worktreeRoot && isPathInsideRoot(realPathKey(target), realPathKey(this.policy.worktreeRoot))) {
+      finalArgs.unshift('-c', `safe.directory=${target}`);
+    }
     return new Promise((resolve) => {
       execFile(
         this.gitBin,
@@ -453,15 +461,28 @@ export class WorktreeManager {
 
   /**
    * What the quota counts: active DB records plus bot-made directories that lost their record.
-   * Worktrees made by hand or by other tools under the same root are only reported, because
-   * the bot cannot list, reclaim or remove them.
+   * Worktrees made by hand or by other tools never count, so they cannot block a task.
    */
   surveyWorktrees(): WorktreeSurvey {
     const active = new Set(
       this.store.listWorktrees({ status: 'active', limit: 1000 }).map((rec) => realPathKey(rec.worktreePath)),
     );
-    const lostPaths: string[] = [];
-    let externalCount = 0;
+    const unknown = this.scanWorktreeDirs().filter((dir) => !active.has(realPathKey(dir)));
+    const lostPaths = unknown.filter((dir) => this.isBotMadeDir(dir));
+    return {
+      managedCount: this.store.countActiveWorktrees() + lostPaths.length,
+      lostPaths,
+      externalCount: unknown.length - lostPaths.length,
+    };
+  }
+
+  private isBotMadeDir(dir: string): boolean {
+    return BOT_WORKTREE_DIR.test(path.basename(dir));
+  }
+
+  /** Every git checkout one or two levels below the worktree root. */
+  private scanWorktreeDirs(): string[] {
+    const found: string[] = [];
     const root = this.policy.worktreeRoot;
     const subdirs = (dir: string): string[] => {
       try {
@@ -474,18 +495,82 @@ export class WorktreeManager {
     };
     const isWorktree = (dir: string): boolean => fs.existsSync(path.join(dir, '.git'));
 
-    for (const projectDir of root ? subdirs(root) : []) {
-      if (isWorktree(projectDir)) {
-        externalCount++;
-        continue;
-      }
-      for (const dir of subdirs(projectDir)) {
-        if (!isWorktree(dir) || active.has(realPathKey(dir))) continue;
-        if (BOT_WORKTREE_DIR.test(path.basename(dir))) lostPaths.push(dir);
-        else externalCount++;
-      }
+    for (const dir of root ? subdirs(root) : []) {
+      if (isWorktree(dir)) found.push(dir);
+      else found.push(...subdirs(dir).filter(isWorktree));
     }
-    return { managedCount: this.store.countActiveWorktrees() + lostPaths.length, lostPaths, externalCount };
+    return found;
+  }
+
+  /**
+   * Registers every worktree under the root, whoever made it, so the bot can list, protect and
+   * remove it like its own. Shares the creation queue: a scan must not see a half-made worktree.
+   */
+  adoptWorktrees(): Promise<void> {
+    const next = this.prepareChain.then(async () => {
+      for (const rec of this.store.listWorktrees({ status: 'active', limit: 1000 })) {
+        if (rec.external && !fs.existsSync(rec.worktreePath)) this.store.updateWorktree(rec.id, { status: 'orphaned' });
+      }
+      const known = new Map(
+        this.store.listWorktrees({ status: 'active', limit: 1000 }).map((rec) => [realPathKey(rec.worktreePath), rec]),
+      );
+      for (const dir of this.scanWorktreeDirs()) {
+        const record = known.get(realPathKey(dir));
+        if (record && !record.external) continue;
+        try {
+          const adopted = await this.adoptWorktree(dir);
+          if (adopted && !record) {
+            this.onLog('info', 'worktree_adopted', `Registered worktree ${adopted.id} (branch=${adopted.branchName}, path=${redactSecrets(adopted.worktreePath)}).`);
+          }
+        } catch (err) {
+          this.onLog('warn', 'worktree_adopt_failed', redactSecrets(`${dir}: ${err instanceof Error ? err.message : String(err)}`));
+        }
+      }
+    });
+    this.prepareChain = next.catch(() => {});
+    return next;
+  }
+
+  /** Returns null for what the bot cannot manage safely: a full clone, a detached HEAD, or no main branch. */
+  private async adoptWorktree(dir: string): Promise<WorktreeRecord | null> {
+    const repo = await this.validateRepo(dir);
+    if (!repo.baseRef || normalizePathKey(repo.repoTopLevel) !== realPathKey(dir)) return null;
+    const gitDirRes = await this.runGit(['-C', repo.repoTopLevel, 'rev-parse', '--absolute-git-dir']);
+    if (gitDirRes.exitCode !== 0) return null;
+    const gitDir = fs.realpathSync(gitDirRes.stdout.trim());
+    if (gitDir === repo.gitCommonDir) return null;
+
+    let baseSha = '';
+    for (const base of ['refs/heads/main', 'refs/heads/master']) {
+      const res = await this.runGit(['-C', repo.repoTopLevel, 'merge-base', 'HEAD', base]);
+      if (res.exitCode === 0) baseSha = res.stdout.trim();
+      if (baseSha) break;
+    }
+    if (!baseSha) return null;
+
+    const repoWorkdir = path.basename(repo.gitCommonDir) === '.git' ? path.dirname(repo.gitCommonDir) : repo.gitCommonDir;
+    const project = this.store.listProjects(200).find((proj) => realPathKey(proj.workdir) === normalizePathKey(repoWorkdir));
+    // The name an agent is told to use when its workdir holds several repositories.
+    const taskId = /-(task_[0-9a-f]+)$/.exec(path.basename(dir))?.[1];
+    // Commits and checkouts move these; uncommitted work protects the worktree by itself.
+    const lastUsedMs = Math.max(...[path.join(repo.repoTopLevel, '.git'), path.join(gitDir, 'HEAD'), path.join(gitDir, 'logs', 'HEAD')]
+      .map((file) => fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0));
+    return this.store.adoptWorktree({
+      projectId: project?.id ?? null,
+      taskQueueId: taskId && this.store.getTask(taskId) ? taskId : null,
+      repoWorkdir,
+      worktreePath: repo.repoTopLevel,
+      branchName: repo.baseRef,
+      baseSha,
+      external: !this.isBotMadeDir(dir),
+      lastUsedAt: new Date(lastUsedMs).toISOString(),
+    });
+  }
+
+  /** Periodic upkeep: register new worktrees, then remove finished ones unused for the TTL. */
+  async sweepWorktrees(): Promise<WorktreeCleanupResult> {
+    await this.adoptWorktrees();
+    return this.cleanupWorktrees({ force: false, prune: false });
   }
 
   private async verifyReusedWorktree(
@@ -993,7 +1078,9 @@ export class WorktreeManager {
       }
     }
     const segments = clean.split('/').filter(Boolean);
-    if (segments.includes('node_modules')) return true;
+    // Rebuilt on demand: installed packages, Python bytecode, and the Core's index of its Markdown memory.
+    if (segments.includes('node_modules') || segments.at(-1) === '__pycache__') return true;
+    if (/^data\/memory\/index\.sqlite(?:-shm|-wal)?$/.test(clean)) return true;
     if (segments.some((segment) => segment.startsWith('.env'))) return false;
     const configured = this.disposableIgnoredPaths.some((entry) => (entry.includes('/')
       ? clean === entry || clean.startsWith(`${entry}/`)
@@ -1482,7 +1569,10 @@ export class WorktreeManager {
       }
     }
 
-    await this.runGit(['-C', record.repoWorkdir, 'worktree', 'prune']);
+    // Drop only this entry: `prune` would also forget worktrees this process cannot see (private /tmp, /home).
+    if (!existsOnDisk) {
+      await this.runGit(['-C', record.repoWorkdir, 'worktree', 'remove', '--force', '--', resolvedRecordPath]);
+    }
 
     // Approved safety default: keep local branch on forced removal of dirty/unmerged worktree
     // unless deleteBranch=true is explicitly requested.
@@ -1668,7 +1758,7 @@ export class WorktreeManager {
       }
     }
 
-    for (const repo of reposToPrune) {
+    for (const repo of opts.prune === false ? [] : reposToPrune) {
       const pruneRes = await this.runGit(['-C', repo, 'worktree', 'prune']);
       if (pruneRes.exitCode === 0) {
         result.prunedRepos.push(repo);

@@ -3759,6 +3759,7 @@ export class SingleFlightTaskQueue {
         }
 
         if (action === 'cleanup') {
+          await this.worktreeManager.adoptWorktrees();
           const res = await this.worktreeManager.cleanupWorktrees({ force: false });
           const lines = [
             `**Worktree Cleanup**`,
@@ -6329,12 +6330,14 @@ export class SingleFlightTaskQueue {
       changedFiles: entry.changedFiles,
       unmergedCommits: entry.unmergedCommits,
       ...(entry.hasIgnoredFiles ? { hasIgnoredFiles: true } : {}),
+      ...(record.external ? { external: true } : {}),
       ...(preview ? { taskPreview: redactSecrets(preview) } : {}),
     };
   }
 
   private async buildWorktreeList(note?: string): Promise<DiscordMessagePayload> {
     const manager = this.worktreeManager!;
+    await manager.adoptWorktrees();
     const entries = await manager.listStatuses();
     const { lostPaths, externalCount } = manager.surveyWorktrees();
     return buildWorktreeListPayload({

@@ -53,6 +53,8 @@ import { PreExecGate, setActivePreExecGate } from '../policy/preexec-gate.ts';
 import { GenericCliAdapter } from '../adapters/generic-cli-adapter.ts';
 import { WorktreeManager } from './worktree-manager.ts';
 
+const WORKTREE_SWEEP_INTERVAL_MS = 3_600_000;
+
 export interface AutoLearningOptions {
   enabled?: boolean;
   minNewLessons?: number;
@@ -486,6 +488,8 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
 
   let stopPromise: Promise<void> | null = null;
   let maintenanceTimer: ReturnType<typeof setInterval> | null = null;
+  let worktreeTimer: ReturnType<typeof setInterval> | null = null;
+  let worktreeSweep: Promise<void> | null = null;
 
   return {
     store,
@@ -535,6 +539,17 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
         }, features.memoryMaintenanceHours * 3_600_000);
         maintenanceTimer.unref();
       }
+      if (worktreeManager?.hasWorktreeRoot) {
+        worktreeTimer = setInterval(() => {
+          worktreeSweep ??= worktreeManager.sweepWorktrees()
+            .then((res) => {
+              if (res.errors.length > 0) emitLog('warn', 'worktree_sweep_errors', redactSecrets(JSON.stringify(res.errors)).slice(0, 1000));
+            })
+            .catch((err) => emitLog('warn', 'worktree_sweep_failed', redactSecrets(String(err))))
+            .finally(() => { worktreeSweep = null; });
+        }, WORKTREE_SWEEP_INTERVAL_MS);
+        worktreeTimer.unref();
+      }
       if (preExecGate) {
         // No task may start before the gate is listening: that would run it unguarded.
         void preExecGate.start().then(
@@ -563,6 +578,8 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
           await fleetMonitor?.stop();
           await fleetServer?.stop();
           if (maintenanceTimer) clearInterval(maintenanceTimer);
+          if (worktreeTimer) clearInterval(worktreeTimer);
+          await worktreeSweep; // it still writes to the store
           await reviewServer?.stop();
           await preExecGate?.stop();
           await taskQueue.stop();

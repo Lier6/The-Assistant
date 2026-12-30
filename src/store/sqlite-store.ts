@@ -264,6 +264,8 @@ export interface WorktreeRecord {
   harness: string | null;
   /** GitHub pull request opened from this branch, once known. */
   prNumber: number | null;
+  /** Made by a person or another tool, then registered; does not count toward the limit. */
+  external: boolean;
   createdAt: string;
   lastUsedAt: string;
   cleanedAt: string | null;
@@ -673,6 +675,7 @@ interface WorktreeRow {
   last_diff_stat: string | null;
   harness?: string | null;
   pr_number?: number | null;
+  external?: number | null;
   created_at: string;
   last_used_at: string;
   cleaned_at: string | null;
@@ -887,6 +890,7 @@ function mapWorktree(row: WorktreeRow): WorktreeRecord {
     lastDiffStat: row.last_diff_stat ?? null,
     harness: row.harness ?? null,
     prNumber: row.pr_number ?? null,
+    external: Boolean(row.external),
     createdAt: row.created_at,
     lastUsedAt: row.last_used_at,
     cleanedAt: row.cleaned_at ?? null,
@@ -1150,6 +1154,9 @@ export class AssistantStore {
     }
     if (!existing.has('pr_number')) {
       this.db.exec('ALTER TABLE worktrees ADD COLUMN pr_number INTEGER;');
+    }
+    if (!existing.has('external')) {
+      this.db.exec('ALTER TABLE worktrees ADD COLUMN external INTEGER NOT NULL DEFAULT 0;');
     }
   }
 
@@ -2251,6 +2258,40 @@ export class AssistantStore {
     return this.getWorktree(id)!;
   }
 
+  /**
+   * Registers a worktree found on disk, or refreshes the record it already has. A record keeps
+   * its id, thread, origin and the later of the two last-used times.
+   */
+  adoptWorktree(input: {
+    projectId: string | null;
+    taskQueueId: string | null;
+    repoWorkdir: string;
+    worktreePath: string;
+    branchName: string;
+    baseSha: string;
+    external: boolean;
+    lastUsedAt: string;
+  }): WorktreeRecord {
+    const ts = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO worktrees (
+           id, project_id, task_queue_id, repo_workdir, worktree_path, branch_name, base_sha,
+           status, external, created_at, last_used_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)
+         ON CONFLICT(worktree_path) DO UPDATE SET
+           status = 'active', cleaned_at = NULL,
+           repo_workdir = excluded.repo_workdir, branch_name = excluded.branch_name, base_sha = excluded.base_sha,
+           last_used_at = MAX(last_used_at, excluded.last_used_at), updated_at = excluded.updated_at`,
+      )
+      .run(
+        `wt_${crypto.randomUUID().replaceAll('-', '').slice(0, 12)}`,
+        input.projectId, input.taskQueueId, input.repoWorkdir, input.worktreePath, input.branchName, input.baseSha,
+        input.external ? 1 : 0, ts, input.lastUsedAt, ts,
+      );
+    return this.getWorktreeByPath(input.worktreePath)!;
+  }
+
   getWorktree(id: string): WorktreeRecord | null {
     const row = this.db
       .prepare('SELECT * FROM worktrees WHERE id = ?')
@@ -2368,9 +2409,10 @@ export class AssistantStore {
     return rows.map(mapWorktree);
   }
 
+  /** Worktrees that count toward the limit, so not the external ones. */
   countActiveWorktrees(): number {
     const row = this.db
-      .prepare("SELECT COUNT(*) AS cnt FROM worktrees WHERE status = 'active'")
+      .prepare("SELECT COUNT(*) AS cnt FROM worktrees WHERE status = 'active' AND external = 0")
       .get() as unknown as { cnt: number } | undefined;
     return Number(row?.cnt ?? 0);
   }
@@ -2435,9 +2477,10 @@ export class AssistantStore {
     const row = this.db
       .prepare(
         `SELECT 1 AS found FROM task_queue
-         WHERE worktree_id = ? AND status IN ('running', 'waiting_hitl') LIMIT 1`,
+         WHERE (worktree_id = ? OR id = (SELECT task_queue_id FROM worktrees WHERE id = ?))
+           AND status IN ('running', 'waiting_hitl') LIMIT 1`,
       )
-      .get(trimmed);
+      .get(trimmed, trimmed);
     return Boolean(row);
   }
 
