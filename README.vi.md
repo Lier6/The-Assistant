@@ -193,6 +193,22 @@ Mặc định **bật (`all`)** cho cả 3 CLI:
 - Chặn cả lệnh gọi bằng đường dẫn tuyệt đối (`/bin/rm`, `/usr/bin/git push`) và xóa file qua script (`os.remove`, `shutil.rmtree`, `fs.rmSync`, `find -delete`, `shred`).
 - Gộp cảnh báo trùng trong 15 giây khi lệnh bọc đã được duyệt.
 
+**Lệnh phá hủy hoặc phát hành ra ngoài worktree** (`src/policy/destructive-command.ts`) luôn cần duyệt:
+
+- Hạ tầng: `terraform`/`tofu`/`terragrunt` `apply`, `destroy`; `kubectl delete`, `drain`; `helm uninstall`; `docker compose down -v`, `docker … prune`, `docker volume rm`.
+- Database (`psql`, `sqlite3`, `mysql`, `duckdb`, `wrangler d1`…): `DROP`, `TRUNCATE`, `DELETE` không có `WHERE`, `dropdb`.
+- Phát hành & GitHub: `npm`/`pnpm`/`yarn`/`bun publish`; `gh pr merge`, `gh repo delete`, `gh release delete`, `gh api -X DELETE`.
+
+Cổng đọc lệnh theo cú pháp shell (cờ đứng trước, `&&`, `;`, pipe, heredoc, `bash -c`, `docker exec`…), nên `grep "DROP TABLE" src`, `terraform plan`, `kubectl get` hay `SELECT` vẫn chạy thẳng. Với `agy`/`codex`, các chương trình này có shim `PATH` trong `SHIMMED_COMMANDS`.
+
+**Giới hạn còn lại** (đây là lưới an toàn chống nhầm lẫn, không phải sandbox):
+
+- Không đọc nội dung file: `python3 cleanup.py`, `bash deploy.sh`, `make destroy`, `npm run release`, `psql -f drop.sql`, `psql < drop.sql`. Với `agy`/`codex`, chương trình mà script gọi qua `PATH` vẫn gặp shim; thao tác bằng thư viện (`shutil.rmtree`, SDK cloud, driver database) thì không. Với `claude` thì không thấy gì bên trong script.
+- Không mở rộng biến hay alias (`$TF destroy`, `npm pub`), không đọc lệnh nằm trong code inline (`python3 -c "subprocess.run([...])"`).
+- Chưa nhận diện công cụ khác (`aws`, `gcloud`, `pulumi`, `redis-cli`, `mongosh`, `curl -X DELETE`), `gh api graphql` mutation, `kubectl replace --force`, `kubectl apply --prune`, `UPDATE` không `WHERE`, `DELETE … WHERE 1=1`.
+- Shim chỉ được tạo cho chương trình đã có trên `PATH` lúc bot khởi động (cài thêm thì restart). `codex` gọi thẳng đường dẫn tuyệt đối, không qua shell, sẽ bỏ qua shim; SQL đẩy vào `stdin` chỉ thấy được khi nằm trong cùng dòng lệnh shell.
+- Cổng tắt thì các lệnh trên chỉ hiện thẻ **sau khi đã chạy**.
+
 </details>
 
 ---

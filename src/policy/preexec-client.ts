@@ -1,5 +1,6 @@
 /** Runs inside the worker: Claude Code `PreToolUse` hook (--hook), agy `PreToolUse` hook (--agy-hook), or PATH shim (--shim). */
 import http from 'node:http';
+import { DESTRUCTIVE_SHIMS } from './destructive-command.ts';
 
 function ask(payload: Record<string, unknown>): Promise<{ allow: boolean; reason?: string }> {
   const url = process.env.THE_ASSISTANT_GATE_URL;
@@ -31,6 +32,14 @@ function firstString(...values: unknown[]): string | undefined {
   return undefined;
 }
 
+/** Programs whose arguments keep their boundaries, so `-c "DROP TABLE x"` is still one SQL string. */
+const QUOTED_ARGS = new Set<string>([...DESTRUCTIVE_SHIMS, 'env', 'xargs', 'find']);
+
+function quoteArg(arg: string): string {
+  if (/^[\w./:=@%+,-]+$/.test(arg)) return arg;
+  return arg.includes("'") ? `"${arg.replace(/["\\$`]/g, '\\$&')}"` : `'${arg}'`;
+}
+
 /** Commit/tag messages are prose, not commands; shell -c extracts the inner command cleanly. */
 function shimCommand(name: string, args: string[]): string {
   if (name === 'bash' || name === 'sh' || name === 'zsh') {
@@ -47,7 +56,7 @@ function shimCommand(name: string, args: string[]): string {
       continue;
     }
     if (name === 'git' && args[i].startsWith('--message=')) continue;
-    kept.push(args[i]);
+    kept.push(QUOTED_ARGS.has(name) ? quoteArg(args[i]!) : args[i]!);
   }
   return [name, ...kept].join(' ');
 }

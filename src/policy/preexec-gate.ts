@@ -9,6 +9,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { DESTRUCTIVE_SHIMS } from './destructive-command.ts';
 import { PolicyGate } from './policy-gate.ts';
 import { redactSecrets } from './redact.ts';
 
@@ -19,6 +20,7 @@ export const SHIMMED_COMMANDS = [
   'dpkg', 'ufw', 'iptables', 'reboot', 'shutdown', 'crontab', 'pkill',
   'find', 'shred', 'truncate', 'dd', 'kill', 'service', 'mkfs', 'passwd', 'useradd', 'usermod',
   'env', 'xargs',
+  ...DESTRUCTIVE_SHIMS,
 ] as const;
 
 const SENSITIVE_SHIM_CASE = '*.env*|*.pem*|*.key*|*id_rsa*|*id_ed25519*|*id_ecdsa*';
@@ -86,6 +88,9 @@ export function inspectPreExec(input: { command?: string; path?: string }): stri
 }
 
 const shellQuote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
+
+/** A shim reports re-quoted arguments, so quoting is ignored when matching an approved shell line. */
+const unquoted = (command: string): string => command.replace(/["'\\]/g, '');
 
 export class PreExecGate {
   private readonly options: PreExecGateOptions;
@@ -280,8 +285,9 @@ export class PreExecGate {
   private isRecentlyApproved(runId: string, command: string): boolean {
     if (!runId || !command) return false;
     this.pruneRecentApprovals(Date.now());
+    const wanted = unquoted(command);
     return this.recentApprovals.some(
-      (entry) => entry.runId === runId && (entry.command === command || entry.command.includes(command)),
+      (entry) => entry.runId === runId && unquoted(entry.command).includes(wanted),
     );
   }
 

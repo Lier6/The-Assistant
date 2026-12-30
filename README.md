@@ -193,6 +193,22 @@ Inside any project-bound channel or thread, you can type plain English or Vietna
 - Catches absolute paths (`/bin/rm`, `/usr/bin/git push`) and script deletions (`os.remove`, `shutil.rmtree`, `fs.rmSync`, `find -delete`, `shred`).
 - Suppresses duplicate prompts for 15s when an approved wrapper command runs inner tools.
 
+**Commands that destroy or publish outside the worktree** (`src/policy/destructive-command.ts`) always need approval:
+
+- Infrastructure: `terraform`/`tofu`/`terragrunt` `apply`, `destroy`; `kubectl delete`, `drain`; `helm uninstall`; `docker compose down -v`, `docker … prune`, `docker volume rm`.
+- Databases (`psql`, `sqlite3`, `mysql`, `duckdb`, `wrangler d1`…): `DROP`, `TRUNCATE`, `DELETE` without `WHERE`, `dropdb`.
+- Publishing & GitHub: `npm`/`pnpm`/`yarn`/`bun publish`; `gh pr merge`, `gh repo delete`, `gh release delete`, `gh api -X DELETE`.
+
+The gate reads the line as a shell would (leading flags, `&&`, `;`, pipes, heredocs, `bash -c`, `docker exec`…), so `grep "DROP TABLE" src`, `terraform plan`, `kubectl get` and `SELECT` still run straight away. For `agy`/`codex` these programs get `PATH` shims through `SHIMMED_COMMANDS`.
+
+**Known limits** (a safety net against mistakes, not a sandbox):
+
+- File contents are not read: `python3 cleanup.py`, `bash deploy.sh`, `make destroy`, `npm run release`, `psql -f drop.sql`, `psql < drop.sql`. With `agy`/`codex`, a program the script starts through `PATH` still hits its shim; library calls (`shutil.rmtree`, cloud SDKs, database drivers) do not. With `claude`, nothing inside a script is seen.
+- Variables and aliases are not expanded (`$TF destroy`, `npm pub`), and inline code is not parsed (`python3 -c "subprocess.run([...])"`).
+- Not recognised yet: other tools (`aws`, `gcloud`, `pulumi`, `redis-cli`, `mongosh`, `curl -X DELETE`), `gh api graphql` mutations, `kubectl replace --force`, `kubectl apply --prune`, `UPDATE` without `WHERE`, `DELETE … WHERE 1=1`.
+- Shims exist only for programs on `PATH` when the bot started (restart after installing one). `codex` calling an absolute path without a shell skips the shim; SQL sent to `stdin` is only seen when it is on the same shell line.
+- With the gate off, these commands raise a card only **after they have run**.
+
 </details>
 
 ---
