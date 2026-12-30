@@ -191,7 +191,7 @@ Mặc định **bật (`all`)** cho cả 3 CLI:
 - `agy`: hook `PreToolUse` native (tự tạo/gỡ plugin tạm) kèm shim.
 - `codex`: shim `PATH`/`SHELL` (`bash`/`sh`/`zsh`) + fast-filtered shim cho `node`/`python`/`python3`/`perl`/`ruby`.
 - Chặn cả lệnh gọi bằng đường dẫn tuyệt đối (`/bin/rm`, `/usr/bin/git push`) và xóa file qua script (`os.remove`, `shutil.rmtree`, `fs.rmSync`, `find -delete`, `shred`).
-- Gộp cảnh báo trùng trong 15 giây khi lệnh bọc đã được duyệt: chỉ cho qua đúng dòng đó (`bash -c` không có tham số thừa), hoặc chương trình bên trong với **đúng từng tham số**, trong **cùng thư mục** và cùng biến chọn đích (`TF_WORKSPACE`, `TF_VAR_*`, `KUBECONFIG`, `AWS_*`, `DOCKER_*`, `PG*`, `GH_REPO`…; chỉ gửi mã băm SHA-256). Còn lại hỏi lại, kể cả khi dòng đã duyệt tự `cd` hoặc đặt các biến đó ngay trong dòng.
+- Gộp cảnh báo trùng trong 15 giây khi lệnh bọc đã được duyệt (mỗi chương trình con chỉ dùng **một lần**, lặp lại sẽ hỏi lại): chỉ áp dụng cho `bash -c` thuần (không có cờ rcfile/interactive hoặc tham số thừa) và chương trình bên trong với **đúng từng tham số**, trong **cùng thư mục** và cùng biến chọn đích (`HOME`, `XDG_CONFIG_HOME`, `BASH_ENV`, `TF_WORKSPACE`, `TF_VAR_*`, `KUBECONFIG`/`KUBE_*`, `AWS_*`, `AZURE_*`, `VAULT_*`, `PULUMI_*`, `DOCKER_*`, `PG*`, `GH_*`/`GITHUB_TOKEN`, `npm_config_*`/`NPM_CONFIG_*`, `YARN_*`, `BUN_CONFIG_*`…; chỉ gửi mã băm SHA-256). Dòng đã duyệt tự đổi ngữ cảnh (`cd`/`pushd`, gán biến đích, `env -i`/`-u`/`-C`, `sudo`) không tự cho qua lệnh trần bên trong.
 
 **Lệnh phá hủy hoặc phát hành ra ngoài worktree** (`src/policy/destructive-command.ts`) luôn cần duyệt:
 

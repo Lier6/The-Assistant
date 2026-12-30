@@ -9,7 +9,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { approvalCovers, DESTRUCTIVE_SHIMS } from './destructive-command.ts';
+import { consumeApproval, createApprovalGrant, DESTRUCTIVE_SHIMS, type ApprovalGrant } from './destructive-command.ts';
 import { PolicyGate } from './policy-gate.ts';
 import { redactSecrets } from './redact.ts';
 
@@ -42,12 +42,12 @@ const AGY_PRETOOL_MATCHER =
 
 const APPROVAL_SUPPRESS_TTL_MS = 15_000;
 
-interface Approval {
+interface StoredApproval {
   runId: string;
-  command: string;
-  argv?: string[];
   /** Directory and target-selecting variables: the same words elsewhere are a different action. */
   context: string;
+  grant: ApprovalGrant;
+  expiresAtMs: number;
 }
 
 export interface PreExecRequest {
@@ -65,6 +65,8 @@ export interface PreExecGateOptions {
   /** Directory for generated native agy PreToolUse plugin hook; empty string disables it. */
   agyPluginDir?: string;
   timeoutMs?: number;
+  /** How long a single-use approval grant stays valid for inner shim calls. */
+  approvalTtlMs?: number;
   onRequest: (request: PreExecRequest) => Promise<void>;
   onSettled?: (request: PreExecRequest, approved: boolean, by: string) => void;
 }
@@ -101,7 +103,7 @@ export class PreExecGate {
   private readonly options: PreExecGateOptions;
   private readonly token = crypto.randomBytes(24).toString('hex');
   private readonly pending = new Map<string, (approved: boolean, by: string) => void>();
-  private readonly recentApprovals: Array<Approval & { expiresAtMs: number }> = [];
+  private readonly recentApprovals: StoredApproval[] = [];
   private server: http.Server | null = null;
   private url = '';
   private shimsReady = false;
@@ -288,17 +290,28 @@ export class PreExecGate {
   }
 
   /**
-   * True only for the approved line or argv, or for one program it starts with exactly the same
-   * arguments, in the same directory and target environment. Anything else asks again.
+   * Consumes one matching single-use grant entry for an inner shim call in the same run, directory
+   * and target environment. Hook calls never consume prior approvals.
    */
-  private isRecentlyApproved({ runId, command, argv, context }: Approval): boolean {
-    if (!runId || !command) return false;
+  private consumeRecentApproval(
+    runId: string,
+    command: string | undefined,
+    argv: readonly string[] | undefined,
+    context: string,
+  ): boolean {
+    if (!runId || !command || !argv?.length) return false;
     this.pruneRecentApprovals(Date.now());
-    return this.recentApprovals.some(
-      (entry) => entry.runId === runId
-        && entry.context === context
-        && (argv?.length ? approvalCovers(entry, command, argv) : entry.command === command),
-    );
+    for (let i = 0; i < this.recentApprovals.length; i += 1) {
+      const entry = this.recentApprovals[i]!;
+      if (entry.runId !== runId || entry.context !== context) continue;
+      if (consumeApproval(entry.grant, command, argv)) {
+        if (entry.grant.remainingShellWrappers <= 0 && entry.grant.remainingArgvs.length === 0) {
+          this.recentApprovals.splice(i, 1);
+        }
+        return true;
+      }
+    }
+    return false;
   }
 
   private async handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -332,7 +345,7 @@ export class PreExecGate {
         reply(200, { allow: true });
         return;
       }
-      if (command && this.isRecentlyApproved({ runId, command, argv, context })) {
+      if (this.consumeRecentApproval(runId, command, argv, context)) {
         reply(200, { allow: true });
         return;
       }
@@ -350,9 +363,15 @@ export class PreExecGate {
           clearTimeout(timer);
           if (approved && runId && command) {
             this.pruneRecentApprovals(Date.now());
-            this.recentApprovals.push({
-              runId, command, argv, context, expiresAtMs: Date.now() + APPROVAL_SUPPRESS_TTL_MS,
-            });
+            const grant = createApprovalGrant({ command, argv });
+            if (grant) {
+              this.recentApprovals.push({
+                runId,
+                context,
+                grant,
+                expiresAtMs: Date.now() + (this.options.approvalTtlMs ?? APPROVAL_SUPPRESS_TTL_MS),
+              });
+            }
           }
           this.options.onSettled?.(request, approved, by);
           resolve({ approved, by });

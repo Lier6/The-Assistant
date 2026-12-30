@@ -20,25 +20,86 @@ const SHELL_OPTION = '[abefhiklmnoprstuvxBCEHOPT]';
 /** `-c`, also bundled with other shell options: `-lc`, `-ce`. */
 export const SHELL_COMMAND_FLAG = new RegExp(`^-${SHELL_OPTION}*c${SHELL_OPTION}*$`);
 
-/** Where the `-c` script sits in a shell's arguments: -1 without `-c`, `args.length` when missing. */
-export function shellScriptIndex(args: readonly string[]): number {
-  const flag = args.findIndex((a) => SHELL_COMMAND_FLAG.test(a));
-  if (flag < 0) return -1;
-  /** `-o`, `+o`, `-O` and `+O`, alone or in a cluster, each take the next argument as their value. */
+/** Variables that choose which infrastructure, cluster, database, registry, account or shell init runs. */
+const TARGET_ENV_RE = /^(?:HOME|XDG_CONFIG_HOME|BASH_ENV|ENV|ZDOTDIR|TF_WORKSPACE|TF_DATA_DIR|TF_CLI_CONFIG_FILE|KUBECONFIG|CONTAINER_HOST|PNPM_HOME|GITHUB_TOKEN|GITHUB_ENTERPRISE_TOKEN|GITHUB_HOST|GITHUB_API_URL)$|^(?:TF_VAR_|TF_CLI_ARGS|TG_|TERRAGRUNT_|KUBE_|HELM_|AWS_|ARM_|AZURE_|CLOUDSDK_|GOOGLE_|CLOUDFLARE_|WRANGLER_|VAULT_|PULUMI_|DOCKER_|COMPOSE_|PODMAN_|PG|MYSQL_|MARIADB_|SQLCMD|CLICKHOUSE_|COCKROACH_|GH_|YARN_|BUN_CONFIG_)/;
+
+export function isTargetEnvVar(name: string): boolean {
+  return TARGET_ENV_RE.test(name) || /^npm_config_/i.test(name);
+}
+
+interface ShellInvocation {
+  scriptIndex: number;
+  plain: boolean;
+}
+
+const PLAIN_LONG_SHELL_FLAGS = new Set(['--login', '--norc', '--noprofile', '--posix']);
+const VALUE_LONG_SHELL_FLAGS = new Set(['--rcfile', '--init-file']);
+const UNSAFE_SHELL_OPT_VALUES = new Set(['interactive', 'rcs', 'globalrcs']);
+
+function parseShellInvocation(args: readonly string[], shell?: string): ShellInvocation {
+  let hasC = false;
+  let plain = true;
   let values = 0;
-  for (let i = flag; i < args.length; i++) {
+  let checkOptValue = false;
+  for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
-    if (i > flag && values > 0) values--;
-    else if (arg === '--') return i + 1;
-    else if (/^[-+]/.test(arg)) values += arg.startsWith('--') ? 0 : arg.replace(/[^oO]/g, '').length;
-    else return i;
+    if (values > 0) {
+      if (checkOptValue && UNSAFE_SHELL_OPT_VALUES.has(arg.toLowerCase().replace(/_/g, ''))) plain = false;
+      values--;
+      if (values === 0) checkOptValue = false;
+      continue;
+    }
+    if (arg === '--' || arg === '-') {
+      return hasC ? { scriptIndex: i + 1, plain } : { scriptIndex: -1, plain: false };
+    }
+    if (arg.startsWith('--')) {
+      if (VALUE_LONG_SHELL_FLAGS.has(arg)) values++;
+      if (!PLAIN_LONG_SHELL_FLAGS.has(arg)) plain = false;
+      continue;
+    }
+    if ((arg.startsWith('-') || arg.startsWith('+')) && arg.length > 1) {
+      const minus = arg[0] === '-';
+      if (shell === 'zsh') {
+        for (let j = 1; j < arg.length; j++) {
+          const ch = arg[j]!;
+          if (ch === 'o' || ch === 'O') {
+            if (j === arg.length - 1) {
+              values++;
+              checkOptValue = true;
+            } else if (UNSAFE_SHELL_OPT_VALUES.has(arg.slice(j + 1).toLowerCase().replace(/_/g, ''))) {
+              plain = false;
+            }
+            break;
+          }
+          if (minus && ch === 'c') hasC = true;
+          if (ch === 'i') plain = false;
+        }
+      } else {
+        const flags = arg.slice(1);
+        if (minus && SHELL_COMMAND_FLAG.test(arg)) hasC = true;
+        else if (!/^[abefhiklmnoprstuvxBCEHOPT]+$/.test(flags)) plain = false;
+        if (flags.includes('i')) plain = false;
+        const oCount = flags.replace(/[^oO]/g, '').length;
+        if (oCount > 0) {
+          values += oCount;
+          checkOptValue = true;
+        }
+      }
+      continue;
+    }
+    return hasC ? { scriptIndex: i, plain } : { scriptIndex: -1, plain: false };
   }
-  return args.length;
+  return hasC ? { scriptIndex: args.length, plain } : { scriptIndex: -1, plain: false };
+}
+
+/** Where the `-c` script sits in a shell's arguments: -1 without `-c`, `args.length` when missing. */
+export function shellScriptIndex(args: readonly string[], shell?: string): number {
+  return parseShellInvocation(args, shell).scriptIndex;
 }
 
 /** The script a shell runs for `-c`, or undefined when there is no such flag. */
-export function shellScript(args: readonly string[]): string | undefined {
-  const at = shellScriptIndex(args);
+export function shellScript(args: readonly string[], shell?: string): string | undefined {
+  const at = shellScriptIndex(args, shell);
   return at < 0 ? undefined : args[at] ?? '';
 }
 
@@ -403,14 +464,19 @@ function destructiveSimple({ words, stdin: own, piped = [] }: Simple, depth: num
   const recurse = (text: string): boolean => depth < MAX_DEPTH && inspect(text, depth + 1);
 
   if (SHELLS.has(name)) {
-    const script = shellScript(args);
+    const script = shellScript(args, name);
     return script === undefined ? stdin.some(recurse) : recurse(script);
   }
   if (name === 'eval') return recurse(args.join(' '));
   if (name === 'command' && /^-[a-zA-Z]*[vV]/.test(args[0] ?? '')) return false; // a lookup
   const runInner = (rest: string[]): boolean => {
-    const next = rest.findIndex((a) => TARGETS.has(basename(a)));
-    return next >= 0 && destructiveSimple({ words: rest.slice(next), stdin }, depth + 1);
+    if (depth >= MAX_DEPTH) return false;
+    for (let i = 0; i < rest.length; i++) {
+      if (TARGETS.has(basename(rest[i]!)) && destructiveSimple({ words: rest.slice(i), stdin }, depth + 1)) {
+        return true;
+      }
+    }
+    return false;
   };
   if (name === 'find') {
     return args.some((a, at) => /^-(exec|ok)(dir)?$/.test(a) && runInner(args.slice(at + 1)));
@@ -429,7 +495,7 @@ function destructiveSimple({ words, stdin: own, piped = [] }: Simple, depth: num
   }
 
   // A program run by a wrapper, or inside a container or pod.
-  const runsInside = ['docker', 'podman', 'kubectl', 'oc', 'docker-compose', 'pnpm', 'yarn'].includes(name)
+  const runsInside = ['docker', 'podman', 'kubectl', 'oc', 'docker-compose', 'podman-compose', 'pnpm', 'yarn'].includes(name)
     ? args.findIndex((a) => a === 'exec' || a === 'run' || a === 'dlx')
     : -1;
   if (WRAPPERS.has(name) || runsInside >= 0) {
@@ -456,51 +522,209 @@ export function isDestructiveCommand(command: string): boolean {
   return inspect(command, 0);
 }
 
+/** Builtins that alter cwd, env or shell state for later commands on the same line. */
+const CONTEXT_CHANGERS = new Set([
+  'cd', 'pushd', 'popd', 'chdir', 'export', 'unset', 'source', '.', 'eval', 'alias', 'set', 'shopt',
+]);
+
 /** Programs that pass their arguments on unchanged, so approving the line covers the inner program. */
-const PASS_THROUGH = new Set(['env', 'sudo', 'nohup', 'nice', 'time', 'timeout', 'stdbuf', 'setsid', 'command', 'exec']);
+const PASS_THROUGH = new Set(['env', 'nohup', 'nice', 'time', 'timeout', 'stdbuf', 'setsid', 'command', 'exec']);
+
+const ASSIGNMENT_RE = /^([A-Za-z_]\w*)\+?=/;
+
+function unwrapPassThrough(name: string, argv: readonly string[]): string[] | undefined {
+  let i = 1;
+  switch (name) {
+    case 'env': {
+      let endOpts = false;
+      for (; i < argv.length; i++) {
+        const arg = argv[i]!;
+        if (!endOpts && arg === '--') { endOpts = true; continue; }
+        if (!endOpts && arg.startsWith('-')) return undefined;
+        const match = ASSIGNMENT_RE.exec(arg);
+        if (match) {
+          if (isTargetEnvVar(match[1]!)) return undefined;
+          continue;
+        }
+        break;
+      }
+      return i < argv.length ? argv.slice(i) : undefined;
+    }
+    case 'command':
+    case 'exec':
+      if (argv[i] === '--') i++;
+      if (i < argv.length && argv[i]!.startsWith('-')) return undefined;
+      return i < argv.length ? argv.slice(i) : undefined;
+    case 'nohup':
+    case 'setsid':
+    case 'time':
+      for (; i < argv.length; i++) {
+        const arg = argv[i]!;
+        if (arg === '--') { i++; break; }
+        if (name === 'setsid' && (arg === '-w' || arg === '--wait')) continue;
+        if (name === 'time' && arg === '-p') continue;
+        if (arg.startsWith('-')) return undefined;
+        break;
+      }
+      return i < argv.length ? argv.slice(i) : undefined;
+    case 'nice':
+      for (; i < argv.length; i++) {
+        const arg = argv[i]!;
+        if (arg === '--') { i++; break; }
+        if (arg === '-n' || arg === '--adjustment') { i++; continue; }
+        if (arg.startsWith('--adjustment=') || /^-\d+$/.test(arg) || /^-n\d+$/.test(arg)) continue;
+        if (arg.startsWith('-')) return undefined;
+        break;
+      }
+      return i < argv.length ? argv.slice(i) : undefined;
+    case 'timeout':
+      for (; i < argv.length; i++) {
+        const arg = argv[i]!;
+        if (arg === '--') { i++; break; }
+        if (arg === '-k' || arg === '--kill-after' || arg === '-s' || arg === '--signal') { i++; continue; }
+        if (arg.startsWith('--kill-after=') || arg.startsWith('--signal=')
+          || arg === '--preserve-status' || arg === '--foreground' || arg === '-v' || arg === '--verbose') continue;
+        if (arg.startsWith('-')) return undefined;
+        break;
+      }
+      i++; // Skip the required duration operand.
+      return i < argv.length ? argv.slice(i) : undefined;
+    case 'stdbuf':
+      for (; i < argv.length; i++) {
+        const arg = argv[i]!;
+        if (arg === '--') { i++; break; }
+        if (arg === '-i' || arg === '-o' || arg === '-e'
+          || arg === '--input' || arg === '--output' || arg === '--error') { i++; continue; }
+        if (/^(--input=|--output=|--error=|-[ioe].+)/.test(arg)) continue;
+        if (arg.startsWith('-')) return undefined;
+        break;
+      }
+      return i < argv.length ? argv.slice(i) : undefined;
+    default:
+      return undefined;
+  }
+}
+
+function collectInnerArgvs(argv: readonly string[], depth: number, out: string[][]): void {
+  let current = argv;
+  while (current.length > 0) {
+    const name = basename(current[0]!);
+    out.push([name, ...current.slice(1)]);
+    if (SHELLS.has(name)) {
+      const parsed = parseShellInvocation(current.slice(1), name);
+      if (parsed.plain && parsed.scriptIndex >= 0 && parsed.scriptIndex === current.length - 2 && depth < MAX_DEPTH) {
+        out.push(...commandArgvs(current[1 + parsed.scriptIndex]!, depth + 1));
+      }
+      break;
+    }
+    if (!PASS_THROUGH.has(name)) break;
+    const next = unwrapPassThrough(name, current);
+    if (!next) break;
+    current = next;
+  }
+}
 
 /**
  * Every argv a shell line starts, so that an approval of the line can be matched exactly when a shim
  * later asks about one of its programs. Program names are reduced to their basename.
  */
 export function commandArgvs(line: string, depth = 0): string[][] {
-  const out: string[][] = [];
-  for (const { words } of parse(line, depth)) {
+  const simples = parse(line, depth);
+  for (const { words } of simples) {
     let start = 0;
-    while (start < words.length && (/^[A-Za-z_]\w*\+?=/.test(words[start]!) || KEYWORDS.has(words[start]!))) start++;
-    let argv = words.slice(start);
-    while (argv.length > 0) {
-      const name = basename(argv[0]!);
-      out.push([name, ...argv.slice(1)]);
-      const script = SHELLS.has(name) ? shellScript(argv.slice(1)) : undefined;
-      if (script !== undefined && depth < MAX_DEPTH) out.push(...commandArgvs(script, depth + 1));
-      if (!PASS_THROUGH.has(name)) break;
-      const next = argv.findIndex((a, at) => at > 0 && TARGETS.has(basename(a)));
-      if (next < 0) break;
-      argv = argv.slice(next);
+    let hasBareTargetAssign = false;
+    while (start < words.length) {
+      const match = ASSIGNMENT_RE.exec(words[start]!);
+      if (match) {
+        if (isTargetEnvVar(match[1]!)) hasBareTargetAssign = true;
+        start++;
+      } else if (KEYWORDS.has(words[start]!)) {
+        start++;
+      } else {
+        break;
+      }
     }
+    if (start >= words.length) {
+      if (hasBareTargetAssign) return [];
+    } else if (CONTEXT_CHANGERS.has(basename(words[start]!))) {
+      return [];
+    }
+  }
+  const out: string[][] = [];
+  for (const { words } of simples) {
+    let start = 0;
+    let setsTargetEnv = false;
+    while (start < words.length) {
+      const match = ASSIGNMENT_RE.exec(words[start]!);
+      if (match) {
+        if (isTargetEnvVar(match[1]!)) setsTargetEnv = true;
+        start++;
+      } else if (KEYWORDS.has(words[start]!)) {
+        start++;
+      } else {
+        break;
+      }
+    }
+    if (start >= words.length || setsTargetEnv) continue;
+    collectInnerArgvs(words.slice(start), depth, out);
   }
   return out;
 }
 
-/**
- * Whether an approved shell line also covers this exact argv, asked about by a shim. A shell must
- * run exactly the approved line with nothing after it, as extra parameters change what it does.
- */
-export function approvalCovers(
+export interface ApprovalGrant {
+  command: string;
+  remainingShellWrappers: number;
+  remainingArgvs: string[];
+}
+
+/** Creates a single-use grant for the inner programs an approved hook line or wrapper shim starts. */
+export function createApprovalGrant(
   approved: { command: string; argv?: readonly string[] },
+): ApprovalGrant | null {
+  if (!approved.argv?.length) {
+    return {
+      command: approved.command,
+      remainingShellWrappers: 1,
+      remainingArgvs: commandArgvs(approved.command).map((a) => JSON.stringify(a)),
+    };
+  }
+  const first = basename(approved.argv[0]!);
+  if (SHELLS.has(first)) {
+    const parsed = parseShellInvocation(approved.argv.slice(1), first);
+    if (!parsed.plain || parsed.scriptIndex < 0 || parsed.scriptIndex !== approved.argv.length - 2) return null;
+    const remainingArgvs = commandArgvs(approved.command).map((a) => JSON.stringify(a));
+    return remainingArgvs.length > 0 ? { command: approved.command, remainingShellWrappers: 0, remainingArgvs } : null;
+  }
+  if (PASS_THROUGH.has(first)) {
+    const next = unwrapPassThrough(first, approved.argv);
+    if (!next) return null;
+    const argvs: string[][] = [];
+    collectInnerArgvs(next, 0, argvs);
+    const remainingArgvs = argvs.map((a) => JSON.stringify(a));
+    return remainingArgvs.length > 0 ? { command: approved.command, remainingShellWrappers: 0, remainingArgvs } : null;
+  }
+  return null;
+}
+
+/** Consumes one matching argv or plain shell wrapper from a grant; returns true only when matched. */
+export function consumeApproval(
+  grant: ApprovalGrant,
   command: string,
   argv: readonly string[],
 ): boolean {
   const name = basename(argv[0] ?? '');
   const wanted = JSON.stringify([name, ...argv.slice(1)]);
-  if (approved.argv?.length) {
-    const first = basename(approved.argv[0]!);
-    if (JSON.stringify([first, ...approved.argv.slice(1)]) === wanted) return true;
-    // A program approved on its own covers nothing else; a shell or wrapper covers what it starts.
-    if (!SHELLS.has(first) && !PASS_THROUGH.has(first)) return false;
+  const idx = grant.remainingArgvs.indexOf(wanted);
+  if (idx >= 0) {
+    grant.remainingArgvs.splice(idx, 1);
+    return true;
   }
-  if (SHELLS.has(name) && command === approved.command
-    && shellScriptIndex(argv.slice(1)) === argv.length - 2) return true;
-  return commandArgvs(approved.command).some((a) => JSON.stringify(a) === wanted);
+  if (grant.remainingShellWrappers > 0 && SHELLS.has(name) && command === grant.command) {
+    const parsed = parseShellInvocation(argv.slice(1), name);
+    if (parsed.plain && parsed.scriptIndex >= 0 && parsed.scriptIndex === argv.length - 2) {
+      grant.remainingShellWrappers -= 1;
+      return true;
+    }
+  }
+  return false;
 }

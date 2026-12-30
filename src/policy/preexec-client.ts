@@ -2,15 +2,12 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
-import { DESTRUCTIVE_SHIMS, shellScript } from './destructive-command.ts';
-
-/** Variables that choose which infrastructure, cluster, database or account a command acts on. */
-const TARGET_ENV = /^(HOME$|TF_WORKSPACE$|TF_VAR_|TF_CLI_ARGS|TF_DATA_DIR$|TG_|TERRAGRUNT_|KUBECONFIG$|HELM_|AWS_|ARM_|CLOUDSDK_|GOOGLE_|CLOUDFLARE_|DOCKER_|COMPOSE_|CONTAINER_HOST$|PG|MYSQL_|GH_(REPO|HOST|CONFIG_DIR)$|npm_config_(registry|userconfig|workspace)$)/;
+import { DESTRUCTIVE_SHIMS, isTargetEnvVar, shellScript } from './destructive-command.ts';
 
 /** A hash, so that the values, some of them credentials, never leave this process. */
 function targetEnvHash(): string {
   const entries = Object.entries(process.env)
-    .filter(([name]) => TARGET_ENV.test(name))
+    .filter(([name]) => isTargetEnvVar(name))
     .sort(([a], [b]) => (a < b ? -1 : 1));
   return crypto.createHash('sha256').update(JSON.stringify(entries)).digest('hex');
 }
@@ -61,7 +58,7 @@ function firstString(...values: unknown[]): string | undefined {
 }
 
 /** Programs whose arguments keep their boundaries, so `-c "DROP TABLE x"` is still one SQL string. */
-const QUOTED_ARGS = new Set<string>([...DESTRUCTIVE_SHIMS, 'env', 'xargs', 'find']);
+const QUOTED_ARGS = new Set<string>([...DESTRUCTIVE_SHIMS, 'bash', 'sh', 'zsh', 'env', 'xargs', 'find']);
 
 function quoteArg(arg: string): string {
   if (/^[\w./:=@%+,-]+$/.test(arg)) return arg;
@@ -71,7 +68,7 @@ function quoteArg(arg: string): string {
 /** Commit/tag messages are prose, not commands; shell -c extracts the inner command cleanly. */
 function shimCommand(name: string, args: string[]): string {
   if (name === 'bash' || name === 'sh' || name === 'zsh') {
-    const script = shellScript(args);
+    const script = shellScript(args, name);
     if (script) return script;
   }
   const kept: string[] = [];

@@ -191,7 +191,7 @@ Inside any project-bound channel or thread, you can type plain English or Vietna
 - `agy`: native `PreToolUse` plugin hook (created/removed dynamically) plus shims.
 - `codex`: `PATH`/`SHELL` (`bash`/`sh`/`zsh`) + fast-filtered shims for `node`/`python`/`python3`/`perl`/`ruby`.
 - Catches absolute paths (`/bin/rm`, `/usr/bin/git push`) and script deletions (`os.remove`, `shutil.rmtree`, `fs.rmSync`, `find -delete`, `shred`).
-- Suppresses duplicate prompts for 15s when an approved wrapper command runs inner tools: only that exact line (no extra `bash -c` parameters), or an inner program with **exactly the same arguments**, in the **same directory** with the same target variables (`TF_WORKSPACE`, `TF_VAR_*`, `KUBECONFIG`, `AWS_*`, `DOCKER_*`, `PG*`, `GH_REPO`…; only a SHA-256 hash is sent). Anything else asks again, including an approved line that runs `cd` or sets those variables inline.
+- Suppresses duplicate prompts for 15s when an approved wrapper command runs inner tools (each inner program is **single-use**; repeating it asks again): applies only to plain `bash -c` (no rcfile/interactive flags or extra parameters) and inner programs with **exactly the same arguments**, in the **same directory** with the same target variables (`HOME`, `XDG_CONFIG_HOME`, `BASH_ENV`, `TF_WORKSPACE`, `TF_VAR_*`, `KUBECONFIG`/`KUBE_*`, `AWS_*`, `AZURE_*`, `VAULT_*`, `PULUMI_*`, `DOCKER_*`, `PG*`, `GH_*`/`GITHUB_TOKEN`, `npm_config_*`/`NPM_CONFIG_*`, `YARN_*`, `BUN_CONFIG_*`…; only a SHA-256 hash is sent). An approved line that changes context (`cd`/`pushd`, inline target vars, `env -i`/`-u`/`-C`, `sudo`) never covers bare inner commands.
 
 **Commands that destroy or publish outside the worktree** (`src/policy/destructive-command.ts`) always need approval:
 

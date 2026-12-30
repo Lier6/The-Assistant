@@ -1,6 +1,7 @@
 /** Strings only: nothing here runs any of the commands under test. */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { shellScriptIndex } from '../src/policy/destructive-command.ts';
 import { PolicyGate } from '../src/policy/policy-gate.ts';
 
 const decide = (command: string) => new PolicyGate().evaluate({
@@ -116,4 +117,33 @@ test('workspace flags, shell -o values, arithmetic, ANSI quotes and kube flags d
     'kubectl --tls-server-name h --cache-dir /tmp/c delete pod x', 'helm --kube-apiserver https://h uninstall web',
   ]);
   expectAll('AUTO_APPROVE', ['((1<<2))\nls', 'echo $((1<<2))', "echo $'terraform destroy'", 'npm -w app exec -- eslint .']);
+});
+
+test('podman-compose, target-named containers, shell scripts and zsh -o flags are read correctly', () => {
+  expectAll('HITL_REQUIRED', [
+    'podman-compose exec db psql -c "DROP TABLE t"',
+    'podman-compose run db dropdb app',
+    'docker compose exec mysql mysqladmin -f drop app',
+    'docker compose exec psql terraform destroy',
+    'docker exec sh sh -c "terraform destroy"',
+    'sudo -u mysql terraform destroy',
+    "bash --rcfile evil.sh -ic 'terraform destroy'",
+    "bash --init-file=evil.sh -c 'terraform destroy'",
+    "zsh -c -opipefail 'terraform destroy'",
+    "zsh -opipefail -c 'terraform destroy'",
+    "zsh -copipefail 'terraform destroy'",
+    "bash -oc pipefail 'terraform destroy'",
+    'docker run --rm alpine rm -rf x',
+  ]);
+  expectAll('AUTO_APPROVE', [
+    'bash deploy.sh -c "terraform destroy"',
+    'bash -- -c "terraform destroy"',
+    'docker compose exec mysql psql -c "SELECT 1"',
+  ]);
+  assert.equal(shellScriptIndex(['deploy.sh', '-c', 'terraform destroy'], 'bash'), -1);
+  assert.equal(shellScriptIndex(['-o', 'pipefail', 'deploy.sh', '-c', 'terraform destroy'], 'bash'), -1);
+  assert.equal(shellScriptIndex(['--', '-c', 'terraform destroy'], 'bash'), -1);
+  assert.equal(shellScriptIndex(['-c', '-opipefail', 'terraform destroy'], 'zsh'), 2);
+  assert.equal(shellScriptIndex(['-opipefail', '-c', 'terraform destroy'], 'zsh'), 2);
+  assert.equal(shellScriptIndex(['-oc', 'pipefail', 'terraform destroy'], 'bash'), 2);
 });

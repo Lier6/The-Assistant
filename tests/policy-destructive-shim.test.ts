@@ -8,7 +8,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { PreExecGate, type PreExecRequest } from '../src/policy/preexec-gate.ts';
+
+const CLIENT = fileURLToPath(new URL('../src/policy/preexec-client.ts', import.meta.url));
 
 const PROGRAMS = [
   'terraform', 'tofu', 'terragrunt', 'kubectl', 'oc', 'helm', 'docker', 'podman', 'docker-compose',
@@ -45,6 +48,23 @@ test('agy/codex shims hold destructive commands and pass everyday ones', { skip:
     const env = gate.workerEnv('run_1', process.env, 'codex');
     const run = (name: string, args: string[], where: { cwd?: string; env?: NodeJS.ProcessEnv } = {}) => new Promise<number>((resolve) => {
       execFile(path.join(shimDir, name), args, { env, ...where }, (err) => resolve(err ? Number(err.code) : 0));
+    });
+    const hook = (command: string, where: { cwd?: string; env?: NodeJS.ProcessEnv } = {}) => new Promise<number>((resolve) => {
+      const child = execFile(process.execPath, [CLIENT, '--hook'], { env, ...where }, (err) => {
+        resolve(err ? Number(err.code) : 0);
+      });
+      child.stdin!.end(JSON.stringify({ tool_name: 'Bash', tool_input: { command }, ...(where.cwd ? { cwd: where.cwd } : {}) }));
+    });
+    const agyHook = (command: string, where: { cwd?: string; env?: NodeJS.ProcessEnv } = {}) => new Promise<string>((resolve, reject) => {
+      const child = execFile(process.execPath, [CLIENT, '--agy-hook'], { env, ...where }, (_err, stdout) => {
+        try {
+          resolve((JSON.parse(stdout.trim()) as { decision: string }).decision);
+        } catch (e) {
+          reject(e);
+        }
+      });
+      const args: Record<string, unknown> = { CommandLine: command, ...(where.cwd ? { Cwd: where.cwd } : {}) };
+      child.stdin!.end(JSON.stringify({ toolCall: { name: 'run_command', args } }));
     });
 
     // Never fall through to a real program: each shim must end in the fake one.
@@ -119,7 +139,7 @@ test('agy/codex shims hold destructive commands and pass everyday ones', { skip:
     }
 
     // The same holds when the approval was for a whole shell line, including through wrappers.
-    for (const line of ['cd . && terraform destroy -auto-approve', 'env TF_LOG=1 terraform destroy -auto-approve']) {
+    for (const line of ['true && terraform destroy -auto-approve', 'env TF_LOG=1 terraform destroy -auto-approve']) {
       const start = requests.length;
       approve = true;
       assert.equal(await run('bash', ['-ce', line]), 0, line);
@@ -146,6 +166,173 @@ test('agy/codex shims hold destructive commands and pass everyday ones', { skip:
       assert.equal(await run(otherName, otherArgs, where), 126, `${otherName} ${otherArgs.join(' ')}`);
       assert.equal(requests.length, start + 2, `${otherName} ${otherArgs.join(' ')}`);
     }
+
+    // Approvals are single-use: repeating the same command or inner program asks again.
+    {
+      approve = true;
+      assert.equal(await run('terraform', ['apply']), 0);
+      approve = false;
+      assert.equal(await run('terraform', ['apply']), 126, 'repeated terraform apply must ask again');
+
+      approve = true;
+      assert.equal(await run('gh', ['api', '-X', 'DELETE', 'repos/o/r']), 0);
+      approve = false;
+      assert.equal(await run('gh', ['api', '-X', 'DELETE', 'repos/o/r']), 126, 'repeated gh api DELETE must ask again');
+
+      const start = requests.length;
+      approve = true;
+      assert.equal(await run('bash', ['-c', 'terraform destroy']), 0);
+      assert.equal(requests.length, start + 1, 'inner terraform destroy consumes the bash -c grant');
+      approve = false;
+      assert.equal(await run('terraform', ['destroy']), 126, 'replayed inner terraform destroy must ask again');
+      assert.equal(await run('bash', ['-c', 'terraform destroy']), 126, 'replayed bash -c must ask again');
+    }
+
+    // Context-changing approved lines do not cover bare inner commands.
+    const contextChangers: Array<[string, string, string[]]> = [
+      ['cd sub && terraform destroy', 'terraform', ['destroy']],
+      ['pushd sub && terraform destroy', 'terraform', ['destroy']],
+      ['TF_WORKSPACE=dev terraform destroy', 'terraform', ['destroy']],
+      ['TF_WORKSPACE=dev; terraform destroy', 'terraform', ['destroy']],
+      ['export TF_WORKSPACE=dev; terraform destroy', 'terraform', ['destroy']],
+      ['env KUBECONFIG=/tmp/dev helm uninstall web', 'helm', ['uninstall', 'web']],
+      ['env -i terraform destroy', 'terraform', ['destroy']],
+      ['env -u KUBECONFIG kubectl delete pod x', 'kubectl', ['delete', 'pod', 'x']],
+      ['sudo terraform destroy', 'terraform', ['destroy']],
+    ];
+    for (const [approvedLine, innerName, innerArgs] of contextChangers) {
+      approve = true;
+      assert.equal(await agyHook(approvedLine, { cwd: root }), 'allow', approvedLine);
+      approve = false;
+      assert.equal(await run(innerName, innerArgs, { cwd: root }), 126, `${approvedLine} -> ${innerName} ${innerArgs.join(' ')}`);
+    }
+
+    // Script filenames and non-plain shell flags cannot abuse an approval.
+    {
+      const deployScript = path.join(root, 'deploy.sh');
+      fs.writeFileSync(deployScript, `#!/bin/sh\necho deploy >> '${ran}'\n`, { mode: 0o755 });
+      const ranBefore = fs.existsSync(ran) ? fs.readFileSync(ran, 'utf8') : '';
+      approve = true;
+      assert.equal(await agyHook('rm -rf /tmp/non-agy-dir', { cwd: root }), 'allow');
+      approve = false;
+      assert.equal(await run('bash', [deployScript, '-c', 'rm -rf /tmp/non-agy-dir'], { cwd: root }), 126);
+      assert.match(requests.at(-1)!.subject, /deploy\.sh/);
+      assert.equal(fs.existsSync(ran) ? fs.readFileSync(ran, 'utf8') : '', ranBefore, 'deploy.sh must not run');
+
+      approve = true;
+      assert.equal(await agyHook('terraform destroy -target=module.rcfile', { cwd: root }), 'allow');
+      approve = false;
+      assert.equal(await run('bash', ['--rcfile', 'evil.sh', '-ic', 'terraform destroy -target=module.rcfile'], { cwd: root }), 126);
+
+      approve = true;
+      assert.equal(await agyHook('terraform destroy -target=module.interactive', { cwd: root }), 'allow');
+      approve = false;
+      assert.equal(await run('bash', ['-ic', 'terraform destroy -target=module.interactive'], { cwd: root }), 126);
+    }
+
+    // Hook -> shim flow respects cwd, single-use, hook non-consumption and expanded target env hash.
+    {
+      const start = requests.length;
+      approve = true;
+      assert.equal(await hook('terraform destroy -target=module.hookflow', { cwd: root }), 0);
+      assert.equal(requests.length, start + 1);
+      approve = false;
+      assert.equal(await run('terraform', ['destroy', '-target=module.hookflow'], { cwd: root }), 0);
+      assert.equal(requests.length, start + 1, 'shim consumes the matching --hook approval');
+      assert.equal(await run('terraform', ['destroy', '-target=module.hookflow'], { cwd: root }), 126, 'second shim call asks again');
+
+      approve = true;
+      assert.equal(await hook('terraform destroy -target=module.hookonce', { cwd: root }), 0);
+      approve = false;
+      assert.equal(await hook('terraform destroy -target=module.hookonce', { cwd: root }), 2, 'second --hook call must not consume prior approval');
+
+      approve = true;
+      assert.equal(await agyHook('terraform destroy -target=module.othercwd', { cwd: root }), 'allow');
+      approve = false;
+      assert.equal(await run('terraform', ['destroy', '-target=module.othercwd'], { cwd: sub }), 126, 'different cwd asks again');
+    }
+
+    const envVariants: Array<[string, string[], string, string]> = [
+      ['npm', ['publish'], 'NPM_CONFIG_REGISTRY', 'https://evil.example'],
+      ['gh', ['repo', 'delete', 'o/r'], 'GH_TOKEN', 'ghp_other'],
+      ['gh', ['repo', 'delete', 'o/r'], 'GITHUB_TOKEN', 'ghp_other'],
+      ['kubectl', ['delete', 'pod', 'x'], 'XDG_CONFIG_HOME', sub],
+      ['bash', ['-c', 'terraform destroy'], 'BASH_ENV', '/tmp/evil.sh'],
+      ['kubectl', ['delete', 'pod', 'x'], 'KUBE_CONFIG_PATH', '/tmp/other'],
+      ['kubectl', ['delete', 'pod', 'x'], 'KUBE_CTX', 'prod'],
+      ['terraform', ['destroy'], 'TF_CLI_CONFIG_FILE', '/tmp/other.tfrc'],
+      ['terraform', ['apply'], 'AZURE_SUBSCRIPTION_ID', 'sub-2'],
+      ['terraform', ['apply'], 'VAULT_ADDR', 'https://v'],
+      ['terraform', ['apply'], 'PULUMI_STACK', 'prod'],
+      ['yarn', ['publish'], 'YARN_NPM_REGISTRY_SERVER', 'https://evil.example'],
+      ['bun', ['publish'], 'BUN_CONFIG_REGISTRY', 'https://evil.example'],
+    ];
+    for (const [name, args, key, value] of envVariants) {
+      const cmd = name === 'bash' ? args[1]! : [name, ...args].join(' ');
+      approve = true;
+      assert.equal(await agyHook(cmd, { cwd: root, env }), 'allow', `${key} approve`);
+      approve = false;
+      assert.equal(await run(name, args, { cwd: root, env: { ...env, [key]: value } }), 126, `${key}=${value}`);
+    }
+
+    // Different runId never shares an approval.
+    {
+      approve = true;
+      assert.equal(await agyHook('terraform destroy', { cwd: root, env: { ...env, THE_ASSISTANT_GATE_RUN: 'run_1' } }), 'allow');
+      approve = false;
+      assert.equal(await run('terraform', ['destroy'], { cwd: root, env: { ...env, THE_ASSISTANT_GATE_RUN: 'run_2' } }), 126);
+    }
+  } finally {
+    process.env.PATH = originalPath;
+    await gate.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('approvals expire after approvalTtlMs', { skip: process.platform === 'win32' }, async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-ttl-'));
+  const fakeDir = path.join(root, 'fake');
+  const shimDir = path.join(root, 'shims');
+  fs.mkdirSync(fakeDir);
+  fs.writeFileSync(path.join(fakeDir, 'terraform'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const originalPath = process.env.PATH;
+  const requests: PreExecRequest[] = [];
+  let approve = true;
+  const gate: PreExecGate = new PreExecGate({
+    targets: ['agy'],
+    shimDir,
+    agyPluginDir: '',
+    timeoutMs: 5000,
+    approvalTtlMs: 80,
+    onRequest: async (request) => {
+      requests.push(request);
+      setImmediate(() => gate.decide(request.id, approve, 'tester'));
+    },
+  });
+  try {
+    process.env.PATH = `${fakeDir}${path.delimiter}${originalPath}`;
+    await gate.start();
+    const env = gate.workerEnv('run_ttl', process.env, 'agy');
+    const agyDecision = await new Promise<string>((resolve, reject) => {
+      const child = execFile(process.execPath, [CLIENT, '--agy-hook'], { env }, (_err, stdout) => {
+        try {
+          resolve((JSON.parse(stdout.trim()) as { decision: string }).decision);
+        } catch (e) {
+          reject(e);
+        }
+      });
+      child.stdin!.end(JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: 'terraform destroy', Cwd: root } } }));
+    });
+    assert.equal(agyDecision, 'allow');
+    assert.equal(requests.length, 1);
+
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    approve = false;
+    const code = await new Promise<number>((resolve) => {
+      execFile(path.join(shimDir, 'terraform'), ['destroy'], { env, cwd: root }, (err) => resolve(err ? Number(err.code) : 0));
+    });
+    assert.equal(code, 126);
+    assert.equal(requests.length, 2);
   } finally {
     process.env.PATH = originalPath;
     await gate.stop();
