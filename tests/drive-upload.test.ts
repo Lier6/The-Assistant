@@ -140,3 +140,55 @@ test('large files are checked without loading them and go to Drive', async () =>
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('bundled print zip rejected by Discord uploads to Drive via temp file and cleans up', async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'drive-zip-bundle-')));
+  try {
+    const stl = (triangles: number): Buffer => {
+      const buf = Buffer.alloc(84 + triangles * 50);
+      buf.writeUInt32LE(triangles, 80);
+      return buf;
+    };
+    const partA = path.join(root, 'mount_left.stl');
+    const partB = path.join(root, 'mount_right.stl');
+    fs.writeFileSync(partA, stl(2));
+    fs.writeFileSync(partB, stl(2));
+
+    let uploadedTempPath: string | undefined;
+    const sent: string[] = [];
+    const driveUploads = new Set<Promise<void>>();
+    const queue = Object.assign(Object.create(SingleFlightTaskQueue.prototype), {
+      onLog: () => {},
+      nowFn: () => Date.UTC(2026, 0, 2, 3, 4, 5),
+      driveRemote: 'gdrive:Bot',
+      driveUploads,
+      rcloneRunner: async (args: readonly string[]) => {
+        if (args[0] === 'copyto') {
+          uploadedTempPath = args[args.length - 2];
+          assert.ok(uploadedTempPath && fs.existsSync(uploadedTempPath), 'temp zip must exist during upload');
+          const head = fs.readFileSync(uploadedTempPath).subarray(0, 4);
+          assert.equal(head.readUInt32LE(0), 0x04034b50, 'temp file must be a valid zip');
+          return '';
+        }
+        return JSON.stringify({ ID: FILE_ID });
+      },
+      notifier: {
+        async sendMessageToChannel(channelId: string, payload: unknown, files?: readonly OutboundDiscordAttachment[]) {
+          if (files?.length) throw new Error('Discord API send message failed (HTTP 413): too large');
+          sent.push(String(payload));
+          return { channelId, messageId: 'm' };
+        },
+      },
+    }) as { sendMarkdownToChannel(channelId: string, text: string, workdir: string): Promise<void> };
+
+    await queue.sendMarkdownToChannel('ch', `Xong ${partA} ${partB}`, root);
+    await Promise.all(driveUploads);
+
+    assert.ok(uploadedTempPath, 'copyto should have been invoked');
+    assert.equal(fs.existsSync(path.dirname(uploadedTempPath!)), false, 'temp dir must be cleaned up');
+    assert.match(sent.slice(1)[0]!, /đang tải lên Google Drive.*mount\.zip/);
+    assert.ok(sent.slice(1)[1]!.includes(LINK));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

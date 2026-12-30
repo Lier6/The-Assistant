@@ -11,7 +11,10 @@ export {
   MAX_DISCORD_FILE_BYTES,
   MAX_DISCORD_TEXT_BYTES,
   MAX_DRIVE_FILE_BYTES,
+  PRINT_BUNDLE_EXTENSIONS,
   batchOutboundFiles,
+  buildZipArchive,
+  bundleOutboundPrintFiles,
   cleanupAttachmentDir,
   collectOutboundDiscordImages,
   collectOutboundFiles,
@@ -28,6 +31,7 @@ export {
   pruneStaleAttachmentDirs,
   stripFileMarkers,
   validateDiscordAttachmentUrl,
+  type BundlePrintFilesOptions,
   type CollectOutboundImagesOptions,
   type CollectOutboundFilesOptions,
   type CollectOutboundFilesResult,
@@ -42,6 +46,7 @@ export {
   type OutboundDiscordAttachment,
   type OutboundFileRef,
   type SkippedDiscordAttachment,
+  type ZipArchiveEntry,
 } from './attachments.ts';
 export {
   DriveUploadError,

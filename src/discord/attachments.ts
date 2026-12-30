@@ -24,6 +24,10 @@ export const MAX_DISCORD_FILES_PER_REPLY = 30;
 /** Memory guard only: Discord decides the real limit (20 MiB by default, more on boosted servers). */
 export const MAX_DISCORD_FILE_BYTES = 100 * 1024 * 1024;
 export const MAX_DRIVE_FILE_BYTES = 20 * 1024 * 1024 * 1024;
+export const PRINT_BUNDLE_EXTENSIONS: ReadonlySet<string> = new Set([
+  '.stl', '.3mf', '.obj', '.step', '.stp', '.gcode',
+]);
+const MAX_PRINT_BUNDLE_RAW_BYTES = 200 * 1024 * 1024;
 const ZIP_TAIL_BYTES = 16 * 1024 * 1024;
 const DISCORD_FILE_BATCH_BYTES = 20 * 1024 * 1024;
 export const DEFAULT_IMAGE_DOWNLOAD_TIMEOUT_MS = 15_000;
@@ -252,6 +256,22 @@ export interface OutboundFileRef {
   contentType: string;
   filePath: string;
   size: number;
+  /** Prebuilt in-memory payload (e.g. a bundled `.zip`); sent instead of reading `filePath`. */
+  data?: Uint8Array;
+  /** Original filenames packed into a bundled archive, used for Discord captions. */
+  bundledNames?: readonly string[];
+}
+
+export interface ZipArchiveEntry {
+  name: string;
+  data: Uint8Array;
+  compress?: boolean;
+  mtime?: Date;
+}
+
+export interface BundlePrintFilesOptions {
+  maxRawBytes?: number;
+  maxZipBytes?: number;
 }
 
 export interface CollectOutboundFilesResult {
@@ -1749,6 +1769,200 @@ export function collectOutboundFiles(options: CollectOutboundFilesOptions): Coll
   return result;
 }
 
+function toDosDateTime(date: Date): { dosTime: number; dosDate: number } {
+  const year = Math.min(2107, Math.max(1980, date.getFullYear()));
+  const month = date.getMonth() + 1;
+  const day = date.getDate();
+  const hours = date.getHours();
+  const minutes = date.getMinutes();
+  const seconds = Math.floor(date.getSeconds() / 2);
+  return {
+    dosTime: (hours << 11) | (minutes << 5) | seconds,
+    dosDate: ((year - 1980) << 9) | (month << 5) | day,
+  };
+}
+
+/** Builds a standard ZIP archive (UTF-8 filenames, DEFLATE or STORE) with zero npm dependencies. */
+export function buildZipArchive(entries: readonly ZipArchiveEntry[]): Buffer {
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const raw = Buffer.from(entry.data.buffer, entry.data.byteOffset, entry.data.byteLength);
+    const nameBuf = Buffer.from(entry.name, 'utf8');
+    const crc = zlib.crc32(raw) >>> 0;
+    let payload = raw;
+    let method = 0;
+    if (entry.compress !== false && raw.length > 0) {
+      const deflated = zlib.deflateRawSync(raw);
+      if (deflated.length < raw.length) {
+        payload = deflated;
+        method = 8;
+      }
+    }
+    const { dosTime, dosDate } = toDosDateTime(entry.mtime ?? new Date());
+    const flags = 0x0800; // UTF-8 filename flag
+
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4); // version needed
+    localHeader.writeUInt16LE(flags, 6);
+    localHeader.writeUInt16LE(method, 8);
+    localHeader.writeUInt16LE(dosTime, 10);
+    localHeader.writeUInt16LE(dosDate, 12);
+    localHeader.writeUInt32LE(crc, 14);
+    localHeader.writeUInt32LE(payload.length, 18);
+    localHeader.writeUInt32LE(raw.length, 22);
+    localHeader.writeUInt16LE(nameBuf.length, 26);
+    localHeader.writeUInt16LE(0, 28); // extra length
+    localParts.push(localHeader, nameBuf, payload);
+
+    const centralHeader = Buffer.alloc(46);
+    centralHeader.writeUInt32LE(0x02014b50, 0);
+    centralHeader.writeUInt16LE((3 << 8) | 20, 4); // version made by (Unix, 2.0)
+    centralHeader.writeUInt16LE(20, 6); // version needed
+    centralHeader.writeUInt16LE(flags, 8);
+    centralHeader.writeUInt16LE(method, 10);
+    centralHeader.writeUInt16LE(dosTime, 12);
+    centralHeader.writeUInt16LE(dosDate, 14);
+    centralHeader.writeUInt32LE(crc, 16);
+    centralHeader.writeUInt32LE(payload.length, 20);
+    centralHeader.writeUInt32LE(raw.length, 24);
+    centralHeader.writeUInt16LE(nameBuf.length, 28);
+    centralHeader.writeUInt16LE(0, 30); // extra length
+    centralHeader.writeUInt16LE(0, 32); // comment length
+    centralHeader.writeUInt16LE(0, 34); // disk number start
+    centralHeader.writeUInt16LE(0, 36); // internal file attrs
+    centralHeader.writeUInt32LE((0o100644 << 16) >>> 0, 38); // external file attrs
+    centralHeader.writeUInt32LE(offset, 42);
+    centralParts.push(centralHeader, nameBuf);
+
+    offset += localHeader.length + nameBuf.length + payload.length;
+  }
+
+  const centralDir = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4); // disk number
+  eocd.writeUInt16LE(0, 6); // central dir start disk
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralDir.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20); // comment length
+
+  return Buffer.concat([...localParts, centralDir, eocd]);
+}
+
+function derivePrintBundleBaseName(filenames: readonly string[]): string {
+  const stems = filenames.map((name) => {
+    const ext = path.extname(name);
+    return ext ? name.slice(0, -ext.length) : name;
+  });
+  let prefix = stems[0] ?? '';
+  for (let i = 1; i < stems.length && prefix.length > 0; i += 1) {
+    const stem = stems[i]!;
+    let len = 0;
+    const maxLen = Math.min(prefix.length, stem.length);
+    while (len < maxLen && prefix[len] === stem[len]) len += 1;
+    prefix = prefix.slice(0, len);
+  }
+  const atBoundary = stems.every(
+    (s) => s.length === prefix.length || /[-_. ]/.test(s[prefix.length]!),
+  );
+  if (!atBoundary) {
+    const lastSep = Math.max(
+      prefix.lastIndexOf('_'),
+      prefix.lastIndexOf('-'),
+      prefix.lastIndexOf('.'),
+      prefix.lastIndexOf(' '),
+    );
+    prefix = lastSep >= 0 ? prefix.slice(0, lastSep) : '';
+  }
+  prefix = prefix.replace(/[-_. ]+$/, '');
+  const cleaned = prefix
+    .replace(/[^a-zA-Z0-9._-]+/g, '_')
+    .replace(/^[._-]+|[._-]+$/g, '')
+    .slice(0, 48);
+  return cleaned.length >= 3 ? cleaned : '3d-models';
+}
+
+/**
+ * Bundles 2+ eligible 3D/print files into a single standard `.zip` archive placed at the
+ * position of the first print file. Single print files and non-print files stay unchanged.
+ */
+export function bundleOutboundPrintFiles(
+  files: readonly OutboundFileRef[],
+  options?: BundlePrintFilesOptions,
+): OutboundFileRef[] {
+  const printIndices: number[] = [];
+  for (let i = 0; i < files.length; i += 1) {
+    const file = files[i]!;
+    const ext = path.extname(file.filename).toLowerCase();
+    if (PRINT_BUNDLE_EXTENSIONS.has(ext) && file.size <= MAX_DISCORD_FILE_BYTES) {
+      printIndices.push(i);
+    }
+  }
+  if (printIndices.length < 2) return [...files];
+
+  const maxRawBytes = options?.maxRawBytes ?? MAX_PRINT_BUNDLE_RAW_BYTES;
+  const maxZipBytes = options?.maxZipBytes ?? MAX_DISCORD_FILE_BYTES;
+  const totalRawBytes = printIndices.reduce((sum, idx) => sum + files[idx]!.size, 0);
+  if (totalRawBytes > maxRawBytes) return [...files];
+
+  const entries: ZipArchiveEntry[] = [];
+  const usedEntryNames = new Set<string>();
+  try {
+    for (const idx of printIndices) {
+      const file = files[idx]!;
+      const ext = path.extname(file.filename);
+      const base = ext ? file.filename.slice(0, -ext.length) : file.filename;
+      const entryName = claimUniqueFilename(base, ext, usedEntryNames);
+      const data = file.data ?? fs.readFileSync(file.filePath);
+      const mtime = file.data ? new Date() : fs.statSync(file.filePath).mtime;
+      entries.push({
+        name: entryName,
+        data,
+        mtime,
+        compress: ext.toLowerCase() !== '.3mf',
+      });
+    }
+  } catch {
+    return [...files];
+  }
+
+  const zipData = buildZipArchive(entries);
+  if (zipData.length > maxZipBytes) return [...files];
+
+  const printIndexSet = new Set(printIndices);
+  const nonPrintFiles = files.filter((_, i) => !printIndexSet.has(i));
+  const usedNames = new Set(nonPrintFiles.map((f) => f.filename));
+  const bundledNames = entries.map((e) => e.name);
+  const baseName = derivePrintBundleBaseName(bundledNames);
+  const zipFilename = claimUniqueFilename(baseName, '.zip', usedNames);
+
+  const bundleRef: OutboundFileRef = {
+    filename: zipFilename,
+    contentType: 'application/zip',
+    filePath: '',
+    size: zipData.length,
+    data: zipData,
+    bundledNames,
+  };
+
+  const firstPrintIdx = printIndices[0]!;
+  const out: OutboundFileRef[] = [];
+  for (let i = 0; i < files.length; i += 1) {
+    if (i === firstPrintIdx) {
+      out.push(bundleRef);
+    } else if (!printIndexSet.has(i)) {
+      out.push(files[i]!);
+    }
+  }
+  return out;
+}
+
 /** Groups files into messages; a file above the default Discord limit goes alone. */
 export function batchOutboundFiles<T extends { size: number }>(files: readonly T[]): T[][] {
   const batches: T[][] = [];
@@ -1767,5 +1981,5 @@ export function batchOutboundFiles<T extends { size: number }>(files: readonly T
 }
 
 export function loadOutboundFile(file: OutboundFileRef): OutboundDiscordAttachment {
-  return { filename: file.filename, contentType: file.contentType, data: fs.readFileSync(file.filePath) };
+  return { filename: file.filename, contentType: file.contentType, data: file.data ?? fs.readFileSync(file.filePath) };
 }
