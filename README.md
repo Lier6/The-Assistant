@@ -16,7 +16,7 @@ Node.js 24+ · 0 npm dependencies · Outbound-only Discord · MIT License · Com
 
 ## What It Helps You Do
 
-- **Control projects from your phone:** send tasks in Discord threads, watch live progress cards, receive `@mention` alerts whenever the agent waits on you, share images/videos/workspace files (oversized files go through Google Drive if enabled; credential files are refused), and stop or adjust anytime.
+- **Control projects from your phone:** send tasks in Discord threads, watch live progress cards, receive `@mention` alerts whenever the agent waits on you, send up to 10 images per message (10 MB each), get images/videos/workspace files back (oversized files go through Google Drive if enabled; credential files are refused), and stop or adjust anytime.
 - **Safety-first by default:** new projects start in read-only `plan`; in `turbo`, git repos are edited in a separate worktree, dangerous commands require approval **before they run**, risky follow-ups pause for **Approve / Reject / Pause**, and only your allowlisted Discord User ID can control the bot.
 - **Save AI quota across CLIs:** with [the Core](https://github.com/Lier6/The-Core), easy questions go to light models and hard tasks to strong ones (or *plan first -> build second*), with quota-aware balancing, automatic failover, and queued auto-resume after quota resets.
 - **Built-in diff review & GitHub loop:** inspect changes on a signed diff review page with line comments, optional Merge/PR buttons, second-model read-only auto-review, and CI failure / PR comment follow-up cards.

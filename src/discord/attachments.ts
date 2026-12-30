@@ -10,7 +10,10 @@ export const ALLOWED_DISCORD_ATTACHMENT_HOSTS: ReadonlySet<string> = new Set([
   'media.discordapp.com',
 ]);
 
-export const MAX_DISCORD_IMAGES_PER_MESSAGE = 4;
+/** Images accepted from one user message; Discord itself allows at most 10 attachments. */
+export const MAX_DISCORD_IMAGES_PER_MESSAGE = 10;
+/** Images attached directly to a reply; the rest follow in size-limited batches. */
+const MAX_INLINE_REPLY_IMAGES = 4;
 export const MAX_DISCORD_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MiB
 export const MAX_DISCORD_FILES_PER_MESSAGE = 10;
 export const MAX_DISCORD_FILES_PER_REPLY = 30;
@@ -618,7 +621,7 @@ function isStrictlyContainedInAnyRoot(resolvedTarget: string, resolvedRoots: rea
 export function collectOutboundDiscordImages(
   options: CollectOutboundImagesOptions,
 ): OutboundDiscordAttachment[] {
-  const maxImages = Math.max(1, options.maxImages ?? MAX_DISCORD_IMAGES_PER_MESSAGE);
+  const maxImages = Math.max(1, options.maxImages ?? MAX_INLINE_REPLY_IMAGES);
   const maxBytes = Math.max(1024, options.maxBytes ?? MAX_DISCORD_IMAGE_BYTES);
   const homeDir = options.homeDir ?? os.homedir();
 

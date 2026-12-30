@@ -16,7 +16,7 @@ Node.js 24+ · 0 npm dependencies · Chỉ kết nối ra ngoài tới Discord �
 
 ## Nó giúp bạn làm được gì?
 
-- **Giao việc từ điện thoại:** nhắn trong thread Discord, xem thẻ tiến độ trực tiếp, nhận `@mention` đẩy khi agent chờ bạn, gửi ảnh/video/file trong workspace (file quá lớn gửi qua Google Drive nếu bật; chặn file chứa khóa hoặc mật khẩu), dừng hoặc đổi hướng bất cứ lúc nào.
+- **Giao việc từ điện thoại:** nhắn trong thread Discord, xem thẻ tiến độ trực tiếp, nhận `@mention` đẩy khi agent chờ bạn, gửi cho bot tối đa 10 ảnh mỗi tin (mỗi ảnh tối đa 10 MB), nhận lại ảnh/video/file trong workspace (file quá lớn gửi qua Google Drive nếu bật; chặn file chứa khóa hoặc mật khẩu), dừng hoặc đổi hướng bất cứ lúc nào.
 - **An toàn mặc định:** project mới bắt đầu ở `plan` (chỉ đọc); ở `turbo`, repo git được sửa trong worktree riêng, lệnh nguy hiểm phải duyệt **trước khi chạy**, bước tiếp theo rủi ro chờ **Approve / Reject / Pause**, và chỉ User ID Discord của bạn điều khiển được bot.
 - **Tiết kiệm quota AI đa CLI:** đi cùng [the Core](https://github.com/Lier6/The-Core/blob/main/README.vi.md), câu dễ sang model nhẹ, việc khó sang model mạnh (hoặc *lập kế hoạch trước -> thi công sau*), tự cân theo quota, tự đổi model khi lỗi và tự chạy lại khi quota reset.
 - **Review diff & vòng lặp GitHub tích hợp:** xem thay đổi trên trang review diff có link ký tên, comment theo dòng, nút Merge/Tạo PR tùy chọn, model thứ hai review chỉ đọc và thẻ sửa lỗi CI / comment PR.
