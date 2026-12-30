@@ -1,25 +1,28 @@
 /** Git operations behind the review page. Sensitive files are never shown, staged or pushed. */
 import { execFile } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { inspectPreExec } from '../policy/preexec-gate.ts';
 import { redactSecrets } from '../policy/redact.ts';
 import type { WorktreeRecord } from '../store/sqlite-store.ts';
 
 export const MAX_DIFF_CHARS = 400_000;
 
-export function run(bin: string, args: string[], cwd: string): Promise<{ code: number; stdout: string; stderr: string }> {
+export function run(bin: string, args: string[], cwd: string, env?: Record<string, string>): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
-    execFile(bin, args, { cwd, maxBuffer: 16 * 1024 * 1024, timeout: 120_000 }, (err, stdout, stderr) => {
+    execFile(bin, args, { cwd, maxBuffer: 16 * 1024 * 1024, timeout: 120_000, ...(env ? { env: { ...process.env, ...env } } : {}) }, (err, stdout, stderr) => {
       const code = err ? (typeof err.code === 'number' ? err.code : 1) : 0;
       resolve({ code, stdout: String(stdout), stderr: String(stderr) });
     });
   });
 }
 
-export const git = (cwd: string, args: string[]) =>
-  run('git', ['--no-optional-locks', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.quotePath=false', ...args], cwd);
+export const git = (cwd: string, args: string[], env?: Record<string, string>) =>
+  run('git', ['--no-optional-locks', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.quotePath=false', ...args], cwd, env);
 
-export async function gitOk(cwd: string, args: string[]): Promise<string> {
-  const res = await git(cwd, args);
+export async function gitOk(cwd: string, args: string[], env?: Record<string, string>): Promise<string> {
+  const res = await git(cwd, args, env);
   if (res.code !== 0) throw new Error(redactSecrets((res.stderr || res.stdout).trim().slice(0, 500)));
   return res.stdout;
 }
@@ -48,12 +51,39 @@ export async function readWorktreeDiff(wt: WorktreeRecord): Promise<{ diff: stri
   return { diff: redactSecrets(diff), hidden };
 }
 
-export async function commitWorktree(wt: WorktreeRecord): Promise<void> {
-  const cwd = wt.worktreePath;
-  const changed = [
+/** Uncommitted files that may be stored in git. */
+async function changedFiles(cwd: string): Promise<string[]> {
+  return [
     ...lines(await gitOk(cwd, ['diff', '--no-renames', '--name-only', '-z', 'HEAD', '--'])),
     ...lines(await gitOk(cwd, ['ls-files', '--others', '--exclude-standard', '-z'])),
   ].filter((f) => !isSensitive(f));
+}
+
+/** Stores the current files as a git tree, uncommitted ones included, without touching the real index or any branch. */
+export async function snapshotTree(cwd: string): Promise<string> {
+  const changed = await changedFiles(cwd);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ca-review-index-'));
+  try {
+    const env = { GIT_INDEX_FILE: path.join(dir, 'index') };
+    await gitOk(cwd, ['read-tree', 'HEAD'], env);
+    if (changed.length > 0) await gitOk(cwd, ['add', '-A', '--', ...changed], env);
+    return (await gitOk(cwd, ['write-tree'], env)).trim();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** Diff between two snapshots; null when git no longer has the older one. */
+export async function readTreeDiff(cwd: string, from: string, to: string): Promise<string | null> {
+  if ((await git(cwd, ['cat-file', '-e', `${from}^{tree}`])).code !== 0) return null;
+  const files = lines(await gitOk(cwd, ['diff', '--no-renames', '--name-only', '-z', from, to, '--'])).filter((f) => !isSensitive(f));
+  if (files.length === 0) return '';
+  return redactSecrets(await gitOk(cwd, ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', from, to, '--', ...files]));
+}
+
+export async function commitWorktree(wt: WorktreeRecord): Promise<void> {
+  const cwd = wt.worktreePath;
+  const changed = await changedFiles(cwd);
   if (changed.length === 0) return;
   await gitOk(cwd, ['add', '-A', '--', ...changed]);
   await gitOk(cwd, ['commit', '-m', `Agent changes on ${wt.branchName}`]);

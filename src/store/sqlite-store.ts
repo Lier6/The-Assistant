@@ -238,6 +238,15 @@ export interface UpsertProjectInput {
   splitStrategy?: ProjectSplitStrategy;
 }
 
+/** What the last auto-review of one worktree, or of one thread's repositories, said and covered. */
+export interface ReviewState {
+  /** FAIL verdicts in a row. */
+  failures: number;
+  review: string;
+  /** Git tree the review covered; null when it did not see everything. */
+  reviewedTree: string | null;
+}
+
 export interface WorktreeRecord {
   id: string;
   projectId: string | null;
@@ -1695,6 +1704,19 @@ export class AssistantStore {
     this.db
       .prepare("UPDATE task_queue SET review = CASE WHEN review IS NULL THEN ? ELSE review || char(10) || ? END WHERE run_id = ?")
       .run(text, text, runId);
+  }
+
+  getReviewState(subject: string): ReviewState | null {
+    const row = this.db
+      .prepare('SELECT failures, review, reviewed_tree FROM review_state WHERE subject = ?')
+      .get(subject) as { failures: number; review: string; reviewed_tree: string | null } | undefined;
+    return row ? { failures: row.failures, review: row.review, reviewedTree: row.reviewed_tree } : null;
+  }
+
+  saveReviewState(subject: string, state: ReviewState): void {
+    this.db
+      .prepare('INSERT OR REPLACE INTO review_state (subject, failures, review, reviewed_tree, updated_at) VALUES (?, ?, ?, ?, ?)')
+      .run(subject, state.failures, state.review, state.reviewedTree, new Date().toISOString());
   }
 
   /** Finished turns of a thread, newest first, with the reply from each run's last handoff. */

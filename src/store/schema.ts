@@ -268,6 +268,14 @@ CREATE VIRTUAL TABLE IF NOT EXISTS session_recall_fts USING fts5(
   tokenize = 'unicode61'
 );
 
+CREATE TABLE IF NOT EXISTS review_state (
+  subject TEXT PRIMARY KEY,
+  failures INTEGER NOT NULL,
+  review TEXT NOT NULL,
+  reviewed_tree TEXT,
+  updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_handoffs_run_id ON handoffs(run_id, step_index);
 CREATE INDEX IF NOT EXISTS idx_hitl_status ON hitl_queue(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_event_logs_run_id ON event_logs(run_id, id);

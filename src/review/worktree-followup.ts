@@ -11,7 +11,7 @@ import type { AssistantStore, TaskQueueRecord, WorktreeRecord } from '../store/s
 import type { EditRequests } from './edit-requests.ts';
 import type { GithubTaskRequest, ReviewComment } from './review-server.ts';
 import { findRepos, readRepoChange, snapshotRepos, type RepoChange, type RepoSnapshot } from './repo-changes.ts';
-import { readWorktreeDiff } from './worktree-diff.ts';
+import { readTreeDiff, readWorktreeDiff, snapshotTree } from './worktree-diff.ts';
 
 export interface ReviewTargetHint {
   model?: string;
@@ -100,6 +100,43 @@ function buildReviewCandidates(
 /** Diff characters sent to the reviewer in one go. */
 const MAX_REVIEW_CHARS = 100_000;
 const MAX_REVIEW_REPLY_CHARS = 6_000;
+/** FAIL verdicts in a row after which the owner is asked whether to go on. */
+const MAX_FAILURES = 2;
+
+/** Without a bar for FAIL a reviewer always finds one more thing, and "review, fix" never ends. */
+function reviewPrompt(round: { previous: boolean; onlyNew: boolean }): string {
+  return [
+    'Review the diff in the untrusted input for correctness bugs, security problems and missing tests.',
+    'Read-only: do not edit files or run commands. Read the changed files in the checkout when the diff alone does not settle a point.',
+    '',
+    'A finding is blocking only if ordinary use hits it and it gives a wrong result, a crash or data loss, leaks a secret,',
+    'lets untrusted input run something, or breaks what worked before. It must name a concrete input and the wrong outcome,',
+    'and you must have followed that input through the current code. Anything else is a suggestion: missing tests, style,',
+    'unlikely input, anything you could not confirm. For a heuristic (pattern list, parser, classifier), one more input it',
+    'misses is a suggestion unless people type it in ordinary use.',
+    ...(round.previous
+      ? [
+          '',
+          'This change was reviewed before; "previous_review" is that review. Check each blocking finding in it against the',
+          'current code and repeat those that still hold. Drop a finding that turns out to be wrong.',
+          ...(round.onlyNew
+            ? [
+                'The diff holds only what changed since. Besides the old findings, only problems these changes introduce can block;',
+                'a new remark about older code is a suggestion, unless it loses data or leaks a secret.',
+              ]
+            : []),
+        ]
+      : []),
+    '',
+    'Put the review in "reply", in Vietnamese, at most 8 bullets. Start it with "VERDICT: FAIL" if there is a blocking finding,',
+    'otherwise with "VERDICT: PASS", even when there are suggestions. Blocking findings come first and start with "[Chặn]";',
+    'then at most 3 suggestions, starting with "[Góp ý]".',
+  ].join('\n');
+}
+
+const stopNote = (failures: number): string =>
+  `⏸️ **Đã FAIL ${failures} lần liên tiếp, nên dừng lại xem hướng làm.** Bạn chọn: nhắn \`fix\` để sửa tiếp lỗi [Chặn], ` +
+  'nhận bản hiện tại, hoặc bảo bot làm lại theo cách đơn giản hơn.';
 
 export interface ReviewDeps {
   store: AssistantStore;
@@ -124,8 +161,25 @@ export function createWorktreeFollowup(deps: ReviewDeps & { linkFor?: (worktreeI
     if (deps.linkFor) await deps.send(input.channelId, `🔎 Review diff: <${deps.linkFor(wt.id)}>`);
     deps.store.appendTaskReview(input.runId, `Diff: \`git diff ${wt.baseSha}\` in ${wt.worktreePath} (branch ${wt.branchName})`);
     if (!deps.autoReview) return;
-    const { diff } = await readWorktreeDiff(wt);
-    await reviewDiffs(deps, { ...input, reviewId: `${input.runId}-review`, cwd: wt.worktreePath, diffs: [{ source: wt.branchName, diff }] });
+    // A worktree given a new base starts over.
+    const subject = `worktree:${wt.id}:${wt.baseSha}`;
+    const reviewedTree = deps.store.getReviewState(subject)?.reviewedTree;
+    // Without a snapshot the whole diff is reviewed, now and next time.
+    const tree = await snapshotTree(wt.worktreePath).catch((err) => {
+      const reason = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 300);
+      deps.onLog?.('warn', 'review_snapshot_failed', `Cannot snapshot ${wt.branchName}: ${reason}`);
+      return undefined;
+    });
+    const newDiff = reviewedTree && tree ? await readTreeDiff(wt.worktreePath, reviewedTree, tree) : null;
+    await reviewDiffs(deps, {
+      ...input,
+      reviewId: `${input.runId}-review`,
+      cwd: wt.worktreePath,
+      diffs: [{ source: wt.branchName, diff: newDiff ?? (await readWorktreeDiff(wt)).diff }],
+      subject,
+      ...(tree ? { tree } : {}),
+      onlyNew: newDiff !== null,
+    });
   };
 }
 
@@ -186,8 +240,12 @@ export function createRepoFollowup(deps: ReviewDeps & {
         await deps.send(input.channelId, links.join('\n').slice(0, 1900));
       }
       if (!deps.autoReview) return;
+      const threadId = input.taskId ? deps.store.getTask(input.taskId)?.threadId : null;
       await reviewDiffs(deps, {
         ...input,
+        ...(threadId ? { subject: `thread:${threadId}:${changes.map((c) => c.repo).sort().join('|')}` } : {}),
+        // These diffs only ever hold the changes of one turn.
+        onlyNew: true,
         reviewId: `${input.runId}-repo-review`,
         cwd: changes[0]!.repo,
         diffs: changes.map((c) => ({ source: c.name, diff: c.diff })),
@@ -198,12 +256,22 @@ export function createRepoFollowup(deps: ReviewDeps & {
 
 async function reviewDiffs(
   deps: ReviewDeps,
-  input: FollowupInput & { reviewId: string; cwd: string; diffs: Array<{ source: string; diff: string }> },
+  input: FollowupInput & {
+    reviewId: string;
+    cwd: string;
+    diffs: Array<{ source: string; diff: string }>;
+    /** What earlier reviews are looked up by; without it every review stands alone. */
+    subject?: string;
+    tree?: string;
+    onlyNew: boolean;
+  },
 ): Promise<void> {
   const diffs = input.diffs.filter((d) => d.diff.trim());
   if (diffs.length === 0) return;
   const limit = reviewCharLimit(diffs.map((d) => d.diff.length));
   const cut = diffs.filter((d) => d.diff.length > limit).map((d) => d.source);
+
+  const previous = input.subject ? deps.store.getReviewState(input.subject) : null;
 
   const candidates = buildReviewCandidates(deps, input.workerName, (deps.nowFn ?? Date.now)());
   const failedQuotaDrivers: string[] = [];
@@ -229,17 +297,16 @@ async function reviewDiffs(
         runId: i === 0 ? input.reviewId : `${input.reviewId}-${candidate.key}`,
         ...(targetHint?.model ? { model: targetHint.model } : {}),
         ...(targetHint?.groupId ? { groupId: targetHint.groupId } : {}),
-        prompt: [
-          'Review the diff in the untrusted input for correctness bugs, security problems and missing tests.',
-          'Read-only: do not edit files or run commands. Put the review in "reply", in Vietnamese, at most 8 bullets,',
-          'and start it with "VERDICT: PASS" or "VERDICT: FAIL".',
-        ].join(' '),
+        prompt: reviewPrompt({ previous: previous !== null, onlyNew: input.onlyNew }),
         cwd: input.cwd,
         mode: 'plan',
         allowEdits: false,
         conversational: true,
         allowPlainTextChatFallback: true,
-        untrustedInputs: diffs.map((d) => ({ label: 'worktree_diff', source: d.source, content: d.diff.slice(0, limit) })),
+        untrustedInputs: [
+          ...diffs.map((d) => ({ label: 'worktree_diff', source: d.source, content: d.diff.slice(0, limit) })),
+          ...(previous ? [{ label: 'previous_review', source: 'auto-review', content: previous.review }] : []),
+        ],
       });
       break;
     } catch (err) {
@@ -279,14 +346,21 @@ async function reviewDiffs(
     throw lastErr;
   }
 
-  const review = redactSecrets((result.handoff.reply || result.handoff.summary).trim());
+  const review = redactSecrets((result.handoff.reply || result.handoff.summary).trim()).slice(0, MAX_REVIEW_REPLY_CHARS);
+  const verdict = /VERDICT:\W*(PASS|FAIL)/i.exec(review)?.[1]?.toUpperCase();
+  const failures = verdict === 'FAIL' ? (previous?.failures ?? 0) + 1 : 0;
+  if (input.subject && verdict) {
+    // A diff that was cut has unread parts, so the next review must get all of it again.
+    deps.store.saveReviewState(input.subject, { failures, review, reviewedTree: cut.length === 0 ? input.tree ?? null : null });
+  }
+  const stop = failures >= MAX_FAILURES ? `\n${stopNote(failures)}` : '';
   const via = failedQuotaDrivers.length > 0
     ? ` *(${result.adapter} — tự chuyển sau khi ${failedQuotaDrivers.join(', ')} hết quota)*`
     : ` *(${result.adapter})*`;
   const note = cut.length > 0 ? `\n⚠️ Diff dài, mới soát phần đầu của: ${cut.join(', ')}.` : '';
   // Before sending: a Discord error must not hide the findings from the next turn.
-  deps.store.appendTaskReview(input.runId, `Auto-review (${result.adapter}):${note}\n${review.slice(0, MAX_REVIEW_REPLY_CHARS)}`);
-  const text = `🧐 **Auto-review**${via}${note}\n${review.slice(0, MAX_REVIEW_REPLY_CHARS)}`;
+  deps.store.appendTaskReview(input.runId, `Auto-review (${result.adapter}):${note}${stop}\n${review}`);
+  const text = `🧐 **Auto-review**${via}${note}\n${review}${stop}`;
   for (const part of splitDiscordMarkdown(text)) await deps.send(input.channelId, part);
 }
 
