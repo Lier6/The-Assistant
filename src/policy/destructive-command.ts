@@ -16,6 +16,17 @@ interface Simple {
 
 const MAX_DEPTH = 6;
 
+const SHELL_OPTION = '[abefhiklmnprstuvxBCEHPT]';
+/** `-c`, also bundled with other shell options: `-lc`, `-ce`. */
+export const SHELL_COMMAND_FLAG = new RegExp(`^-${SHELL_OPTION}*c${SHELL_OPTION}*$`);
+
+/** The script a shell runs for `-c`, or undefined when there is no such flag. */
+export function shellScript(args: readonly string[]): string | undefined {
+  const flag = args.findIndex((a) => SHELL_COMMAND_FLAG.test(a));
+  if (flag < 0) return undefined;
+  return args.slice(flag + 1).find((a) => !/^[-+]/.test(a)) ?? '';
+}
+
 /** Splits a shell command line into simple commands. Substitutions are returned as commands too. */
 function parse(source: string, depth: number): Simple[] {
   const out: Simple[] = [];
@@ -23,14 +34,18 @@ function parse(source: string, depth: number): Simple[] {
   let word: string | null = null;
   /** What the next word is: a redirect target (dropped), a here-string, or a heredoc delimiter. */
   let expect: '' | 'redirect' | 'herestring' | 'heredoc' = '';
-  const heredocs: Array<{ delimiter: string; owner: Simple }> = [];
+  const heredocs: Array<{ delimiter: string; owner: Simple; literal: boolean }> = [];
+  /** Whether the current word was quoted: a quoted heredoc delimiter makes its body plain text. */
+  let quoted = false;
   let piped: string[] | undefined;
   let i = 0;
 
   const endWord = (): void => {
+    const literal = quoted;
+    quoted = false;
     if (word === null) return;
     if (expect === 'herestring') current.stdin.push(word);
-    else if (expect === 'heredoc') heredocs.push({ delimiter: word, owner: current });
+    else if (expect === 'heredoc') heredocs.push({ delimiter: word, owner: current, literal });
     else if (expect === '') current.words.push(word);
     expect = '';
     word = null;
@@ -53,43 +68,75 @@ function parse(source: string, depth: number): Simple[] {
   const nested = (inner: string): void => {
     if (depth < MAX_DEPTH) out.push(...parse(inner, depth + 1));
   };
-  /** Reads `$( … )` or a backtick pair starting at `i`; returns false when neither starts there. */
-  const substitution = (): boolean => {
-    if (source[i] === '`') {
-      const end = source.indexOf('`', i + 1);
-      const stop = end < 0 ? source.length : end;
-      nested(source.slice(i + 1, stop));
-      i = stop;
-      return true;
+  /** Reads `$( … )` or a backtick pair at `at`; returns where it ends, or -1 when neither starts there. */
+  const substitutionAt = (text: string, at: number): number => {
+    if (text[at] === '`') {
+      const end = text.indexOf('`', at + 1);
+      const stop = end < 0 ? text.length : end;
+      nested(text.slice(at + 1, stop));
+      return stop;
     }
-    if (source[i] !== '$' || source[i + 1] !== '(') return false;
+    if (text[at] !== '$' || text[at + 1] !== '(') return -1;
+    let level = 0;
+    let j = at + 1;
+    for (; j < text.length; j++) {
+      if (text[j] === '(') level++;
+      else if (text[j] === ')' && --level === 0) break;
+    }
+    nested(text.slice(at + 2, j));
+    return j;
+  };
+  const substitution = (): boolean => {
+    const end = substitutionAt(source, i);
+    if (end >= 0) i = end;
+    return end >= 0;
+  };
+  /** Runs the substitutions in text the shell expands but does not split: `${…}`, heredoc bodies. */
+  const expansions = (text: string): void => {
+    for (let at = 0; at < text.length; at++) {
+      if (text[at] === '\\') at++;
+      else at = Math.max(at, substitutionAt(text, at));
+    }
+  };
+  /** Reads `${ … }` whole, so its braces do not split the command it is part of. */
+  const parameter = (): boolean => {
+    if (source[i] !== '$' || source[i + 1] !== '{') return false;
     let level = 0;
     let j = i + 1;
     for (; j < source.length; j++) {
-      if (source[j] === '(') level++;
-      else if (source[j] === ')' && --level === 0) break;
+      if (source[j] === '{') level++;
+      else if (source[j] === '}' && --level === 0) break;
     }
-    nested(source.slice(i + 2, j));
+    expansions(source.slice(i + 2, j));
+    word = (word ?? '') + source.slice(i, j + 1);
     i = j;
     return true;
   };
+  /** `{` and `}` group commands only when they stand alone; otherwise they are part of a word. */
+  const groupBrace = (): boolean =>
+    (source[i] === '{' || source[i] === '}') && word === null && /^[\s;&|)<>]?$/.test(source[i + 1] ?? '');
 
   for (; i < source.length; i++) {
     const ch = source[i]!;
     if (ch === "'") {
+      quoted = true;
       const end = source.indexOf("'", i + 1);
       const stop = end < 0 ? source.length : end;
       word = (word ?? '') + source.slice(i + 1, stop);
       i = stop;
     } else if (ch === '"') {
+      quoted = true;
       word ??= '';
       for (i++; i < source.length && source[i] !== '"'; i++) {
         if (source[i] === '\\' && /["\\$`\n]/.test(source[i + 1] ?? '')) word += source[++i];
         else if (!substitution()) word += source[i];
       }
     } else if (ch === '\\') {
+      quoted = true;
       const next = source[++i] ?? '';
       if (next !== '\n') word = (word ?? '') + next;
+    } else if (parameter()) {
+      continue;
     } else if (substitution()) {
       word ??= '';
     } else if (ch === ' ' || ch === '\t') {
@@ -99,7 +146,7 @@ function parse(source: string, depth: number): Simple[] {
     } else if (ch === '\n') {
       endCommand();
       // Heredoc bodies start on the line after the one that declared them.
-      for (const { delimiter, owner } of heredocs.splice(0)) {
+      for (const { delimiter, owner, literal } of heredocs.splice(0)) {
         const lines: string[] = [];
         while (i + 1 < source.length) {
           const end = source.indexOf('\n', i + 1);
@@ -109,7 +156,9 @@ function parse(source: string, depth: number): Simple[] {
           if (line.trim() === delimiter) break;
           lines.push(line);
         }
-        owner.stdin.push(lines.join('\n'));
+        const body = lines.join('\n');
+        if (!literal) expansions(body);
+        owner.stdin.push(body);
       }
     } else if (ch === '<' || ch === '>') {
       if (word !== null && /^\d+$/.test(word)) word = null;
@@ -128,14 +177,8 @@ function parse(source: string, depth: number): Simple[] {
       const or = source[i + 1] === '|';
       if (or) i++;
       endCommand(!or);
-    } else if (/[;&(){}]/.test(ch)) {
-      // `{}` on its own is an argument (find, xargs), not a group.
-      if (ch === '{' && source[i + 1] === '}') {
-        word = (word ?? '') + '{}';
-        i++;
-      } else {
-        endCommand();
-      }
+    } else if (/[;&()]/.test(ch) || groupBrace()) {
+      endCommand();
     } else {
       word = (word ?? '') + ch;
     }
@@ -162,7 +205,7 @@ const SQL_CLIENTS = new Set([
 /** Programs that run another program named later in their own arguments. */
 const WRAPPERS = new Set([
   'env', 'xargs', 'sudo', 'doas', 'nohup', 'nice', 'ionice', 'time', 'timeout', 'stdbuf', 'setsid',
-  'command', 'exec', 'builtin', 'flock', 'watch', 'parallel', 'npx', 'bunx', 'find', 'su', 'ssh',
+  'command', 'exec', 'builtin', 'flock', 'watch', 'parallel', 'npx', 'bunx', 'su', 'ssh',
 ]);
 const KEYWORDS = new Set(['if', 'then', 'else', 'elif', 'while', 'until', 'do', '!']);
 const TARGETS = new Set([
@@ -193,8 +236,10 @@ const COMPOSE_FLAGS = new Set([
 ]);
 const PACKAGE_FLAGS = new Set([
   '--registry', '--tag', '--access', '--otp', '--userconfig', '--prefix', '--cache', '--loglevel',
-  '-w', '--workspace', '-C', '--dir', '--filter', '-F', '--cwd',
+  '--workspace', '-C', '--dir', '--filter', '-F', '--cwd',
 ]);
+/** `-w <name>` picks a workspace in npm; in pnpm it is the value-less `--workspace-root`. */
+const NPM_FLAGS = new Set([...PACKAGE_FLAGS, '-w']);
 const GH_FLAGS = new Set(['-R', '--repo', '--hostname']);
 
 /** True when SQL text drops or truncates something, or deletes rows without a WHERE clause. */
@@ -209,19 +254,36 @@ function destructiveSql(sql: string): boolean {
   );
 }
 
+/**
+ * The value of the last dry-run flag before `--`; a bare `--dry-run` reads as `true`. Undefined when
+ * there is none. `--dry-run false` counts as false, as npm reads it that way.
+ */
+function dryRun(args: string[]): string | undefined {
+  let value: string | undefined;
+  const end = args.indexOf('--');
+  for (let i = 0; i < (end < 0 ? args.length : end); i++) {
+    const arg = args[i]!;
+    if (arg === '--no-dry-run') value = 'false';
+    else if (arg === '--dry-run') value = args[i + 1] === 'false' ? 'false' : 'true';
+    else if (arg.startsWith('--dry-run=')) value = arg.slice(10);
+  }
+  return value;
+}
+
 function destructiveProgram(name: string, args: string[]): boolean {
   switch (name) {
     case 'terraform':
     case 'tofu':
     case 'terragrunt': {
       const words = positionals(args, new Set());
-      const verb = words[0] === 'run-all' ? words[1] : words[0];
+      const wrapped = words[0] === 'run-all' || (name === 'terragrunt' && words[0] === 'run');
+      const verb = words[wrapped ? 1 : 0];
       return verb === 'destroy' || verb === 'apply';
     }
     case 'kubectl':
     case 'oc': {
       const verb = positionals(args, KUBE_FLAGS)[0];
-      return verb === 'delete' || verb === 'drain';
+      return (verb === 'delete' || verb === 'drain') && !/^(client|server)$/.test(dryRun(args) ?? '');
     }
     case 'helm':
       return ['uninstall', 'delete', 'del', 'un'].includes(positionals(args, KUBE_FLAGS)[0] ?? '');
@@ -238,11 +300,12 @@ function destructiveProgram(name: string, args: string[]): boolean {
     case 'pnpm':
     case 'yarn':
     case 'bun': {
-      const words = positionals(args, PACKAGE_FLAGS);
+      const words = positionals(args, name === 'npm' ? NPM_FLAGS : PACKAGE_FLAGS);
       if (words[0] === 'npm') words.shift(); // yarn npm publish
       if (words[0] === 'workspace') words.splice(0, 2); // yarn workspace <name> publish
       if (words[0] === 'workspaces' && words[1] === 'foreach') return words.includes('publish');
-      return words[0] === 'publish' || words[0] === 'unpublish';
+      if (words[0] === 'publish') return name === 'yarn' || dryRun(args) !== 'true';
+      return words[0] === 'unpublish';
     }
     case 'gh': {
       const [group, verb] = positionals(args, GH_FLAGS);
@@ -279,11 +342,28 @@ function destructiveSimple({ words, stdin: own, piped = [] }: Simple, depth: num
   const recurse = (text: string): boolean => depth < MAX_DEPTH && inspect(text, depth + 1);
 
   if (SHELLS.has(name)) {
-    const flag = args.findIndex((a) => /^-[a-zA-Z]*c$/.test(a));
-    if (flag >= 0) return recurse(args[flag + 1] ?? '');
-    return stdin.some(recurse);
+    const script = shellScript(args);
+    return script === undefined ? stdin.some(recurse) : recurse(script);
   }
   if (name === 'eval') return recurse(args.join(' '));
+  if (name === 'command' && /^-[a-zA-Z]*[vV]/.test(args[0] ?? '')) return false; // a lookup
+  const runInner = (rest: string[]): boolean => {
+    const next = rest.findIndex((a) => TARGETS.has(basename(a)));
+    return next >= 0 && destructiveSimple({ words: rest.slice(next), stdin }, depth + 1);
+  };
+  if (name === 'find') {
+    return args.some((a, at) => /^-(exec|ok)(dir)?$/.test(a) && runInner(args.slice(at + 1)));
+  }
+
+  // `npm exec`, `npm x`, `bun x` and `npx` run another program, or a command line given to `-c`.
+  const verb = name === 'npm' || name === 'bun' ? positionals(args, PACKAGE_FLAGS)[0] : undefined;
+  const execs = verb === 'x' || (name === 'npm' && verb === 'exec');
+  if (execs || name === 'npx') {
+    const call = args.findIndex((a) => a === '-c' || a === '--call');
+    const line = call >= 0 ? args[call + 1] : args.find((a) => a.startsWith('--call='))?.slice(7);
+    if (line !== undefined && recurse(line)) return true;
+    if (execs && runInner(args.slice(args.indexOf(verb!) + 1))) return true;
+  }
 
   // A program run by a wrapper, or inside a container or pod.
   const runsInside = ['docker', 'podman', 'kubectl', 'oc', 'docker-compose', 'pnpm', 'yarn'].includes(name)
@@ -293,8 +373,7 @@ function destructiveSimple({ words, stdin: own, piped = [] }: Simple, depth: num
     const rest = args.slice(runsInside + 1);
     // `su -c "…"` and `ssh host "…"` carry a whole command line in one argument.
     if ((name === 'su' || name === 'ssh' || name === 'watch') && rest.some((a) => /\s/.test(a) && recurse(a))) return true;
-    const next = rest.findIndex((a) => TARGETS.has(basename(a)));
-    if (next >= 0 && destructiveSimple({ words: rest.slice(next), stdin }, depth + 1)) return true;
+    if (runInner(rest)) return true;
     if (WRAPPERS.has(name)) return false;
   }
 
@@ -312,4 +391,31 @@ function inspect(command: string, depth: number): boolean {
 
 export function isDestructiveCommand(command: string): boolean {
   return inspect(command, 0);
+}
+
+/** Programs that pass their arguments on unchanged, so approving the line covers the inner program. */
+const PASS_THROUGH = new Set(['env', 'sudo', 'nohup', 'nice', 'time', 'timeout', 'stdbuf', 'setsid', 'command', 'exec']);
+
+/**
+ * Every argv a shell line starts, so that an approval of the line can be matched exactly when a shim
+ * later asks about one of its programs. Program names are reduced to their basename.
+ */
+export function commandArgvs(line: string, depth = 0): string[][] {
+  const out: string[][] = [];
+  for (const { words } of parse(line, depth)) {
+    let start = 0;
+    while (start < words.length && (/^[A-Za-z_]\w*\+?=/.test(words[start]!) || KEYWORDS.has(words[start]!))) start++;
+    let argv = words.slice(start);
+    while (argv.length > 0) {
+      const name = basename(argv[0]!);
+      out.push([name, ...argv.slice(1)]);
+      const script = SHELLS.has(name) ? shellScript(argv.slice(1)) : undefined;
+      if (script !== undefined && depth < MAX_DEPTH) out.push(...commandArgvs(script, depth + 1));
+      if (!PASS_THROUGH.has(name)) break;
+      const next = argv.findIndex((a, at) => at > 0 && TARGETS.has(basename(a)));
+      if (next < 0) break;
+      argv = argv.slice(next);
+    }
+  }
+  return out;
 }

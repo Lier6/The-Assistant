@@ -75,3 +75,30 @@ test('everyday and read-only commands stay auto-approved', () => {
     'docker run --rm alpine echo hi', 'psql -c "ALTER TABLE t ALTER COLUMN a DROP NOT NULL"',
   ]);
 });
+
+test('variables, odd shell flags and runners do not hide them', () => {
+  expectAll('HITL_REQUIRED', [
+    'kubectl -n ${NS} delete pod x', 'terraform -chdir=${TF_DIR} destroy', 'psql ${DB_URL} -c "DROP TABLE t"',
+    'echo ${X:-$(terraform destroy)}', '{ terraform destroy; }', 'f() { npm publish; }',
+    'cat <<EOF > f\n$(terraform destroy)\nEOF', 'cat <<EOF > f\n`npm publish`\nEOF',
+    'pnpm -w publish', 'npm exec -- terraform destroy', 'npm x terraform destroy',
+    'npm exec wrangler d1 execute db --command "DROP TABLE t"', 'bun x wrangler d1 execute db --command "DROP TABLE t"',
+    'npx -c "terraform destroy"', 'npm exec --call="helm uninstall web"', 'terragrunt run --all destroy',
+    "bash -ce 'terraform destroy'", "bash -o pipefail -ec 'terraform destroy'",
+    'find . -name x -exec dropdb app ;', 'command dropdb app',
+  ]);
+});
+
+test('lookups and dry runs stay auto-approved, anything that turns the dry run off does not', () => {
+  expectAll('AUTO_APPROVE', [
+    'command -v dropdb', 'find . -name dropdb', 'npm install x', 'echo ${HOME}', 'cat <<\'EOF\' > f\n$(terraform destroy)\nEOF',
+    'cat <<EOF > f\n\\$(terraform destroy)\nEOF',
+    'kubectl delete pod x --dry-run=client', 'kubectl delete -f a.yml --dry-run=server',
+    'npm publish --dry-run', 'pnpm publish --dry-run=true', 'bun publish --dry-run',
+  ]);
+  expectAll('HITL_REQUIRED', [
+    'kubectl delete pod x --dry-run=none', 'kubectl delete pod x --dry-run=client --dry-run=none',
+    'kubectl exec p -- kubectl delete pod x', 'npm publish --dry-run=false', 'npm publish --dry-run false',
+    'npm publish --dry-run --no-dry-run', 'npm publish -- --dry-run',
+  ]);
+});

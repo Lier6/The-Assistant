@@ -191,15 +191,16 @@ Inside any project-bound channel or thread, you can type plain English or Vietna
 - `agy`: native `PreToolUse` plugin hook (created/removed dynamically) plus shims.
 - `codex`: `PATH`/`SHELL` (`bash`/`sh`/`zsh`) + fast-filtered shims for `node`/`python`/`python3`/`perl`/`ruby`.
 - Catches absolute paths (`/bin/rm`, `/usr/bin/git push`) and script deletions (`os.remove`, `shutil.rmtree`, `fs.rmSync`, `find -delete`, `shred`).
-- Suppresses duplicate prompts for 15s when an approved wrapper command runs inner tools.
+- Suppresses duplicate prompts for 15s when an approved wrapper command runs inner tools: only that exact line, or an inner program with **exactly the same arguments**. A narrower, wider or different command asks again.
 
 **Commands that destroy or publish outside the worktree** (`src/policy/destructive-command.ts`) always need approval:
 
 - Infrastructure: `terraform`/`tofu`/`terragrunt` `apply`, `destroy`; `kubectl delete`, `drain`; `helm uninstall`; `docker compose down -v`, `docker … prune`, `docker volume rm`.
 - Databases (`psql`, `sqlite3`, `mysql`, `duckdb`, `wrangler d1`…): `DROP`, `TRUNCATE`, `DELETE` without `WHERE`, `dropdb`.
 - Publishing & GitHub: `npm`/`pnpm`/`yarn`/`bun publish`; `gh pr merge`, `gh repo delete`, `gh release delete`, `gh api -X DELETE`.
+- Dry runs do not ask: `kubectl delete|drain --dry-run=client|server`, `npm`/`pnpm`/`bun publish --dry-run`.
 
-The gate reads the line as a shell would (leading flags, `&&`, `;`, pipes, heredocs, `bash -c`, `docker exec`…), so `grep "DROP TABLE" src`, `terraform plan`, `kubectl get` and `SELECT` still run straight away. For `agy`/`codex` these programs get `PATH` shims through `SHIMMED_COMMANDS`.
+The gate reads the line as a shell would (leading flags, `&&`, `;`, pipes, heredocs, `${VAR}`, `bash -c`, `docker exec`, `npm exec`, `find -exec`…), so `grep "DROP TABLE" src`, `terraform plan`, `kubectl get` and `SELECT` still run straight away. For `agy`/`codex` these programs get `PATH` shims through `SHIMMED_COMMANDS`.
 
 **Known limits** (a safety net against mistakes, not a sandbox):
 

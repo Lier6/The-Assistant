@@ -1,6 +1,6 @@
 /** Runs inside the worker: Claude Code `PreToolUse` hook (--hook), agy `PreToolUse` hook (--agy-hook), or PATH shim (--shim). */
 import http from 'node:http';
-import { DESTRUCTIVE_SHIMS } from './destructive-command.ts';
+import { DESTRUCTIVE_SHIMS, shellScript } from './destructive-command.ts';
 
 function ask(payload: Record<string, unknown>): Promise<{ allow: boolean; reason?: string }> {
   const url = process.env.THE_ASSISTANT_GATE_URL;
@@ -43,11 +43,8 @@ function quoteArg(arg: string): string {
 /** Commit/tag messages are prose, not commands; shell -c extracts the inner command cleanly. */
 function shimCommand(name: string, args: string[]): string {
   if (name === 'bash' || name === 'sh' || name === 'zsh') {
-    for (let i = 0; i < args.length; i += 1) {
-      if (/^-[a-zA-Z]*c$/.test(args[i] ?? '') && i + 1 < args.length) {
-        return args[i + 1]!;
-      }
-    }
+    const script = shellScript(args);
+    if (script) return script;
   }
   const kept: string[] = [];
   for (let i = 0; i < args.length; i += 1) {
@@ -101,7 +98,7 @@ async function main(): Promise<number> {
   }
   let payload: Record<string, unknown>;
   if (mode === '--shim') {
-    payload = { tool: name, command: shimCommand(name, args) };
+    payload = { tool: name, command: shimCommand(name, args), argv: [name, ...args] };
   } else {
     let raw = '';
     for await (const chunk of process.stdin) raw += chunk;

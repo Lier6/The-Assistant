@@ -101,6 +101,32 @@ test('agy/codex shims hold destructive commands and pass everyday ones', { skip:
     approve = true;
     assert.equal(await run('bash', ['-c', 'psql -c "DROP TABLE users"']), 0);
     assert.equal(requests.length, before + 1, 'the inner psql must not ask a second time');
+
+    // An approval covers exactly the approved argv, never a shorter or different one.
+    const narrow: Array<[string, string[], string[]]> = [
+      ['terraform', ['destroy', '-target=module.a'], ['destroy']],
+      ['kubectl', ['delete', 'pod', 'web-10'], ['delete', 'pod', 'web-1']],
+      ['gh', ['pr', 'merge', '12'], ['pr', 'merge', '1']],
+      ['psql', ['-c', 'DROP TABLE a b'], ['-c', 'DROP TABLE', 'a', 'b']],
+    ];
+    for (const [name, approved, other] of narrow) {
+      const start = requests.length;
+      approve = true;
+      assert.equal(await run(name, approved), 0);
+      approve = false;
+      assert.equal(await run(name, other), 126, `${name} ${other.join(' ')}`);
+      assert.equal(requests.length, start + 2, `${name} ${other.join(' ')}`);
+    }
+
+    // The same holds when the approval was for a whole shell line, including through wrappers.
+    for (const line of ['cd . && terraform destroy -auto-approve', 'env TF_LOG=1 terraform destroy -auto-approve']) {
+      const start = requests.length;
+      approve = true;
+      assert.equal(await run('bash', ['-ce', line]), 0, line);
+      assert.equal(requests.length, start + 1, line);
+    }
+    approve = false;
+    assert.equal(await run('terraform', ['destroy']), 126);
   } finally {
     process.env.PATH = originalPath;
     await gate.stop();

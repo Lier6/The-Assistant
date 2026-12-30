@@ -9,7 +9,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DESTRUCTIVE_SHIMS } from './destructive-command.ts';
+import { commandArgvs, DESTRUCTIVE_SHIMS } from './destructive-command.ts';
 import { PolicyGate } from './policy-gate.ts';
 import { redactSecrets } from './redact.ts';
 
@@ -27,9 +27,9 @@ const SENSITIVE_SHIM_CASE = '*.env*|*.pem*|*.key*|*id_rsa*|*id_ed25519*|*id_ecds
 
 /** Shells & interpreters checked only when invoked with inline-code flags or sensitive file markers. */
 export const FAST_FILTERED_SHIMS: ReadonlyArray<{ name: string; casePattern: string }> = [
-  { name: 'bash', casePattern: `-c|-[!-]*c|${SENSITIVE_SHIM_CASE}` },
-  { name: 'sh', casePattern: `-c|-[!-]*c|${SENSITIVE_SHIM_CASE}` },
-  { name: 'zsh', casePattern: `-c|-[!-]*c|${SENSITIVE_SHIM_CASE}` },
+  { name: 'bash', casePattern: `-c*|-[!-]*c*|${SENSITIVE_SHIM_CASE}` },
+  { name: 'sh', casePattern: `-c*|-[!-]*c*|${SENSITIVE_SHIM_CASE}` },
+  { name: 'zsh', casePattern: `-c*|-[!-]*c*|${SENSITIVE_SHIM_CASE}` },
   { name: 'node', casePattern: `-e|--eval|-p|--print|${SENSITIVE_SHIM_CASE}` },
   { name: 'python', casePattern: `-c|-c*|${SENSITIVE_SHIM_CASE}` },
   { name: 'python3', casePattern: `-c|-c*|${SENSITIVE_SHIM_CASE}` },
@@ -88,9 +88,6 @@ export function inspectPreExec(input: { command?: string; path?: string }): stri
 }
 
 const shellQuote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
-
-/** A shim reports re-quoted arguments, so quoting is ignored when matching an approved shell line. */
-const unquoted = (command: string): string => command.replace(/["'\\]/g, '');
 
 export class PreExecGate {
   private readonly options: PreExecGateOptions;
@@ -282,12 +279,17 @@ export class PreExecGate {
     }
   }
 
-  private isRecentlyApproved(runId: string, command: string): boolean {
+  /**
+   * True only for the approved line itself, or for one program it starts with exactly the same
+   * arguments. A shorter or different command, such as an untargeted destroy, asks again.
+   */
+  private isRecentlyApproved(runId: string, command: string, argv: readonly string[] | undefined): boolean {
     if (!runId || !command) return false;
     this.pruneRecentApprovals(Date.now());
-    const wanted = unquoted(command);
+    const wanted = argv?.length ? JSON.stringify([path.basename(argv[0]!), ...argv.slice(1)]) : '';
     return this.recentApprovals.some(
-      (entry) => entry.runId === runId && unquoted(entry.command).includes(wanted),
+      (entry) => entry.runId === runId
+        && (entry.command === command || commandArgvs(entry.command).some((a) => JSON.stringify(a) === wanted)),
     );
   }
 
@@ -313,12 +315,15 @@ export class PreExecGate {
       const command = typeof body.command === 'string' ? body.command : undefined;
       const filePath = typeof body.path === 'string' ? body.path : undefined;
       const runId = typeof body.runId === 'string' ? body.runId : '';
+      const argv = Array.isArray(body.argv) && body.argv.every((a) => typeof a === 'string')
+        ? body.argv as string[]
+        : undefined;
       const reasons = inspectPreExec({ command, path: filePath });
       if (reasons.length === 0) {
         reply(200, { allow: true });
         return;
       }
-      if (command && this.isRecentlyApproved(runId, command)) {
+      if (command && this.isRecentlyApproved(runId, command, argv)) {
         reply(200, { allow: true });
         return;
       }
