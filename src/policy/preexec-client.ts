@@ -1,5 +1,40 @@
 /** Runs inside the worker: Claude Code `PreToolUse` hook (--hook), agy `PreToolUse` hook (--agy-hook), or PATH shim (--shim). */
+import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
+import { DESTRUCTIVE_SHIMS, isTargetEnvVar, quoteArg, shellScript } from './destructive-command.ts';
+import { readProcStat } from './proc-stat.ts';
+
+/** A hash, so that the values, some of them credentials, never leave this process. */
+function targetEnvHash(): string {
+  const entries = Object.entries(process.env)
+    .filter(([name]) => isTargetEnvVar(name))
+    .sort(([a], [b]) => (a < b ? -1 : 1));
+  return crypto.createHash('sha256').update(JSON.stringify(entries)).digest('hex');
+}
+
+/** Symlinks resolved, so one directory named two ways still matches. */
+function realDir(dir: string): string {
+  try {
+    return fs.realpathSync(dir);
+  } catch {
+    return dir;
+  }
+}
+
+function readProcessChain(startPid: number): string[] {
+  const chain: string[] = [];
+  const seen = new Set<number>();
+  let pid = startPid;
+  for (let i = 0; i < 64 && pid > 1 && !seen.has(pid); i += 1) {
+    seen.add(pid);
+    const stat = readProcStat(pid);
+    if (!stat) break;
+    chain.push(`${pid}:${stat.startTime}`);
+    pid = stat.ppid;
+  }
+  return chain;
+}
 
 function ask(payload: Record<string, unknown>): Promise<{ allow: boolean; reason?: string }> {
   const url = process.env.THE_ASSISTANT_GATE_URL;
@@ -20,7 +55,14 @@ function ask(payload: Record<string, unknown>): Promise<{ allow: boolean; reason
       });
     });
     req.on('error', reject);
-    req.end(JSON.stringify({ ...payload, runId: process.env.THE_ASSISTANT_GATE_RUN ?? '' }));
+    const cwd = typeof payload.cwd === 'string' ? payload.cwd : process.cwd();
+    req.end(JSON.stringify({
+      ...payload,
+      cwd: realDir(cwd),
+      envHash: targetEnvHash(),
+      runId: process.env.THE_ASSISTANT_GATE_RUN ?? '',
+      processChain: readProcessChain(process.ppid),
+    }));
   });
 }
 
@@ -31,14 +73,14 @@ function firstString(...values: unknown[]): string | undefined {
   return undefined;
 }
 
+/** Programs whose arguments keep their boundaries, so `-c "DROP TABLE x"` is still one SQL string. */
+const QUOTED_ARGS = new Set<string>([...DESTRUCTIVE_SHIMS, 'bash', 'sh', 'zsh', 'env', 'xargs', 'find']);
+
 /** Commit/tag messages are prose, not commands; shell -c extracts the inner command cleanly. */
 function shimCommand(name: string, args: string[]): string {
   if (name === 'bash' || name === 'sh' || name === 'zsh') {
-    for (let i = 0; i < args.length; i += 1) {
-      if (/^-[a-zA-Z]*c$/.test(args[i] ?? '') && i + 1 < args.length) {
-        return args[i + 1]!;
-      }
-    }
+    const script = shellScript(args, name);
+    if (script) return script;
   }
   const kept: string[] = [];
   for (let i = 0; i < args.length; i += 1) {
@@ -47,7 +89,7 @@ function shimCommand(name: string, args: string[]): string {
       continue;
     }
     if (name === 'git' && args[i].startsWith('--message=')) continue;
-    kept.push(args[i]);
+    kept.push(QUOTED_ARGS.has(name) ? quoteArg(args[i]!) : args[i]!);
   }
   return [name, ...kept].join(' ');
 }
@@ -66,8 +108,10 @@ async function runAgyHook(): Promise<number> {
     const args = event.toolCall?.args && typeof event.toolCall.args === 'object' ? event.toolCall.args : {};
     const command = firstString(args.CommandLine, args.command, args.cmd);
     const filePath = firstString(args.Path, args.TargetFile, args.AbsolutePath, args.file_path, args.path);
+    const cwd = firstString(args.Cwd, args.cwd);
     const payload: Record<string, unknown> = {
       tool,
+      ...(cwd !== undefined ? { cwd } : {}),
       ...(command !== undefined ? { command } : {}),
       ...(filePath !== undefined ? { path: filePath } : {}),
     };
@@ -92,15 +136,16 @@ async function main(): Promise<number> {
   }
   let payload: Record<string, unknown>;
   if (mode === '--shim') {
-    payload = { tool: name, command: shimCommand(name, args) };
+    payload = { tool: name, command: shimCommand(name, args), argv: [name, ...args] };
   } else {
     let raw = '';
     for await (const chunk of process.stdin) raw += chunk;
-    const event = JSON.parse(raw) as { tool_name?: string; tool_input?: Record<string, unknown> };
+    const event = JSON.parse(raw) as { cwd?: unknown; tool_name?: string; tool_input?: Record<string, unknown> };
     const input = event.tool_input ?? {};
     const filePath = input.file_path ?? input.notebook_path;
     payload = {
       tool: event.tool_name,
+      ...(typeof event.cwd === 'string' ? { cwd: event.cwd } : {}),
       ...(typeof input.command === 'string' ? { command: input.command } : {}),
       ...(typeof filePath === 'string' ? { path: filePath } : {}),
     };

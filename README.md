@@ -192,7 +192,24 @@ Inside any project-bound channel or thread, you can type plain English or Vietna
 - `agy`: native `PreToolUse` plugin hook (created/removed dynamically) plus shims.
 - `codex`: `PATH`/`SHELL` (`bash`/`sh`/`zsh`) + fast-filtered shims for `node`/`python`/`python3`/`perl`/`ruby`.
 - Catches absolute paths (`/bin/rm`, `/usr/bin/git push`) and script deletions (`os.remove`, `shutil.rmtree`, `fs.rmSync`, `find -delete`, `shred`).
-- Suppresses duplicate prompts for 15s when an approved wrapper command runs inner tools.
+- Suppresses duplicate prompts for 15s (10 minutes when a command needing approval sits behind another one, as in `npm ci && npm publish` or `bash build.sh && npm publish`; plain `-c` shells and `env` do not count) when an approved wrapper command runs inner tools. A grant that cannot be bound to a process (outside Linux, or an unverifiable process) keeps only 15s. Commands over 1500 characters are shown on the card as their head and tail, with the hidden count. The next hook line (Claude, agy) revokes unbound leftovers; on Linux, once a shell shim (`bash`/`sh`/`zsh`) runs the approved line (including Codex), the grant is bound to that shell's process tree and ends immediately when the shell exits (so a failed first command cannot leak a leftover grant, and parallel hooks sharing a `runId` do not cancel an active shell's grant). Covered inner tools (each inner program is **single-use**; repeating it asks again): applies only to plain `bash -c` (no rcfile/interactive flags or extra parameters) and inner programs with **exactly the same arguments**, in the **same directory** with the same target variables (`HOME`, `XDG_CONFIG_HOME`, `BASH_ENV`, `TF_WORKSPACE`, `TF_VAR_*`, `KUBECONFIG`/`KUBE_*`, `AWS_*`, `AZURE_*`, `VAULT_*`, `PULUMI_*`, `DOCKER_*`, `PG*`, `GH_*`/`GITHUB_TOKEN`, `npm_config_*`/`NPM_CONFIG_*`, `YARN_*`, `BUN_CONFIG_*`, `DATABASE_URL`, `NPM_TOKEN`, `NODE_AUTH_TOKEN`…; only a SHA-256 hash is sent). An approved line that changes context (`cd`/`pushd`, `declare`/`read`/`printf -v`/`set -a`, inline target vars or `PATH`, `env -i`/`-u`/`-C`, `sudo`; `set -euo pipefail` does not count) never covers bare inner commands. When a shell has flags or arguments beyond a plain `-c` (`--rcfile`, `-i`…), the approval card shows the whole command.
+
+**Commands that destroy or publish outside the worktree** (`src/policy/destructive-command.ts`) always need approval:
+
+- Infrastructure: `terraform`/`tofu`/`terragrunt` `apply`, `destroy`; `kubectl delete`, `drain`; `helm uninstall`; `docker compose down -v`, `docker … prune`, `docker volume rm`.
+- Databases (`psql`, `sqlite3`, `mysql`, `duckdb`, `wrangler d1`…): `DROP` (including `TEMPORARY`/`FOREIGN TABLE`, `PROCEDURE`, `OWNED BY`, `TABLESPACE`), `TRUNCATE`, `DELETE` without `WHERE`, `dropdb`; `wrangler delete`, `d1 delete`, `r2 bucket delete`, `r2 bucket notification delete`, `r2 bucket domain remove`, `kv key delete`, `secret delete`, `vectorize delete-vectors`… (only `wrangler delete --dry-run` runs directly).
+- Publishing & GitHub: `npm`/`pnpm`/`yarn`/`bun publish`; `gh pr merge`, `gh repo delete`, `gh release delete`, `gh api -X DELETE`.
+- Dry runs do not ask: `kubectl delete|drain --dry-run=client|server`, `npm`/`pnpm`/`bun publish --dry-run`.
+
+The gate reads the line as a shell would (leading flags, `&&`, `;`, pipes (also through `cat`/`tee`), heredocs (also redirected into a `{ … }`/`( … )` group), a script fed to `ssh` on stdin, `${VAR}`, `$'…'`, `(( … ))`, `bash -c`, `docker exec`, `npm exec`, `pnpm terraform …`, `env -S`, `flock -c`, `su -c`, `runuser`, `chroot`, `systemd-run`, `unbuffer`, `find -exec`…), so `grep "DROP TABLE" src`, `terraform plan`, `kubectl get` and `SELECT` still run straight away. For `agy`/`codex` these programs get `PATH` shims through `SHIMMED_COMMANDS`.
+
+**Known limits** (a safety net against mistakes, not a sandbox):
+
+- File contents are not read: `python3 cleanup.py`, `bash deploy.sh`, `make destroy`, `npm run release`, `psql -f drop.sql`, `psql < drop.sql`. With `agy`/`codex`, a program the script starts through `PATH` still hits its shim; library calls (`shutil.rmtree`, cloud SDKs, database drivers) do not. With `claude`, nothing inside a script is seen.
+- Variables and aliases are not expanded (`$TF destroy`, `npm pub`), and inline code is not parsed (`python3 -c "subprocess.run([...])"`).
+- Not recognised yet: other tools (`aws`, `gcloud`, `pulumi`, `redis-cli`, `mongosh`, `curl -X DELETE`), wrapper binaries not listed in `WRAPPERS`, `gh api graphql` mutations, `kubectl replace --force`, `kubectl apply --prune`, `UPDATE` without `WHERE`, `DELETE … WHERE 1=1`.
+- Shims exist only for programs on `PATH` when the bot started (restart after installing one). `codex` calling an absolute path without a shell skips the shim; SQL sent to `stdin` is only seen when it is on the same shell line.
+- With the gate off, these commands raise a card only **after they have run**.
 
 </details>
 

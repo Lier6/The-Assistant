@@ -1,4 +1,5 @@
 import type { WorkerHandoff } from '../adapters/types.ts';
+import { isDestructiveCommand } from './destructive-command.ts';
 import { isReadOnlyCommand } from './readonly-command.ts';
 
 export type RiskLevel = 'LOW' | 'HIGH';
@@ -80,7 +81,8 @@ const DANGEROUS_GIT_PATTERNS: readonly RegExp[] = [
 ];
 
 const FILE_DELETE_PATTERNS: readonly RegExp[] = [
-  /\brm\b/i,
+  // Not `--rm`: `docker run --rm` removes its own container, not a file.
+  /(?<!--)\brm\b/i,
   /\brmdir\b/i,
   /\bunlink\b/i,
   /\bgit\s+rm\b/i,
@@ -307,6 +309,9 @@ export class PolicyGate {
     }
     if (matchesAny(trimmed, SYSTEM_COMMAND_PATTERNS) && !isReadOnlyCommand(trimmed)) {
       addRule('SYSTEM_COMMAND', `System/privileged command: ${trimmed}`);
+    }
+    if (isDestructiveCommand(trimmed)) {
+      addRule('DESTRUCTIVE_COMMAND', `Destroys or publishes outside the worktree: ${trimmed}`);
     }
   }
 }
