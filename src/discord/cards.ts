@@ -3150,6 +3150,8 @@ export interface WorktreePanelItem {
   changedFiles: number;
   unmergedCommits: number;
   hasIgnoredFiles?: boolean;
+  /** Not made by the bot: listed and cleaned up, but outside the limit. */
+  external?: boolean;
   taskPreview?: string;
 }
 
@@ -3182,7 +3184,7 @@ export function buildWorktreeListPayload(input: {
   max: number;
   /** Bot-made worktrees on disk that the DB lost; they count toward max but have no menu entry. */
   lostPaths?: string[];
-  /** Worktrees the bot did not make; they do not count toward max. */
+  /** Worktrees on disk that could not be registered; they do not count toward max. */
   externalCount?: number;
   note?: string;
 }): DiscordMessagePayload {
@@ -3191,7 +3193,7 @@ export function buildWorktreeListPayload(input: {
   const byProject = (a: WorktreePanelItem, b: WorktreePanelItem): number => a.projectName.localeCompare(b.projectName);
   const items = [...input.items].sort((a, b) => rank(a) - rank(b));
   const shown = items.slice(0, WORKTREE_PANEL_MAX_ITEMS).sort(byProject);
-  const lines = [`**Worktree đang mở** (${items.length + (input.lostPaths?.length ?? 0)}/${input.max})`];
+  const lines = [`**Worktree đang mở** (${items.filter((item) => !item.external).length + (input.lostPaths?.length ?? 0)}/${input.max})`];
   const lost = input.lostPaths ?? [];
   let project: string | undefined;
   shown.forEach((item, index) => {
@@ -3201,7 +3203,7 @@ export function buildWorktreeListPayload(input: {
       lines.push(`__${redactSecrets(project)}__`);
     }
     const state = describeWorktreeState(item);
-    lines.push(`${index + 1}. ${worktreePlace(item)} · ${state.icon} ${state.label}`);
+    lines.push(`${index + 1}. ${worktreePlace(item)} · ${state.icon} ${state.label}${item.external ? ' · tạo ngoài' : ''}`);
   });
   if (items.length > shown.length) {
     lines.push(`… còn ${items.length - shown.length} mục bị ẩn (xem bằng \`/worktree inspect target:<id|branch>\`)`);
@@ -3212,7 +3214,8 @@ export function buildWorktreeListPayload(input: {
     lines.push(...lost.slice(0, 5).map((dir) => `- \`${dir}\``));
     if (lost.length > 5) lines.push(`… còn ${lost.length - 5} mục`);
   }
-  if (input.externalCount) lines.push('', `Ngoài ra có ${input.externalCount} worktree tạo ngoài bot, không tính vào giới hạn.`);
+  if (input.externalCount) lines.push('', `Có ${input.externalCount} worktree bot không quản lý được (bản clone, không ở trên nhánh nào, hoặc git không đọc được).`);
+  if (items.some((item) => item.external)) lines.push('', 'Mục *tạo ngoài* không tính vào giới hạn.');
   if (input.note) lines.push('', input.note);
 
   const components: NonNullable<DiscordMessagePayload['components']> = [];
