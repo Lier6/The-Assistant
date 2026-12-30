@@ -17,8 +17,8 @@ import {
   collectOutboundFiles,
   MAX_DISCORD_FILE_BYTES,
   MAX_DRIVE_FILE_BYTES,
-  downloadDiscordImageAttachments,
-  formatImageAttachmentsPromptBlock,
+  downloadDiscordAttachments,
+  formatAttachmentsPromptBlock,
   pruneStaleAttachmentDirs,
   loadOutboundFile,
   stripFileMarkers,
@@ -1114,18 +1114,23 @@ export class SingleFlightTaskQueue {
       return content ? { promptContent: content, displayTitle: deriveTaskTitle(content) } : null;
     }
 
-    const res = await downloadDiscordImageAttachments({
+    const res = await downloadDiscordAttachments({
       attachments: event.attachments,
       messageId: event.messageId,
       rootDir: this.attachmentsDir,
       ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
     });
 
-    if (res.images.length > 0) {
+    if (res.attachments.length > 0) {
+      const counts = res.attachments.reduce<Record<string, number>>((acc, item) => {
+        acc[item.kind] = (acc[item.kind] ?? 0) + 1;
+        return acc;
+      }, {});
+      const summary = Object.entries(counts).map(([kind, count]) => `${count} ${kind}`).join(', ');
       this.onLog(
         'info',
         'discord_attachments_downloaded',
-        `Downloaded ${res.images.length} image attachment(s) for message ${event.messageId}.`,
+        `Downloaded ${res.attachments.length} attachment(s) (${summary}) for message ${event.messageId}.`,
       );
     }
     if (res.skipped.length > 0) {
@@ -1136,16 +1141,37 @@ export class SingleFlightTaskQueue {
       );
     }
 
-    if (!content && res.images.length === 0) {
+    if (!content && res.attachments.length === 0) {
+      if (res.skipped.length > 0 && this.notifier?.sendMessageToChannel) {
+        const details = res.skipped.map((s) => `\`${s.filename}\` (${s.reason})`).join(', ');
+        await this.notifier
+          .sendMessageToChannel(event.channelId, `⚠️ Không thể đọc file đính kèm: ${details}`.slice(0, 1900))
+          .catch(() => {});
+      }
       return null;
     }
 
-    const baseText = content || 'Hãy xem và phân tích hình ảnh đính kèm.';
-    const attachmentBlock = formatImageAttachmentsPromptBlock(res);
+    const hasImages = res.attachments.some((a) => a.kind === 'image');
+    const hasFiles = res.attachments.some((a) => a.kind !== 'image');
+    const baseText = content || (
+      hasImages && hasFiles
+        ? 'Hãy xem và phân tích các hình ảnh và file đính kèm.'
+        : hasFiles
+          ? 'Hãy đọc và phân tích file đính kèm.'
+          : 'Hãy xem và phân tích hình ảnh đính kèm.'
+    );
+    const attachmentBlock = formatAttachmentsPromptBlock(res);
     const promptContent = attachmentBlock ? `${baseText}\n\n${attachmentBlock}` : baseText;
+    const firstAttachmentName = res.attachments[0]?.filename ?? 'file';
     const displayTitle = content
       ? deriveTaskTitle(content)
-      : deriveTaskTitle(`Xem ảnh: ${res.images[0]?.filename ?? 'image'}`);
+      : deriveTaskTitle(
+          hasImages && hasFiles
+            ? `Đọc đính kèm: ${firstAttachmentName}`
+            : hasFiles
+              ? `Đọc file: ${firstAttachmentName}`
+              : `Xem ảnh: ${firstAttachmentName}`,
+        );
 
     return {
       promptContent,
@@ -2228,12 +2254,18 @@ export class SingleFlightTaskQueue {
   private async sendMarkdownToChannel(
     channelId: string | null,
     rawText: string,
-    workdir?: string,
+    workdir?: string | readonly string[],
   ): Promise<void> {
     if (!channelId || !this.notifier?.sendMessageToChannel) return;
     const allowedRoots = [path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain')];
-    if (workdir) {
-      allowedRoots.push(workdir);
+    const seenRoots = new Set<string>(allowedRoots);
+    const extraWorkdirs = Array.isArray(workdir) ? workdir : workdir ? [workdir] : [];
+    for (const dir of extraWorkdirs) {
+      const trimmed = typeof dir === 'string' ? dir.trim() : '';
+      if (trimmed && !seenRoots.has(trimmed)) {
+        seenRoots.add(trimmed);
+        allowedRoots.push(trimmed);
+      }
     }
     const outboundImages = collectOutboundDiscordImages({
       text: rawText,
@@ -5757,7 +5789,13 @@ export class SingleFlightTaskQueue {
               ? (outcome.reply ?? outcome.summary ?? summary).trim()
               : (outcome.reply ?? '').trim();
             if (replyText) {
-              await this.sendMarkdownToChannel(targetChannelId, replyText, task.workdir);
+              await this.sendMarkdownToChannel(
+                targetChannelId,
+                replyText,
+                result.effectiveCwd && result.effectiveCwd !== task.workdir
+                  ? [task.workdir, result.effectiveCwd]
+                  : task.workdir,
+              );
             }
             if (
               task.prompt.startsWith(GRILL_PROMPT_PREFIX)
@@ -5878,7 +5916,13 @@ export class SingleFlightTaskQueue {
             }
 
             if (fullReport.length > 0 && (Boolean(outcome.reply) || fullReport.length > 900)) {
-              await this.sendMarkdownToChannel(targetChannelId, fullReport, task.workdir);
+              await this.sendMarkdownToChannel(
+                targetChannelId,
+                fullReport,
+                result.effectiveCwd && result.effectiveCwd !== task.workdir
+                  ? [task.workdir, result.effectiveCwd]
+                  : task.workdir,
+              );
             }
             if (radarProp && this.notifier?.sendMessageToChannel) {
               const repoFullName = typeof payload.repoFullName === 'string' && payload.repoFullName.trim()
@@ -6039,7 +6083,13 @@ export class SingleFlightTaskQueue {
           if (task.source === 'hot_repo_implement' && targetChannelId) {
             const fullImpl = (outcome.reply ?? outcome.summary ?? '').trim();
             if (fullImpl.length > 0 && (Boolean(outcome.reply) || fullImpl.length > 900)) {
-              await this.sendMarkdownToChannel(targetChannelId, fullImpl, task.workdir);
+              await this.sendMarkdownToChannel(
+                targetChannelId,
+                fullImpl,
+                result.effectiveCwd && result.effectiveCwd !== task.workdir
+                  ? [task.workdir, result.effectiveCwd]
+                  : task.workdir,
+              );
             }
             const radarProp = this.store.findHotRepoProposalByDecisionNote(`worktree_created:${task.id}`);
             if (radarProp && this.notifier?.sendMessageToChannel) {
@@ -6134,7 +6184,13 @@ export class SingleFlightTaskQueue {
             }
             // Decided before the reply went out: still deliver it, unless the task runs again.
             if (!applied.requeued && shouldPostReply && targetChannelId && outcome.reply) {
-              await this.sendMarkdownToChannel(targetChannelId, outcome.reply, task.workdir);
+              await this.sendMarkdownToChannel(
+                targetChannelId,
+                outcome.reply,
+                result.effectiveCwd && result.effectiveCwd !== task.workdir
+                  ? [task.workdir, result.effectiveCwd]
+                  : task.workdir,
+              );
             }
             if (currentHitl.status === 'paused') {
               this.pause('hitl:pause');
@@ -6147,7 +6203,13 @@ export class SingleFlightTaskQueue {
           this.store.updateKanbanTaskStatusByQueueId(task.id, 'review');
           await this.finalizeProgressCard(active, 'waiting_hitl', summary, undefined, worktreeCard);
           if (shouldPostReply && targetChannelId && outcome.reply) {
-            await this.sendMarkdownToChannel(targetChannelId, outcome.reply, task.workdir);
+            await this.sendMarkdownToChannel(
+              targetChannelId,
+              outcome.reply,
+              result.effectiveCwd && result.effectiveCwd !== task.workdir
+                ? [task.workdir, result.effectiveCwd]
+                : task.workdir,
+            );
           }
           await this.notifyResult(
             followup,

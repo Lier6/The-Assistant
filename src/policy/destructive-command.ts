@@ -726,12 +726,14 @@ function destructiveSimple(
   const name = programName(words[start]!);
   const args = words.slice(start + 1);
   const recurse = (text: string): boolean => depth < MAX_DEPTH && inspect(text, depth + 1, seen);
+  /** For a command line rather than a script: what it runs still reads this command's stdin. */
+  const recurseLine = (text: string): boolean => depth < MAX_DEPTH && inspect(text, depth + 1, seen, stdin);
 
   if (SHELLS.has(name)) {
     const script = shellScript(args, name);
-    return script === undefined ? stdin.some(recurse) : recurse(script);
+    return script === undefined ? stdin.some(recurse) : recurseLine(script);
   }
-  if (name === 'eval') return recurse(args.join(' '));
+  if (name === 'eval') return recurseLine(args.join(' '));
   if (name === 'command' && /^-[a-zA-Z]*[vV]/.test(args[0] ?? '')) return false; // a lookup
   const runInner = (rest: string[]): boolean => {
     if (scanned) return false;
@@ -758,7 +760,7 @@ function destructiveSimple(
     if (execs && runInner(args.slice(args.indexOf(verb!) + 1))) return true;
   }
 
-  if (commandStrings(name, args).some(recurse)) return true;
+  if (commandStrings(name, args).some(recurseLine)) return true;
   if (name === 'ssh' && sshReadsScript(args) && stdin.some(recurse)) return true;
 
   // pnpm, yarn and bun also start an installed CLI directly: `pnpm terraform destroy`.
@@ -795,11 +797,11 @@ function destructiveSimple(
 }
 
 /** `seen` skips text already read at this depth: a hit there would have ended the whole check. */
-function inspect(command: string, depth: number, seen: Set<string>): boolean {
-  const key = `${depth}\0${command}`;
+function inspect(command: string, depth: number, seen: Set<string>, stdin: string[] = []): boolean {
+  const key = [depth, command, ...stdin].join('\0');
   if (seen.has(key)) return false;
   seen.add(key);
-  return parse(command, depth).some((simple) => destructiveSimple(simple, depth, seen));
+  return parse(command, depth).some((simple) => destructiveSimple({ ...simple, stdin: [...simple.stdin, ...stdin] }, depth, seen));
 }
 
 export function isDestructiveCommand(command: string): boolean {

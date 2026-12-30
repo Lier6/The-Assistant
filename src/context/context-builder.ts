@@ -56,9 +56,9 @@ export const MAX_SKILLS_SECTION_CHARS = 2800;
 const MAX_SKILL_DESC_CHARS = 70;
 const MAX_CORE_HANDOFF_CHARS = 1800;
 const DISCORD_FILES_RULE =
-  'Sending files on Discord: write [[file:/absolute/path]] in the reply to send a file of any type from the workspace. '
-  + 'Images, video, audio, PDF, Office, .zip and 3D files are also sent when their absolute path is mentioned. '
-  + 'Only do this for files the user should receive; credential files are refused.';
+  'Sending files on Discord: use [[file:/absolute/path]] for any workspace file (.txt, .md, .csv, .json, code). '
+  + 'Media, PDF, Office (.doc/.docx/.xls/.xlsx/.ppt/.pptx/.odt/.rtf), .zip and 3D files also auto-send by absolute path. '
+  + 'Secrets are refused.';
 const DEFAULT_MAX_CONTEXT_CHARS = 9600;
 
 function expandHome(raw: string, homeDir: string): string {
