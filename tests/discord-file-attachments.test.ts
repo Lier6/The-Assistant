@@ -545,3 +545,67 @@ test('SingleFlightTaskQueue handles PDF-only, DOCX sidecar, mixed image+PDF, and
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('downloadDiscordAttachments accepts code and CSV files whatever Content-Type Discord guessed', async () => {
+  const rootDir = mkTempDir('att-mime-');
+  const files = new Map<string, { bytes: Buffer; mime: string }>([
+    ['main.ts', { bytes: Buffer.from('export const a = 1;\n'), mime: 'video/mp2t' }],
+    ['data.csv', { bytes: Buffer.from('a,b\n1,2\n'), mime: 'application/vnd.ms-excel' }],
+    ['clip.ts', { bytes: Buffer.from([0x47, 0x40, 0x00, 0x10, 0x00]), mime: 'video/mp2t' }],
+  ]);
+
+  try {
+    const res = await downloadDiscordAttachments({
+      attachments: [...files].map(([name, info], idx) => ({
+        id: String(idx + 1),
+        filename: name,
+        contentType: info.mime,
+        url: `https://cdn.discordapp.com/attachments/1/2/${name}`,
+      })),
+      messageId: 'msg-mime',
+      rootDir,
+      fetchImpl: async (url) => {
+        const info = files.get(path.basename(new URL(url).pathname))!;
+        return makeBinaryResponse(info.bytes, info.mime) as unknown as Response;
+      },
+    });
+
+    assert.deepEqual(res.attachments.map((a) => [a.filename, a.kind]), [['main.ts', 'text'], ['data.csv', 'text']]);
+    assert.deepEqual(res.skipped.map((s) => s.filename), ['clip.ts']);
+    assert.equal(MAX_DISCORD_DOCUMENT_BYTES, 20 * 1024 * 1024);
+  } finally {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test('downloadDiscordAttachments keeps XLSX cells in their columns around blank cells and rows', async () => {
+  const rootDir = mkTempDir('att-xlsx-');
+  const bytes = buildZip([
+    { name: '[Content_Types].xml', content: '<Types/>' },
+    { name: 'xl/sharedStrings.xml', content: '<sst><si/><si><t>Tên</t></si></sst>' },
+    {
+      name: 'xl/worksheets/sheet1.xml',
+      content: '<worksheet><sheetData>'
+        + '<row r="1"/>'
+        + '<row r="2"><c r="A2" s="1"/><c r="B2" t="s"><v>1</v></c><c r="D2"><v>4</v></c></row>'
+        + '<row r="3" spans="1:3" />'
+        + '<row r="4"><c><v>1</v></c><c r="??"><v>2</v></c><c r="AA4"><v>27</v></c><c r="ZZZ4"><v>9</v></c></row>'
+        + '</sheetData></worksheet>',
+    },
+  ]);
+  const mime = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+
+  try {
+    const res = await downloadDiscordAttachments({
+      attachments: [{ id: '1', filename: 'gap.xlsx', contentType: mime, url: 'https://cdn.discordapp.com/gap.xlsx' }],
+      messageId: 'msg-xlsx',
+      rootDir,
+      fetchImpl: async () => makeBinaryResponse(bytes, mime) as unknown as Response,
+    });
+
+    const text = fs.readFileSync(res.attachments[0]!.extractedTextPath!, 'utf8');
+    assert.equal(text, `=== Sheet 1 ===\n\tTên\t\t4\n1\t2${'\t'.repeat(25)}27\t9`);
+  } finally {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});

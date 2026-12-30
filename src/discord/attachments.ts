@@ -17,7 +17,7 @@ export const MAX_DISCORD_IMAGES_PER_MESSAGE = 10;
 const MAX_INLINE_REPLY_IMAGES = 4;
 export const MAX_DISCORD_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MiB
 export const MAX_DISCORD_INBOUND_ATTACHMENTS = 10;
-export const MAX_DISCORD_DOCUMENT_BYTES = 25 * 1024 * 1024; // 25 MiB
+export const MAX_DISCORD_DOCUMENT_BYTES = 20 * 1024 * 1024; // 20 MiB, Discord's default upload limit
 export const MAX_DISCORD_TEXT_BYTES = 10 * 1024 * 1024; // 10 MiB
 export const MAX_DISCORD_FILES_PER_MESSAGE = 10;
 export const MAX_DISCORD_FILES_PER_REPLY = 30;
@@ -32,6 +32,7 @@ const MAX_EXTRACTED_TEXT_CHARS = 200_000;
 const MAX_ZIP_XML_ENTRY_BYTES = 4 * 1024 * 1024;
 const MAX_ZIP_XML_ENTRIES = 64;
 const MAX_XLSX_SHEETS = 20;
+const MAX_XLSX_COLUMNS = 16_384;
 
 const ALLOWED_IMAGE_MIME_TO_EXT: Readonly<Record<string, string>> = Object.freeze({
   'image/png': '.png',
@@ -560,14 +561,14 @@ function classifyInboundAttachment(att: DiscordMessageAttachment): InboundCandid
   if (ext && INBOUND_DOCUMENT_EXT_TO_MIME[ext]) {
     return { kind: 'document', expectedExt: ext, defaultMime: INBOUND_DOCUMENT_EXT_TO_MIME[ext]! };
   }
+  if (ext && INBOUND_TEXT_EXT_TO_MIME[ext]) {
+    return { kind: 'text', expectedExt: ext, defaultMime: INBOUND_TEXT_EXT_TO_MIME[ext]! };
+  }
   if (mime && INBOUND_DOCUMENT_MIME_TO_EXT[mime]) {
     const mappedExt = INBOUND_DOCUMENT_MIME_TO_EXT[mime]!;
     return { kind: 'document', expectedExt: mappedExt, defaultMime: mime };
   }
 
-  if (ext && INBOUND_TEXT_EXT_TO_MIME[ext]) {
-    return { kind: 'text', expectedExt: ext, defaultMime: INBOUND_TEXT_EXT_TO_MIME[ext]! };
-  }
   if (mime && (mime.startsWith('text/') || ALLOWED_TEXT_APPLICATION_MIMES.has(mime))) {
     const fallbackExt = ext && /^\.[a-z0-9]{1,10}$/.test(ext) ? ext : (mime === 'application/json' ? '.json' : '.txt');
     return { kind: 'text', expectedExt: fallbackExt, defaultMime: mime };
@@ -662,6 +663,15 @@ function extractDocxText(buf: Buffer): string | null {
   return decodeXmlEntities(withBreaks);
 }
 
+/** Zero-based column of a cell reference such as "C7"; null when missing or out of range. */
+function xlsxColumnIndex(attrs: string): number | null {
+  const letters = attrs.match(/\sr="([A-Z]{1,3})\d+"/)?.[1];
+  if (!letters) return null;
+  let col = 0;
+  for (const letter of letters) col = col * 26 + letter.charCodeAt(0) - 64;
+  return col <= MAX_XLSX_COLUMNS ? col - 1 : null;
+}
+
 function extractXlsxText(buf: Buffer): string | null {
   const names = listZipEntryNames(buf);
   if (!names) return null;
@@ -670,7 +680,7 @@ function extractXlsxText(buf: Buffer): string | null {
   const ssBuf = readZipEntry(buf, 'xl/sharedStrings.xml', MAX_ZIP_XML_ENTRY_BYTES);
   if (ssBuf) {
     const ssXml = ssBuf.toString('utf8');
-    for (const siMatch of ssXml.matchAll(/<si\b[^>]*>([\s\S]*?)<\/si>/gi)) {
+    for (const siMatch of ssXml.matchAll(/<si\b[^>]*?(?:\/>|>([\s\S]*?)<\/si>)/gi)) {
       const siBody = siMatch[1] ?? '';
       const parts: string[] = [];
       for (const tMatch of siBody.matchAll(/<t(?:\s[^>]*)?>([\s\S]*?)<\/t>/gi)) {
@@ -692,36 +702,49 @@ function extractXlsxText(buf: Buffer): string | null {
   if (sheetNames.length === 0) return null;
 
   const sections: string[] = [];
-  for (let i = 0; i < sheetNames.length; i += 1) {
+  let totalChars = 0;
+  for (let i = 0; i < sheetNames.length && totalChars <= MAX_EXTRACTED_TEXT_CHARS; i += 1) {
     const sheetBuf = readZipEntry(buf, sheetNames[i]!, MAX_ZIP_XML_ENTRY_BYTES);
     if (!sheetBuf) continue;
     const sheetXml = sheetBuf.toString('utf8');
     const rows: string[] = [];
-    for (const rowMatch of sheetXml.matchAll(/<row\b[^>]*>([\s\S]*?)<\/row>/gi)) {
+    for (const rowMatch of sheetXml.matchAll(/<row\b[^>]*?(?:\/>|>([\s\S]*?)<\/row>)/gi)) {
       const rowBody = rowMatch[1] ?? '';
       const cells: string[] = [];
-      for (const cellMatch of rowBody.matchAll(/<c\b([^>]*)>([\s\S]*?)<\/c>/gi)) {
+      let nextCol = 0;
+      let rowChars = 0;
+      for (const cellMatch of rowBody.matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/gi)) {
         const attrs = cellMatch[1] ?? '';
         const body = cellMatch[2] ?? '';
         const typeMatch = attrs.match(/\bt="([^"]+)"/i);
         const cellType = typeMatch?.[1] ?? '';
+        const col = xlsxColumnIndex(attrs) ?? nextCol;
+        if (col >= MAX_XLSX_COLUMNS) break;
+        nextCol = col + 1;
+        let value: string;
         if (cellType === 's') {
           const vMatch = body.match(/<v\b[^>]*>([\s\S]*?)<\/v>/i);
           const idx = parseInt((vMatch?.[1] ?? '').trim(), 10);
-          cells.push(Number.isFinite(idx) && idx >= 0 && idx < sharedStrings.length ? sharedStrings[idx]! : '');
+          value = Number.isFinite(idx) && idx >= 0 && idx < sharedStrings.length ? sharedStrings[idx]! : '';
         } else if (cellType === 'inlineStr') {
           const tParts: string[] = [];
           for (const tMatch of body.matchAll(/<t(?:\s[^>]*)?>([\s\S]*?)<\/t>/gi)) {
             tParts.push(decodeXmlEntities(tMatch[1] ?? ''));
           }
-          cells.push(tParts.join(''));
+          value = tParts.join('');
         } else {
           const vMatch = body.match(/<v\b[^>]*>([\s\S]*?)<\/v>/i);
-          cells.push(decodeXmlEntities((vMatch?.[1] ?? '').trim()));
+          value = decodeXmlEntities((vMatch?.[1] ?? '').trim());
         }
+        cells[col] = value;
+        rowChars += value.length;
+        if (rowChars > MAX_EXTRACTED_TEXT_CHARS) break;
       }
       if (cells.some((c) => c.length > 0)) {
-        rows.push(cells.join('\t'));
+        const row = cells.join('\t').trimEnd();
+        rows.push(row);
+        totalChars += row.length + 1;
+        if (totalChars > MAX_EXTRACTED_TEXT_CHARS) break;
       }
     }
     if (rows.length > 0) {
@@ -953,7 +976,9 @@ function extractDocumentTextSidecar(
     if (!raw) return null;
     const normalized = raw
       .replace(/\r\n?/g, '\n')
-      .replace(/[ \t]+\n/g, '\n')
+      .split('\n')
+      .map((line) => line.trimEnd())
+      .join('\n')
       .replace(/\n{3,}/g, '\n\n')
       .trim();
     if (!normalized) return null;
@@ -1070,7 +1095,7 @@ export async function downloadDiscordAttachments(
           ? Boolean(ALLOWED_IMAGE_MIME_TO_EXT[headerMime])
           : candidate.kind === 'document'
             ? isAllowedDocumentResponseMime(headerMime, candidate.expectedExt)
-            : isAllowedTextResponseMime(headerMime);
+            : Boolean(INBOUND_TEXT_EXT_TO_MIME[candidate.expectedExt]) || isAllowedTextResponseMime(headerMime);
         if (!mimeOk) {
           skipped.push({ filename: safeName, reason: `Content-Type không hợp lệ (${headerMime})` });
           continue;
