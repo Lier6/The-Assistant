@@ -326,6 +326,7 @@ interface ActiveTaskState {
   tierLabel?: string;
   modelLabel?: string;
   modeLabel?: string;
+  worktreeLabel?: string;
   phaseTrace?: readonly string[];
   runUsage?: RunUsageItem[];
   /** Highest number of tasks seen running together with this one; used to share quota deltas. */
@@ -573,6 +574,22 @@ export class SingleFlightTaskQueue {
     ensureContainedWorktreeRoot(this.worktreeManager.policy.worktreeRoot, this.workdirPolicy);
   }
 
+  /** Card text for a task that runs without its own worktree. */
+  private async describeNoWorktree(workdir: string, readOnly: boolean, agentMakesOwn: boolean): Promise<string> {
+    if (readOnly) return '➖ Không cần (chỉ đọc)';
+    if (agentMakesOwn) return '⚠️ Thư mục có nhiều repo, agent được dặn tự tạo worktree cho từng repo cần sửa';
+    let reason = 'chưa bật worktree';
+    try {
+      await this.worktreeManager?.validateRepo(workdir);
+    } catch (err) {
+      const code = err instanceof WorktreeError ? err.code : '';
+      if (code === 'NOT_A_GIT_REPO' && !/ownership/i.test((err as Error).message)) reason = 'không phải repo git';
+      else if (code === 'GIT_UNBORN_HEAD') reason = 'repo chưa có commit';
+      else reason = 'git không mở được repo';
+    }
+    return redactSecrets(`⚠️ Không, sửa trực tiếp \`${path.basename(workdir)}\` (${reason})`);
+  }
+
   private toWorktreeCardSummary(wt?: WorktreeSummary): WorktreeCardSummary | undefined {
     if (!wt) return undefined;
     return {
@@ -809,6 +826,7 @@ export class SingleFlightTaskQueue {
       ...(active.tierLabel ? { tierLabel: active.tierLabel } : {}),
       ...(active.modelLabel ? { modelLabel: active.modelLabel } : {}),
       ...(active.modeLabel ? { modeLabel: active.modeLabel } : {}),
+      ...(active.worktreeLabel ? { worktreeLabel: active.worktreeLabel } : {}),
     });
 
     const editPromise = this.notifier
@@ -883,6 +901,7 @@ export class SingleFlightTaskQueue {
           detail,
           threadId: active.threadId,
           ...(active.modeLabel ? { modeLabel: active.modeLabel } : {}),
+          ...(active.worktreeLabel ? { worktreeLabel: active.worktreeLabel } : {}),
         }));
       }
       await this.notifyResult(followup, task.threadId, `Task \`${task.id}\`: ${detail}`);
@@ -933,6 +952,7 @@ export class SingleFlightTaskQueue {
       ...(active.tierLabel ? { tierLabel: active.tierLabel } : {}),
       ...(active.modelLabel ? { modelLabel: active.modelLabel } : {}),
       ...(active.modeLabel ? { modeLabel: active.modeLabel } : {}),
+      ...(active.worktreeLabel ? { worktreeLabel: active.worktreeLabel } : {}),
       ...(active.phaseTrace && active.phaseTrace.length > 0 ? { phaseTrace: active.phaseTrace } : {}),
       ...(active.runUsage && active.runUsage.length > 0 ? { runUsage: active.runUsage } : {}),
       ...(actor ? { actor } : {}),
@@ -5282,6 +5302,7 @@ export class SingleFlightTaskQueue {
           }
         }
 
+        let agentMakesOwnWorktrees = false;
         if (
           effectiveIsolationForTask === 'worktree'
           && !task.perHarnessWorktree
@@ -5300,6 +5321,7 @@ export class SingleFlightTaskQueue {
             ) {
               effectiveIsolationForTask = 'none';
               if (task.isolationMode === 'worktree' && effectiveAllowEditsForTask) {
+                agentMakesOwnWorktrees = true;
                 effectivePrompt = [
                   'WORKTREE: the working directory is not a git repository, it holds several. Before editing any of them, create a git worktree for that repository on a new branch '
                     + `(git -C <repo> worktree add "${this.worktreeManager.policy.worktreeRoot}/<repo>-${task.id}" -b ca/<repo>-${task.id}) and edit only inside it. `
@@ -5323,6 +5345,10 @@ export class SingleFlightTaskQueue {
               throw err;
             }
           }
+        }
+
+        if (effectiveIsolationForTask !== 'worktree') {
+          active.worktreeLabel = await this.describeNoWorktree(effectiveWorkdir, !effectiveAllowEditsForTask, agentMakesOwnWorktrees);
         }
 
         const repoSnapshots = effectiveAllowEditsForTask && targetChannelId
@@ -5361,6 +5387,7 @@ export class SingleFlightTaskQueue {
               worktreeBranch: wt.branch,
               worktreePath: wt.worktreePath,
             });
+            active.worktreeLabel = `✅ \`${wt.branch}\`${wt.reused ? ' (dùng lại)' : ''}`;
             this.reportTaskProgress(
               task.id,
               `Isolated worktree ready: \`${wt.branch}\`${wt.reused ? ' (reused)' : ''}.`,
