@@ -15,6 +15,8 @@ interface Simple {
 }
 
 const MAX_DEPTH = 6;
+/** Substitutions nested in double quotes that are followed before giving up, to bound recursion. */
+const MAX_NESTING = 50;
 
 const SHELL_OPTION = '[abefhiklmnoprstuvxBCEHOPT]';
 /** `-c`, also bundled with other shell options: `-lc`, `-ce`. */
@@ -133,14 +135,48 @@ function arithmeticEnd(source: string, at: number): number {
   return -1;
 }
 
-/** Index of the `)` closing the `(` at `at`, skipping quoted text; -1 when it never closes. */
-function quoteAwareEnd(source: string, at: number): number {
+/**
+ * Index of the `)` closing the `(` at `at` as the shell reads it: quoted text, comments, heredoc bodies
+ * and substitutions inside double quotes are skipped. -1 when it never closes.
+ */
+function quoteAwareEnd(source: string, at: number, nesting = 0): number {
+  if (nesting > MAX_NESTING) return -1;
   let level = 0;
+  const delimiters: string[] = [];
   for (let i = at; i < source.length; i++) {
-    const ch = source[i];
+    const ch = source[i]!;
     if (ch === '\\') i++;
-    else if (ch === "'" || ch === '"') {
-      for (i++; i < source.length && source[i] !== ch; i++) if (ch === '"' && source[i] === '\\') i++;
+    else if (ch === '$' && source[i + 1] === "'") {
+      for (i += 2; i < source.length && source[i] !== "'"; i++) if (source[i] === '\\') i++;
+    } else if (ch === "'") {
+      i = source.indexOf("'", i + 1);
+      if (i < 0) return -1;
+    } else if (ch === '"') {
+      for (i++; i < source.length && source[i] !== '"'; i++) {
+        if (source[i] === '\\') i++;
+        else if (source[i] === '$' && source[i + 1] === '(') {
+          i = quoteAwareEnd(source, i + 1, nesting + 1);
+          if (i < 0) return -1;
+        }
+      }
+    } else if (ch === '#' && /^[\s;&|()]?$/.test(source[i - 1] ?? '')) {
+      while (i + 1 < source.length && source[i + 1] !== '\n') i++;
+    } else if (ch === '<' && source[i - 1] !== '<') {
+      const heredoc = /^<<-?[ \t]*\\?(["']?)([A-Za-z_][\w.-]*)\1/.exec(source.slice(i, i + 128));
+      if (heredoc) {
+        delimiters.push(heredoc[2]!);
+        i += heredoc[0].length - 1;
+      }
+    } else if (ch === '\n') {
+      for (const delimiter of delimiters.splice(0)) {
+        while (i + 1 < source.length) {
+          const end = source.indexOf('\n', i + 1);
+          const stop = end < 0 ? source.length : end;
+          const line = source.slice(i + 1, stop);
+          i = stop;
+          if (line.trim() === delimiter) break;
+        }
+      }
     } else if (ch === '(') level++;
     else if (ch === ')' && --level === 0) return i;
   }
@@ -199,6 +235,13 @@ function parse(source: string, depth: number): Simple[] {
       return stop;
     }
     if (text[at] !== '$' || text[at + 1] !== '(') return -1;
+    const end = quoteAwareEnd(text, at + 1);
+    if (end >= 0) {
+      nested(text.slice(at + 2, end));
+      return end;
+    }
+    // It never closes when read with its quotes (an apostrophe in a heredoc body): count parentheses
+    // only, so that what follows is not swallowed.
     let level = 0;
     let j = at + 1;
     for (; j < text.length; j++) {
@@ -206,10 +249,6 @@ function parse(source: string, depth: number): Simple[] {
       else if (text[j] === ')' && --level === 0) break;
     }
     nested(text.slice(at + 2, j));
-    // A quoted `)` ends the scan above too early, so also read up to the quote-aware end. The early
-    // stop is kept: an apostrophe in a heredoc body must not swallow what follows it.
-    const end = quoteAwareEnd(text, at + 1);
-    if (end > j) nested(text.slice(at + 2, end));
     return j;
   };
   const substitution = (): boolean => {
@@ -332,6 +371,15 @@ export const DESTRUCTIVE_SHIMS = [
 
 const basename = (value: string): string => value.slice(value.lastIndexOf('/') + 1);
 
+/** The program a word runs: a package runner may pin a version, `npx wrangler@latest`, `npm@10`. */
+const programName = (value: string): string => basename(value).replace(/(?<=.)@.*$/, '');
+
+/** Quotes one argv entry, so that the joined line reads back as the same arguments. */
+export function quoteArg(arg: string): string {
+  if (/^[\w./:=@%+,-]+$/.test(arg)) return arg;
+  return arg.includes("'") ? `"${arg.replace(/["\\$`]/g, '\\$&')}"` : `'${arg}'`;
+}
+
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
 const SQL_CLIENTS = new Set([
   'psql', 'sqlite3', 'sqlite', 'mysql', 'mariadb', 'duckdb', 'clickhouse', 'clickhouse-client',
@@ -371,7 +419,10 @@ const KUBE_FLAGS = new Set([
   '--kube-tls-server-name', '--registry-config', '--repository-config', '--repository-cache',
   '--burst-limit', '--qps',
 ]);
-const DOCKER_FLAGS = new Set(['-H', '--host', '--context', '-c', '--config', '-l', '--log-level']);
+const DOCKER_FLAGS = new Set([
+  '-H', '--host', '--context', '-c', '--config', '-l', '--log-level', '--tlscacert', '--tlscert', '--tlskey',
+]);
+const WRANGLER_FLAGS = new Set(['-c', '--config', '-e', '--env', '--cwd', '--env-file']);
 const COMPOSE_FLAGS = new Set([
   '-f', '--file', '-p', '--project-name', '--project-directory', '--env-file', '--profile',
   '--ansi', '--progress', '--parallel',
@@ -522,7 +573,7 @@ function destructiveSimple(
   let start = 0;
   while (start < words.length && (/^[A-Za-z_]\w*\+?=/.test(words[start]!) || KEYWORDS.has(words[start]!))) start++;
   if (start >= words.length) return false;
-  const name = basename(words[start]!);
+  const name = programName(words[start]!);
   const args = words.slice(start + 1);
   const recurse = (text: string): boolean => depth < MAX_DEPTH && inspect(text, depth + 1, seen);
 
@@ -535,7 +586,7 @@ function destructiveSimple(
   const runInner = (rest: string[]): boolean => {
     if (scanned) return false;
     for (let i = 0; i < rest.length; i++) {
-      if (SCANNED.has(basename(rest[i]!)) && destructiveSimple({ words: rest.slice(i), stdin }, depth, seen, true)) {
+      if (SCANNED.has(programName(rest[i]!)) && destructiveSimple({ words: rest.slice(i), stdin }, depth, seen, true)) {
         return true;
       }
     }
@@ -579,6 +630,11 @@ function destructiveSimple(
     const rest = args.slice(runsInside + 1);
     if (runInner(rest)) return true;
     if (WRAPPERS.has(name)) return false;
+  }
+
+  // `wrangler delete`, `d1 delete`, `r2 bucket delete`, `kv key delete`: the verb is among the first three.
+  if (name === 'wrangler' && positionals(args, WRANGLER_FLAGS).slice(0, 3).includes('delete') && dryRun(args) !== 'true') {
+    return true;
   }
 
   if (SQL_CLIENTS.has(name)) {
@@ -814,6 +870,18 @@ export function createApprovalGrant(
     return remainingArgvs.length > 0 ? { command: approved.command, remainingShellWrappers: 0, remainingArgvs } : null;
   }
   return null;
+}
+
+/**
+ * Whether a command that needs approval sits behind another one in the grant, so it may start long
+ * after the decision. Shells and wrappers such as `env` only start what follows, so they do not count.
+ */
+export function waitsForEarlierCommand(grant: ApprovalGrant, needsApproval: (line: string) => boolean): boolean {
+  return grant.remainingArgvs
+    .map((entry) => JSON.parse(entry) as string[])
+    .filter(([name]) => !SHELLS.has(name!) && !PASS_THROUGH.has(name!))
+    .slice(1)
+    .some((argv) => needsApproval(argv.map(quoteArg).join(' ')));
 }
 
 /** Consumes one matching argv or plain shell wrapper from a grant; returns true only when matched. */

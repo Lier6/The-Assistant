@@ -199,3 +199,22 @@ test('lines that change shell state or target variables grant nothing for bare i
   // The `env` call itself stays covered, the bare program under another PATH does not.
   assert.deepEqual(commandArgvs('env PATH=/tmp/x terraform destroy').map((argv) => argv[0]), ['env']);
 });
+
+test('pinned runners, wrangler delete, docker TLS flags and quoted substitutions do not hide them', () => {
+  expectAll('HITL_REQUIRED', [
+    'npx wrangler@latest d1 delete x', 'npx npm@10 publish', 'bunx wrangler@3.1.0 delete',
+    'wrangler delete', 'wrangler d1 delete db', 'wrangler r2 bucket delete b', 'wrangler kv key delete k',
+    'wrangler --env prod -c w.toml r2 bucket delete b',
+    'docker --tlscacert ca --tlscert c --tlskey k volume prune',
+    'echo $(echo ")"); terraform destroy', 'echo "$(echo "$(echo ")")")"; terraform destroy',
+    'echo $(echo ok # it\'s )\n); terraform destroy',
+    "x=$(cat <<'EOF'\nit's\nEOF\n); echo 'a)'; terraform destroy",
+    "echo $(echo ')'; cat <<EOF\nx\nEOF\nterraform destroy)",
+  ]);
+  expectAll('AUTO_APPROVE', [
+    'wrangler delete --dry-run', 'wrangler deploy', 'wrangler d1 list', 'wrangler kv key get delete',
+    "git commit -m \"$(cat <<'EOF'\nit's done :)\nterraform destroy\nEOF\n)\"",
+  ]);
+  const argvs = commandArgvs('echo $(echo ")"); terraform destroy');
+  assert.equal(argvs.filter(([name]) => name === 'terraform').length, 1);
+});

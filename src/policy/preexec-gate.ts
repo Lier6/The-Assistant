@@ -9,7 +9,9 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { consumeApproval, createApprovalGrant, DESTRUCTIVE_SHIMS, type ApprovalGrant } from './destructive-command.ts';
+import {
+  consumeApproval, createApprovalGrant, DESTRUCTIVE_SHIMS, waitsForEarlierCommand, type ApprovalGrant,
+} from './destructive-command.ts';
 import { PolicyGate } from './policy-gate.ts';
 import { redactSecrets } from './redact.ts';
 
@@ -41,7 +43,7 @@ const AGY_PRETOOL_MATCHER =
   'run_command|read_file|write_file|edit_file|view_file|replace_file_content|multi_replace_file_content|write_to_file';
 
 const APPROVAL_SUPPRESS_TTL_MS = 15_000;
-/** A line with several commands reaches the later ones only after the earlier ones (`npm ci`) finish. */
+/** A command behind another one is reached only after the earlier one (`npm ci`) finishes. */
 const MULTI_COMMAND_APPROVAL_TTL_MS = 600_000;
 
 interface StoredApproval {
@@ -291,6 +293,12 @@ export class PreExecGate {
     }
   }
 
+  private revokeApprovals(runId: string): void {
+    for (let i = this.recentApprovals.length - 1; i >= 0; i -= 1) {
+      if (this.recentApprovals[i]!.runId === runId) this.recentApprovals.splice(i, 1);
+    }
+  }
+
   /**
    * Consumes one matching single-use grant entry for an inner shim call in the same run, directory
    * and target environment. Hook calls never consume prior approvals.
@@ -342,6 +350,9 @@ export class PreExecGate {
         ? body.argv as string[]
         : undefined;
       const context = JSON.stringify([body.cwd, body.envHash]);
+      // Only hooks send a line without argv. A new one means the previous line is over, so whatever it
+      // left unused (its first command failed) must not cover anything later.
+      if (runId && command && !argv) this.revokeApprovals(runId);
       const reasons = inspectPreExec({ command, path: filePath });
       if (reasons.length === 0) {
         reply(200, { allow: true });
@@ -372,7 +383,9 @@ export class PreExecGate {
                 context,
                 grant,
                 expiresAtMs: Date.now() + (this.options.approvalTtlMs
-                  ?? (grant.remainingArgvs.length > 1 ? MULTI_COMMAND_APPROVAL_TTL_MS : APPROVAL_SUPPRESS_TTL_MS)),
+                  ?? (waitsForEarlierCommand(grant, (line) => inspectPreExec({ command: line }).length > 0)
+                    ? MULTI_COMMAND_APPROVAL_TTL_MS
+                    : APPROVAL_SUPPRESS_TTL_MS)),
               });
             }
           }

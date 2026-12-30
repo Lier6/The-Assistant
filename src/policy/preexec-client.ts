@@ -2,7 +2,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
-import { DESTRUCTIVE_SHIMS, isTargetEnvVar, shellScript } from './destructive-command.ts';
+import { DESTRUCTIVE_SHIMS, isTargetEnvVar, quoteArg, shellScript } from './destructive-command.ts';
 
 /** A hash, so that the values, some of them credentials, never leave this process. */
 function targetEnvHash(): string {
@@ -59,11 +59,6 @@ function firstString(...values: unknown[]): string | undefined {
 
 /** Programs whose arguments keep their boundaries, so `-c "DROP TABLE x"` is still one SQL string. */
 const QUOTED_ARGS = new Set<string>([...DESTRUCTIVE_SHIMS, 'bash', 'sh', 'zsh', 'env', 'xargs', 'find']);
-
-function quoteArg(arg: string): string {
-  if (/^[\w./:=@%+,-]+$/.test(arg)) return arg;
-  return arg.includes("'") ? `"${arg.replace(/["\\$`]/g, '\\$&')}"` : `'${arg}'`;
-}
 
 /** Commit/tag messages are prose, not commands; shell -c extracts the inner command cleanly. */
 function shimCommand(name: string, args: string[]): string {

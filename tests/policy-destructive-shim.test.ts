@@ -400,6 +400,20 @@ test('a grant for several commands outlives the single-command window, each stil
     approve = false;
     t.mock.timers.tick(10 * 60_000 + 1);
     assert.equal(await run('npm', ['publish', '--tag', 'x']), 126, 'multi-command grant expires too');
+
+    // `env` only starts the command after it, so nothing slow runs first.
+    approve = true;
+    assert.equal(await agyHook('env terraform destroy'), 'allow');
+    approve = false;
+    t.mock.timers.tick(16_000);
+    assert.equal(await run('terraform', ['destroy']), 126, 'a wrapped command expires after 15 s');
+
+    // The next hook line ends the previous one, even when it needs no approval itself.
+    approve = true;
+    assert.equal(await agyHook('npm ci && npm publish --tag y'), 'allow');
+    approve = false;
+    assert.equal(await agyHook('ls'), 'allow');
+    assert.equal(await run('npm', ['publish', '--tag', 'y']), 126, 'a later hook line revokes the grant');
   } finally {
     process.env.PATH = originalPath;
     await gate.stop();
