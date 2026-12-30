@@ -5121,7 +5121,7 @@ export class SingleFlightTaskQueue {
           : convHarness === 'codex'
             ? 'codex-cli'
             : 'agy';
-      let radarChatDir: ReturnType<TaskQueueOrchestrator['resolveRadarChatWorkdir']> | null = null;
+      let radarChatDir: ReturnType<SingleFlightTaskQueue['resolveRadarChatWorkdir']> | null = null;
       try {
         radarChatDir = radarChatProp ? this.resolveRadarChatWorkdir(radarChatProp) : null;
       } catch {

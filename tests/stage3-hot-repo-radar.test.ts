@@ -1436,6 +1436,38 @@ test('Radar v2 Batch 2: free-form chat in #radar thread with conversationId cont
     },
   };
 
+  const claudeTasks: Array<{ cwd: string; conversationId?: string; prompt: string }> = [];
+  const fakeClaudeWorker: WorkerAdapter = {
+    name: 'claude-code-cli',
+    async execute(task) {
+      callIdx += 1;
+      claudeTasks.push({
+        cwd: task.cwd ?? '',
+        conversationId: task.conversationId,
+        prompt: task.prompt,
+      });
+      const convId = nextConvIds.shift() ?? `conv_claude_auto_${callIdx}`;
+      return {
+        adapter: 'claude-code-cli',
+        exitCode: 0,
+        durationMs: 10,
+        conversationId: convId,
+        handoff: {
+          schemaVersion: 1,
+          source: 'claude-code-cli',
+          status: 'ok',
+          summary: `Claude reply ${callIdx}`,
+          reply: `Trả lời Claude lượt ${callIdx}`,
+          touchedFiles: [],
+          commands: [],
+          actions: [{ kind: 'read', target: 'README.md' }],
+          verifyStatus: 'PASS',
+          done: true,
+        },
+      };
+    },
+  };
+
   const sandboxRunner: CommandRunner = {
     async run(_bin, args) {
       const targetDir = args[args.length - 1];
@@ -1471,7 +1503,7 @@ test('Radar v2 Batch 2: free-form chat in #radar thread with conversationId cont
     }),
     radarSandboxRunner: sandboxRunner,
     contextOptions: { autoLearning: { enabled: false, skillForumName: 'skill' } },
-    adapterOverrides: { agy: fakeWorker },
+    adapterOverrides: { agy: fakeWorker, 'claude-cli': fakeClaudeWorker },
     webSocketFactory: () => new MockWebSocket(),
     fetchImpl: mockFetch,
     onLogLine: () => {},
@@ -1731,6 +1763,43 @@ test('Radar v2 Batch 2: free-form chat in #radar thread with conversationId cont
     assert.equal(observedTasks[afterConfirmIdx].mode, 'plan');
     assert.equal(observedTasks[afterConfirmIdx].cwd, fs.realpathSync(projectRepoDir));
     assert.equal(observedTasks[afterConfirmIdx].conversationId, 'conv_stage3_chat');
+
+    // Switching the project to Claude saves driver + cwd and resumes on the next Claude turn without reusing agy's session.
+    runtime.store.updateProjectSettings(myProject.id, { defaultHarness: 'claude' });
+    nextConvIds.push('conv_claude_1');
+    await runtime.taskQueue.handleMessageCreate({
+      messageId: 'm8',
+      channelId: radarThreadId,
+      guildId: BASE_DISCORD_ENV.DISCORD_GUILD_ID,
+      authorId: BASE_DISCORD_ENV.DISCORD_ALLOWED_USER_IDS,
+      content: 'Phân tích tiếp bằng Claude',
+    });
+    await runtime.taskQueue.waitForIdle();
+    assert.equal(claudeTasks.length, 1);
+    assert.equal(claudeTasks[0].conversationId, undefined);
+    assert.equal(/<untrusted_radar_summary>/.test(claudeTasks[0].prompt), true);
+    const savedPayload = runtime.store.getProposal(prop.id)?.payload as {
+      conversationId?: string;
+      conversationDriver?: string;
+      conversationCwd?: string;
+    };
+    assert.equal(savedPayload.conversationId, 'conv_claude_1');
+    assert.equal(savedPayload.conversationDriver, 'claude-cli');
+    assert.equal(savedPayload.conversationCwd, fs.realpathSync(projectRepoDir));
+
+    nextConvIds.push('conv_claude_1');
+    await runtime.taskQueue.handleMessageCreate({
+      messageId: 'm9',
+      channelId: radarThreadId,
+      guildId: BASE_DISCORD_ENV.DISCORD_GUILD_ID,
+      authorId: BASE_DISCORD_ENV.DISCORD_ALLOWED_USER_IDS,
+      content: 'Tiếp tục trên phiên Claude này',
+    });
+    await runtime.taskQueue.waitForIdle();
+    assert.equal(claudeTasks.length, 2);
+    assert.equal(claudeTasks[1].conversationId, 'conv_claude_1');
+    assert.equal(/<untrusted_radar_summary>/.test(claudeTasks[1].prompt), false);
+    runtime.store.updateProjectSettings(myProject.id, { defaultHarness: 'auto' });
 
     // 4) Fail-closed security checks:
     // (a) Regular text fallback channel (type: 0) is ignored.
