@@ -34,9 +34,16 @@ if (-not (Test-Path -LiteralPath $envDir)) {
     "FLEET_DISPLAY_NAME=$DisplayName"
 ) | Set-Content -LiteralPath $EnvFile -Encoding UTF8
 
+# Wrap powershell.exe in a GUI-subsystem wscript.exe launcher to prevent a console flash every minute.
+$vbsPath = Join-Path $envDir 'run-agent-hidden.vbs'
+$psArgs = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$agentPath`" -EnvFile `"$EnvFile`""
+$vbsCmd = "powershell.exe $psArgs"
+$vbsContent = "CreateObject(`"WScript.Shell`").Run `"$($vbsCmd.Replace('"', '""'))`", 0, False"
+Set-Content -LiteralPath $vbsPath -Value $vbsContent -Encoding ASCII
+
 $action = New-ScheduledTaskAction `
-    -Execute 'powershell.exe' `
-    -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$agentPath`" -EnvFile `"$EnvFile`""
+    -Execute 'wscript.exe' `
+    -Argument "//B //Nologo `"$vbsPath`""
 
 $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) `
     -RepetitionInterval (New-TimeSpan -Minutes 1)
