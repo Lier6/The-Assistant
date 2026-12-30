@@ -10,9 +10,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  consumeApproval, createApprovalGrant, DESTRUCTIVE_SHIMS, waitsForEarlierCommand, type ApprovalGrant,
+  consumeApproval, createApprovalGrant, DESTRUCTIVE_SHIMS, isPlainShellCall, quoteArg, runsRestOfGrant,
+  waitsForEarlierCommand, type ApprovalGrant,
 } from './destructive-command.ts';
 import { PolicyGate } from './policy-gate.ts';
+import { readProcStat } from './proc-stat.ts';
 import { redactSecrets } from './redact.ts';
 
 export type PreExecTarget = 'claude' | 'agy' | 'codex';
@@ -55,23 +57,6 @@ interface StoredApproval {
   /** Process token (`pid:startTime`) of the shell shim that owns this grant, if bound. */
   ownerProcess?: string;
   ownerVerifiedInProc?: boolean;
-}
-
-function readProcStat(pid: number): { state: string; ppid: number; startTime: string } | null {
-  if (process.platform !== 'linux' || !Number.isInteger(pid) || pid <= 0) return null;
-  try {
-    const raw = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
-    const close = raw.lastIndexOf(')');
-    if (close < 0) return null;
-    const fields = raw.slice(close + 2).split(' ');
-    const state = fields[0] ?? '';
-    const ppid = Number(fields[1]);
-    const startTime = fields[19] ?? '';
-    if (!state || !Number.isInteger(ppid) || !startTime) return null;
-    return { state, ppid, startTime };
-  } catch {
-    return null;
-  }
 }
 
 function isProcessAlive(token: string): boolean {
@@ -128,6 +113,17 @@ export function inspectPreExec(input: { command?: string; path?: string }): stri
     } as never,
     consecutiveErrors: 0,
   }).reasons;
+}
+
+const SHELL_NAMES = new Set(['bash', 'sh', 'zsh']);
+
+/**
+ * What the approval card shows. A shell shim sends only its `-c` script as the command, so any other
+ * flag or argument (`--rcfile`, `-i`, `$0`) is shown with the whole argv.
+ */
+function cardSubject(command: string | undefined, argv: readonly string[] | undefined): string | undefined {
+  if (!argv?.length || !SHELL_NAMES.has(argv[0]!) || isPlainShellCall(argv)) return command;
+  return argv.map(quoteArg).join(' ');
 }
 
 const shellQuote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`;
@@ -354,7 +350,9 @@ export class PreExecGate {
       if (entry.ownerProcess && !processChain.includes(entry.ownerProcess)) continue;
       const wrappersBefore = entry.grant.remainingShellWrappers;
       if (consumeApproval(entry.grant, command, argv)) {
-        if (entry.grant.remainingShellWrappers < wrappersBefore && !entry.ownerProcess && processChain[0]) {
+        // The outer shell may not be shimmed; then the approved `bash -c` itself is the first call seen.
+        const ownsGrant = entry.grant.remainingShellWrappers < wrappersBefore || runsRestOfGrant(entry.grant, argv);
+        if (ownsGrant && !entry.ownerProcess && processChain[0]) {
           entry.ownerProcess = processChain[0];
           entry.ownerVerifiedInProc = isProcessAlive(entry.ownerProcess);
         }
@@ -412,7 +410,7 @@ export class PreExecGate {
         id: crypto.randomBytes(8).toString('hex'),
         runId,
         tool: typeof body.tool === 'string' ? body.tool : 'command',
-        subject: redactSecrets(command ?? filePath ?? '').slice(0, 1500),
+        subject: redactSecrets(cardSubject(command, argv) ?? filePath ?? '').slice(0, 1500),
         reasons: reasons.map((r) => redactSecrets(r).slice(0, 300)),
       };
       const decision = new Promise<{ approved: boolean; by: string }>((resolve) => {

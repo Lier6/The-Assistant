@@ -5,6 +5,7 @@ import {
   commandArgvs,
   createApprovalGrant,
   isDestructiveCommand,
+  isTargetEnvVar,
   shellScriptIndex,
   waitsForEarlierCommand,
 } from '../src/policy/destructive-command.ts';
@@ -277,7 +278,7 @@ test('terragrunt flags, quoted SQL identifiers, extra wrappers, wrangler nested 
     'wrangler d1 info delete',
     'wrangler r2 object get delete',
     'wrangler r2 bucket notification get b',
-    'wrangler r2 bucket notification delete b --dry-run',
+    'wrangler delete --dry-run',
     "echo $(x=$((1<<n)); echo ')')",
     "cat <<'EOF'\n  EOF\nterraform destroy\nEOF",
   ]);
@@ -294,4 +295,36 @@ test('terragrunt flags, quoted SQL identifiers, extra wrappers, wrangler nested 
   assert.equal(waits('env -i ./build.sh && npm publish'), true);
   assert.equal(waits("bash -c 'terraform destroy'"), false);
   assert.equal(waits('env terraform destroy'), false);
+});
+
+test('partly quoted and long heredoc delimiters, wrangler flag values and SQL quoting', () => {
+  const long = 'A'.repeat(200);
+  for (const command of [
+    "echo $(cat <<E'O'F\n)'\nEOF\nterraform destroy)",
+    'echo $(cat <<E\\OF\n)\'\nEOF\nterraform destroy)',
+    `echo $(cat <<'${long}'\n)'\n${long}\nterraform destroy)`,
+    'wrangler r2 bucket notification delete b --dry-run',
+    'wrangler d1 delete db --dry-run',
+    'wrangler kv key --namespace-id abc --preview false delete k',
+    'wrangler kv key --binding list delete k',
+    `psql -c "SELECT \\$\\$it's\\$\\$; DROP TABLE t; SELECT 'x'"`,
+    `psql -c 'DO $x$ BEGIN DROP TABLE t; END $x$'`,
+    `mysql -e "SELECT 'it\\'s'; DROP TABLE t; SELECT 'x'"`,
+    `psql -c "SELECT 'a\\'; DROP TABLE t; SELECT 'x'"`,
+  ]) assert.equal(isDestructiveCommand(command), true, command);
+  for (const command of [
+    'wrangler delete --dry-run',
+    'wrangler kv key --binding delete get k',
+    `psql -c 'SELECT $$plain text$$'`,
+    `mysql -e "SELECT 'it\\'s fine'"`,
+  ]) assert.equal(isDestructiveCommand(command), false, command);
+});
+
+test('isTargetEnvVar picks the variables that change what a command acts on', () => {
+  for (const name of ['KUBECONFIG', 'TF_VAR_region', 'AWS_PROFILE', 'PGHOST', 'DATABASE_URL', 'npm_config_registry', 'NPM_CONFIG_USERCONFIG', 'BASH_ENV']) {
+    assert.equal(isTargetEnvVar(name), true, name);
+  }
+  for (const name of ['PATH', 'PWD', 'LANG', 'TERM', 'MY_AWS_PROFILE', 'SHLVL']) {
+    assert.equal(isTargetEnvVar(name), false, name);
+  }
 });

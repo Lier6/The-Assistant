@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import { DESTRUCTIVE_SHIMS, isTargetEnvVar, quoteArg, shellScript } from './destructive-command.ts';
+import { readProcStat } from './proc-stat.ts';
 
 /** A hash, so that the values, some of them credentials, never leave this process. */
 function targetEnvHash(): string {
@@ -18,23 +19,6 @@ function realDir(dir: string): string {
     return fs.realpathSync(dir);
   } catch {
     return dir;
-  }
-}
-
-function readProcStat(pid: number): { state: string; ppid: number; startTime: string } | null {
-  if (process.platform !== 'linux' || !Number.isInteger(pid) || pid <= 0) return null;
-  try {
-    const raw = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
-    const close = raw.lastIndexOf(')');
-    if (close < 0) return null;
-    const fields = raw.slice(close + 2).split(' ');
-    const state = fields[0] ?? '';
-    const ppid = Number(fields[1]);
-    const startTime = fields[19] ?? '';
-    if (!state || !Number.isInteger(ppid) || !startTime) return null;
-    return { state, ppid, startTime };
-  } catch {
-    return null;
   }
 }
 

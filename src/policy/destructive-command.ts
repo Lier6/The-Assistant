@@ -135,6 +135,18 @@ function arithmeticEnd(source: string, at: number): number {
   return -1;
 }
 
+/** `<<WORD`, `<<-WORD`: the delimiter word may be quoted in parts, `E'O'F`, and have any length. */
+const HEREDOC_RE = /<<(-?)[ \t]*((?:\$?'[^'\n]*'|"(?:\\.|[^"\\\n])*"|\\.|[^\s;&|()<>'"\\$]|\$(?!'))+)/y;
+
+/** The line that ends a heredoc: the delimiter word without its quoting. */
+function unquoteDelimiter(word: string): string {
+  return word.replace(
+    /\$?'([^']*)'|"((?:\\.|[^"\\])*)"|\\(.)/g,
+    (_match, single?: string, double?: string, escaped?: string) =>
+      single ?? double?.replace(/\\(["\\$`])/g, '$1') ?? escaped!,
+  );
+}
+
 /**
  * Index of the `)` closing the `(` at `at` as the shell reads it: quoted text, comments, heredoc bodies
  * and substitutions inside double quotes are skipped. -1 when it never closes.
@@ -171,10 +183,10 @@ function quoteAwareEnd(source: string, at: number, nesting = 0): number {
     } else if (ch === '#' && /^[\s;&|()]?$/.test(source[i - 1] ?? '')) {
       while (i + 1 < source.length && source[i + 1] !== '\n') i++;
     } else if (ch === '<' && source[i - 1] !== '<' && i > arithmetic) {
-      const heredoc = /^<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|\\?([^\s;&|()<>'"]+))/.exec(source.slice(i, i + 128));
+      HEREDOC_RE.lastIndex = i;
+      const heredoc = HEREDOC_RE.exec(source);
       if (heredoc) {
-        const delimiter = heredoc[2] ?? heredoc[3] ?? heredoc[4]!.replace(/\\/g, '');
-        delimiters.push({ delimiter, stripTabs: heredoc[1] === '-' });
+        delimiters.push({ delimiter: unquoteDelimiter(heredoc[2]!), stripTabs: heredoc[1] === '-' });
         i += heredoc[0].length - 1;
       }
     } else if (ch === '\n') {
@@ -437,7 +449,11 @@ const KUBE_FLAGS = new Set([
 const DOCKER_FLAGS = new Set([
   '-H', '--host', '--context', '-c', '--config', '-l', '--log-level', '--tlscacert', '--tlscert', '--tlskey',
 ]);
-const WRANGLER_FLAGS = new Set(['-c', '--config', '-e', '--env', '--cwd', '--env-file']);
+/** Flags whose value must not be read as a subcommand, `--binding list` or `--namespace-id x`. */
+const WRANGLER_FLAGS = new Set([
+  '-c', '--config', '-e', '--env', '--cwd', '--env-file', '--namespace-id', '--binding', '--name',
+  '--project-name', '--persist-to', '--jurisdiction', '-J',
+]);
 const WRANGLER_SAFE_VERBS = new Set([
   'get', 'put', 'list', 'info', 'create', 'add', 'set', 'update', 'deploy', 'dev', 'tail',
   'login', 'logout', 'whoami', 'init', 'generate', 'types', 'execute', 'export', 'upload',
@@ -480,14 +496,32 @@ const PACKAGE_FLAGS = new Set([
 const NPM_FLAGS = new Set([...PACKAGE_FLAGS, '-w']);
 const GH_FLAGS = new Set(['-R', '--repo', '--hostname']);
 
-/** True when SQL text drops or truncates something, or deletes rows without a WHERE clause. */
+/**
+ * True when SQL text drops or truncates something, or deletes rows without a WHERE clause. Dialects
+ * disagree on whether `\'` ends a string, so both readings are checked.
+ */
 function destructiveSql(sql: string): boolean {
+  return destructiveStatements(sql, false) || (sql.includes('\\') && destructiveStatements(sql, true));
+}
+
+const SQL_TOKEN_RE = /\$([A-Za-z_]\w*)?\$([\s\S]*?)\$\1\$|'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|--[^\n]*|\/\*[\s\S]*?\*\//g;
+const SQL_ESCAPED_TOKEN_RE = new RegExp(SQL_TOKEN_RE.source.replace("'(?:[^']|'')*'", "'(?:\\\\[\\s\\S]|[^'\\\\]|'')*'"), 'g');
+
+function sqlCode(sql: string, backslashEscapes: boolean): string {
+  return sql.replace(
+    backslashEscapes ? SQL_ESCAPED_TOKEN_RE : SQL_TOKEN_RE,
+    (token: string, _tag: string | undefined, body: string | undefined) => {
+      // A dollar-quoted body is often code (`DO $$ … $$`): keep it, but its quotes must pair up inside it.
+      if (body !== undefined) return ` ${sqlCode(body, backslashEscapes)} `;
+      return token[0] === '"' ? '"_"' : token[0] === '`' ? '`_`' : ' ';
+    },
+  );
+}
+
+function destructiveStatements(sql: string, backslashEscapes: boolean): boolean {
   // String literals and comments are removed first: their words are data, not statements.
   // Quoted identifiers stay as placeholders so quotes inside them cannot open a fake literal.
-  const code = sql.replace(
-    /'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|--[^\n]*|\/\*[\s\S]*?\*\//g,
-    (token) => (token[0] === '"' ? '"_"' : token[0] === '`' ? '`_`' : ' '),
-  );
+  const code = sqlCode(sql, backslashEscapes);
   return code.split(';').some(
     (statement) =>
       /\balter\s+table\b[\s\S]*\bdrop\s+(?!not\b|default\b|identity\b|expression\b)/i.test(statement) ||
@@ -497,8 +531,9 @@ function destructiveSql(sql: string): boolean {
 }
 
 function destructiveWrangler(args: string[]): boolean {
-  if (dryRun(args) === 'true') return false;
-  const words = positionals(args, WRANGLER_FLAGS).slice(0, 4);
+  const words = positionals(args, WRANGLER_FLAGS);
+  // Only the Worker `delete` command is known to take `--dry-run`.
+  if (words[0] === 'delete' && dryRun(args) === 'true') return false;
   for (let i = 0; i < words.length; i++) {
     const word = words[i]!;
     if (WRANGLER_SAFE_VERBS.has(word)) return false;
@@ -930,13 +965,29 @@ export function createApprovalGrant(
   return null;
 }
 
+/** A shell given only ordinary flags and one `-c` script, so the script says all that it does. */
+export function isPlainShellCall(argv: readonly string[]): boolean {
+  const name = basename(argv[0] ?? '');
+  if (!SHELLS.has(name)) return false;
+  const parsed = parseShellInvocation(argv.slice(1), name);
+  return parsed.plain && parsed.scriptIndex >= 0 && parsed.scriptIndex === argv.length - 2;
+}
+
 function isExpandedWrapper(argv: readonly string[]): boolean {
   const name = argv[0] ?? '';
-  if (SHELLS.has(name)) {
-    const parsed = parseShellInvocation(argv.slice(1), name);
-    return parsed.plain && parsed.scriptIndex >= 0 && parsed.scriptIndex === argv.length - 2;
-  }
+  if (SHELLS.has(name)) return isPlainShellCall(argv);
   return PASS_THROUGH.has(name) && unwrapPassThrough(name, argv) !== undefined;
+}
+
+/** Whether everything left in the grant is started by this shell, so the grant can live as long as it. */
+export function runsRestOfGrant(grant: ApprovalGrant, argv: readonly string[]): boolean {
+  if (!isPlainShellCall(argv)) return false;
+  const inner = commandArgvs(argv[argv.length - 1]!).map((a) => JSON.stringify(a));
+  return grant.remainingArgvs.every((entry) => {
+    const at = inner.indexOf(entry);
+    if (at >= 0) inner.splice(at, 1);
+    return at >= 0;
+  });
 }
 
 /**
@@ -965,12 +1016,9 @@ export function consumeApproval(
     grant.remainingArgvs.splice(idx, 1);
     return true;
   }
-  if (grant.remainingShellWrappers > 0 && SHELLS.has(name) && command === grant.command) {
-    const parsed = parseShellInvocation(argv.slice(1), name);
-    if (parsed.plain && parsed.scriptIndex >= 0 && parsed.scriptIndex === argv.length - 2) {
-      grant.remainingShellWrappers -= 1;
-      return true;
-    }
+  if (grant.remainingShellWrappers > 0 && command === grant.command && isPlainShellCall(argv)) {
+    grant.remainingShellWrappers -= 1;
+    return true;
   }
   return false;
 }

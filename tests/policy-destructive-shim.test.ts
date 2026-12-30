@@ -230,6 +230,17 @@ test('agy/codex shims hold destructive commands and pass everyday ones', { skip:
       assert.equal(await run('bash', ['-ic', 'terraform destroy -target=module.interactive'], { cwd: root }), 126);
     }
 
+    // The card shows what the script alone would hide.
+    {
+      approve = false;
+      assert.equal(await run('bash', ['--rcfile', 'evil.sh', '-ic', 'terraform destroy']), 126);
+      assert.match(requests.at(-1)!.subject, /--rcfile evil\.sh -ic 'terraform destroy'/);
+      assert.equal(await run('bash', ['-c', 'terraform destroy', 'extra-arg']), 126);
+      assert.match(requests.at(-1)!.subject, /extra-arg/);
+      assert.equal(await run('bash', ['-lc', 'terraform destroy']), 126);
+      assert.equal(requests.at(-1)!.subject, 'terraform destroy');
+    }
+
     // Hook -> shim flow respects cwd, single-use, hook non-consumption and expanded target env hash.
     {
       const start = requests.length;
@@ -515,6 +526,29 @@ test('process-tree binding drops failed codex grants and isolates active paralle
     fs.writeFileSync(release, 'go');
     assert.equal(await runningShell, 0, 'bound shell kept its grant across the parallel hook');
     assert.equal(await run('npm', ['publish']), 126, 'bare publish after shell exit still denied');
+
+    // The hook line is itself `bash -c …` and its outer shell is not shimmed.
+    const wrapped = "bash -c 'npm ci && npm publish'";
+    fs.rmSync(started, { force: true });
+    fs.rmSync(release, { force: true });
+    fs.writeFileSync(modeFile, 'wait');
+    approve = true;
+    assert.equal(await agyHook(wrapped), 'allow');
+    approve = false;
+    const wrappedShell = run('bash', ['-c', 'npm ci && npm publish']);
+    for (let i = 0; i < 300 && !fs.existsSync(started); i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(await agyHook('ls'), 'allow');
+    fs.writeFileSync(release, 'go');
+    assert.equal(await wrappedShell, 0, 'the approved bash -c keeps its grant across a parallel hook');
+
+    fs.writeFileSync(modeFile, 'fail');
+    approve = true;
+    assert.equal(await agyHook(wrapped), 'allow');
+    approve = false;
+    assert.notEqual(await run('bash', ['-c', 'npm ci && npm publish']), 0);
+    assert.equal(await run('npm', ['publish']), 126, 'its leftover grant died with that shell');
 
     // 3. Hook B arriving while Hook A is pending does not interfere with A's grant once approved.
     fs.writeFileSync(modeFile, 'ok');
