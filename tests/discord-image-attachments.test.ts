@@ -204,7 +204,7 @@ test('attachment helpers enforce fail-closed URL, MIME, magic bytes, size, and c
       messageId: 'msg-guards',
       rootDir,
       fetchImpl,
-      maxImages: MAX_DISCORD_IMAGES_PER_MESSAGE,
+      maxImages: 4,
     });
 
     assert.equal(res.images.length, 4);
@@ -231,6 +231,29 @@ test('attachment helpers enforce fail-closed URL, MIME, magic bytes, size, and c
 
     cleanupAttachmentDir(res.batchDir, rootDir);
     assert.equal(fs.existsSync(res.batchDir!), false);
+  } finally {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test('a full Discord message of 10 images is accepted by default', async () => {
+  const rootDir = mkTempDir('ca-att-ten-');
+  try {
+    const res = await downloadDiscordImageAttachments({
+      attachments: Array.from({ length: 11 }, (_, i) => ({
+        id: String(i + 1),
+        filename: `img${i + 1}.png`,
+        contentType: 'image/png',
+        url: `https://cdn.discordapp.com/img${i + 1}.png`,
+      })),
+      messageId: 'msg-ten',
+      rootDir,
+      fetchImpl: async () => makeBinaryResponse(PNG_BYTES, 'image/png') as unknown as Response,
+    });
+    assert.equal(MAX_DISCORD_IMAGES_PER_MESSAGE, 10);
+    assert.equal(res.images.length, 10);
+    assert.equal(new Set(res.images.map((i) => i.filePath)).size, 10);
+    assert.deepEqual(res.skipped.map((s) => s.filename), ['img11.png']);
   } finally {
     fs.rmSync(rootDir, { recursive: true, force: true });
   }
