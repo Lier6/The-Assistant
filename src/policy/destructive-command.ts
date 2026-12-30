@@ -16,15 +16,60 @@ interface Simple {
 
 const MAX_DEPTH = 6;
 
-const SHELL_OPTION = '[abefhiklmnprstuvxBCEHPT]';
+const SHELL_OPTION = '[abefhiklmnoprstuvxBCEHOPT]';
 /** `-c`, also bundled with other shell options: `-lc`, `-ce`. */
 export const SHELL_COMMAND_FLAG = new RegExp(`^-${SHELL_OPTION}*c${SHELL_OPTION}*$`);
 
+/** Where the `-c` script sits in a shell's arguments: -1 without `-c`, `args.length` when missing. */
+export function shellScriptIndex(args: readonly string[]): number {
+  const flag = args.findIndex((a) => SHELL_COMMAND_FLAG.test(a));
+  if (flag < 0) return -1;
+  /** `-o`, `+o`, `-O` and `+O`, alone or in a cluster, each take the next argument as their value. */
+  let values = 0;
+  for (let i = flag; i < args.length; i++) {
+    const arg = args[i]!;
+    if (i > flag && values > 0) values--;
+    else if (arg === '--') return i + 1;
+    else if (/^[-+]/.test(arg)) values += arg.startsWith('--') ? 0 : arg.replace(/[^oO]/g, '').length;
+    else return i;
+  }
+  return args.length;
+}
+
 /** The script a shell runs for `-c`, or undefined when there is no such flag. */
 export function shellScript(args: readonly string[]): string | undefined {
-  const flag = args.findIndex((a) => SHELL_COMMAND_FLAG.test(a));
-  if (flag < 0) return undefined;
-  return args.slice(flag + 1).find((a) => !/^[-+]/.test(a)) ?? '';
+  const at = shellScriptIndex(args);
+  return at < 0 ? undefined : args[at] ?? '';
+}
+
+const ANSI_ESCAPES: Record<string, string> = {
+  a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v',
+};
+
+/** Decodes the inside of `$'…'`. */
+function ansiC(text: string): string {
+  return text.replace(
+    /\\(?:x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{1,4})|U([0-9a-fA-F]{1,8})|([0-7]{1,3})|([\s\S]))/g,
+    (match, hex, u4, u8, octal, other: string | undefined) => {
+      if (other !== undefined) return ANSI_ESCAPES[other] ?? ('\\\'"?'.includes(other) ? other : match);
+      const code = octal !== undefined ? parseInt(octal, 8) : parseInt(hex ?? u4 ?? u8, 16);
+      return code <= 0x10ffff ? String.fromCodePoint(code) : match;
+    },
+  );
+}
+
+/** Index of the last `)` of the `(( … ))` opening at `at`, or -1 when those are two subshells. */
+function arithmeticEnd(source: string, at: number): number {
+  let level = 0;
+  for (let i = at; i < source.length; i++) {
+    const ch = source[i];
+    if (ch === '\\') i++;
+    else if (ch === "'" || ch === '"') {
+      for (i++; i < source.length && source[i] !== ch; i++) if (ch === '"' && source[i] === '\\') i++;
+    } else if (ch === '(') level++;
+    else if (ch === ')' && --level === 1) return source[i + 1] === ')' ? i + 1 : -1;
+  }
+  return -1;
 }
 
 /** Splits a shell command line into simple commands. Substitutions are returned as commands too. */
@@ -39,6 +84,8 @@ function parse(source: string, depth: number): Simple[] {
   let quoted = false;
   let piped: string[] | undefined;
   let i = 0;
+  /** Inside `(( … ))`, `<<` and `>` are operators, not redirects that would swallow later lines. */
+  let arithmetic = -1;
 
   const endWord = (): void => {
     const literal = quoted;
@@ -118,7 +165,16 @@ function parse(source: string, depth: number): Simple[] {
 
   for (; i < source.length; i++) {
     const ch = source[i]!;
-    if (ch === "'") {
+    if (ch === '(' && source[i + 1] === '(' && word === null && i > arithmetic) arithmetic = arithmeticEnd(source, i);
+    if (ch === '$' && source[i + 1] === "'") {
+      quoted = true;
+      let end = i + 2;
+      while (end < source.length && source[end] !== "'") end += source[end] === '\\' ? 2 : 1;
+      word = (word ?? '') + ansiC(source.slice(i + 2, end));
+      i = end;
+    } else if (ch === '$' && source[i + 1] === '"') {
+      continue; // `$"…"` is a translated string: read it as a plain double-quoted one.
+    } else if (ch === "'") {
       quoted = true;
       const end = source.indexOf("'", i + 1);
       const stop = end < 0 ? source.length : end;
@@ -160,7 +216,7 @@ function parse(source: string, depth: number): Simple[] {
         if (!literal) expansions(body);
         owner.stdin.push(body);
       }
-    } else if (ch === '<' || ch === '>') {
+    } else if ((ch === '<' || ch === '>') && i > arithmetic) {
       if (word !== null && /^\d+$/.test(word)) word = null;
       endWord();
       if (source.startsWith('<<<', i)) {
@@ -227,7 +283,12 @@ function positionals(args: string[], valueFlags: ReadonlySet<string>): string[] 
 
 const KUBE_FLAGS = new Set([
   '-n', '--namespace', '--context', '--kube-context', '--kubeconfig', '--cluster', '--user', '-s',
-  '--server', '--token', '--as', '--as-group', '--request-timeout', '-v',
+  '--server', '--token', '--as', '--as-group', '--as-uid', '--request-timeout', '-v',
+  '--certificate-authority', '--client-certificate', '--client-key', '--tls-server-name', '--cache-dir',
+  '--username', '--password', '--profile', '--profile-output', '--log-flush-frequency', '--vmodule',
+  '--kube-apiserver', '--kube-token', '--kube-ca-file', '--kube-as-user', '--kube-as-group',
+  '--kube-tls-server-name', '--registry-config', '--repository-config', '--repository-cache',
+  '--burst-limit', '--qps',
 ]);
 const DOCKER_FLAGS = new Set(['-H', '--host', '--context', '-c', '--config', '-l', '--log-level']);
 const COMPOSE_FLAGS = new Set([
@@ -356,7 +417,9 @@ function destructiveSimple({ words, stdin: own, piped = [] }: Simple, depth: num
   }
 
   // `npm exec`, `npm x`, `bun x` and `npx` run another program, or a command line given to `-c`.
-  const verb = name === 'npm' || name === 'bun' ? positionals(args, PACKAGE_FLAGS)[0] : undefined;
+  const verb = name === 'npm' || name === 'bun'
+    ? positionals(args, name === 'npm' ? NPM_FLAGS : PACKAGE_FLAGS)[0]
+    : undefined;
   const execs = verb === 'x' || (name === 'npm' && verb === 'exec');
   if (execs || name === 'npx') {
     const call = args.findIndex((a) => a === '-c' || a === '--call');
@@ -418,4 +481,26 @@ export function commandArgvs(line: string, depth = 0): string[][] {
     }
   }
   return out;
+}
+
+/**
+ * Whether an approved shell line also covers this exact argv, asked about by a shim. A shell must
+ * run exactly the approved line with nothing after it, as extra parameters change what it does.
+ */
+export function approvalCovers(
+  approved: { command: string; argv?: readonly string[] },
+  command: string,
+  argv: readonly string[],
+): boolean {
+  const name = basename(argv[0] ?? '');
+  const wanted = JSON.stringify([name, ...argv.slice(1)]);
+  if (approved.argv?.length) {
+    const first = basename(approved.argv[0]!);
+    if (JSON.stringify([first, ...approved.argv.slice(1)]) === wanted) return true;
+    // A program approved on its own covers nothing else; a shell or wrapper covers what it starts.
+    if (!SHELLS.has(first) && !PASS_THROUGH.has(first)) return false;
+  }
+  if (SHELLS.has(name) && command === approved.command
+    && shellScriptIndex(argv.slice(1)) === argv.length - 2) return true;
+  return commandArgvs(approved.command).some((a) => JSON.stringify(a) === wanted);
 }

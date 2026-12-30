@@ -43,8 +43,8 @@ test('agy/codex shims hold destructive commands and pass everyday ones', { skip:
     process.env.PATH = `${fakeDir}${path.delimiter}${originalPath}`;
     await gate.start();
     const env = gate.workerEnv('run_1', process.env, 'codex');
-    const run = (name: string, args: string[]) => new Promise<number>((resolve) => {
-      execFile(path.join(shimDir, name), args, { env }, (err) => resolve(err ? Number(err.code) : 0));
+    const run = (name: string, args: string[], where: { cwd?: string; env?: NodeJS.ProcessEnv } = {}) => new Promise<number>((resolve) => {
+      execFile(path.join(shimDir, name), args, { env, ...where }, (err) => resolve(err ? Number(err.code) : 0));
     });
 
     // Never fall through to a real program: each shim must end in the fake one.
@@ -127,6 +127,25 @@ test('agy/codex shims hold destructive commands and pass everyday ones', { skip:
     }
     approve = false;
     assert.equal(await run('terraform', ['destroy']), 126);
+
+    // Extra shell parameters, another directory or another target variable are a different command.
+    const sub = path.join(root, 'other');
+    fs.mkdirSync(sub);
+    const variants: Array<[string, string[], { cwd?: string; env?: NodeJS.ProcessEnv }, string, string[]]> = [
+      ['bash', ['-c', 'terraform destroy'], {}, 'bash', ['-c', 'terraform destroy', 'extra']],
+      ['terraform', ['apply'], {}, 'terraform', ['apply', '-auto-approve']],
+      ['tofu', ['destroy'], { cwd: sub }, 'tofu', ['destroy']],
+      ['helm', ['uninstall', 'web'], { env: { ...env, KUBECONFIG: '/nowhere' } }, 'helm', ['uninstall', 'web']],
+      ['terragrunt', ['destroy'], { env: { ...env, TF_WORKSPACE: 'prod' } }, 'terragrunt', ['destroy']],
+    ];
+    for (const [name, args, where, otherName, otherArgs] of variants) {
+      const start = requests.length;
+      approve = true;
+      assert.equal(await run(name, args), 0, name);
+      approve = false;
+      assert.equal(await run(otherName, otherArgs, where), 126, `${otherName} ${otherArgs.join(' ')}`);
+      assert.equal(requests.length, start + 2, `${otherName} ${otherArgs.join(' ')}`);
+    }
   } finally {
     process.env.PATH = originalPath;
     await gate.stop();

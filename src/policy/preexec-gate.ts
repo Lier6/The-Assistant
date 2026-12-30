@@ -9,7 +9,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { commandArgvs, DESTRUCTIVE_SHIMS } from './destructive-command.ts';
+import { approvalCovers, DESTRUCTIVE_SHIMS } from './destructive-command.ts';
 import { PolicyGate } from './policy-gate.ts';
 import { redactSecrets } from './redact.ts';
 
@@ -41,6 +41,14 @@ const AGY_PRETOOL_MATCHER =
   'run_command|read_file|write_file|edit_file|view_file|replace_file_content|multi_replace_file_content|write_to_file';
 
 const APPROVAL_SUPPRESS_TTL_MS = 15_000;
+
+interface Approval {
+  runId: string;
+  command: string;
+  argv?: string[];
+  /** Directory and target-selecting variables: the same words elsewhere are a different action. */
+  context: string;
+}
 
 export interface PreExecRequest {
   id: string;
@@ -93,7 +101,7 @@ export class PreExecGate {
   private readonly options: PreExecGateOptions;
   private readonly token = crypto.randomBytes(24).toString('hex');
   private readonly pending = new Map<string, (approved: boolean, by: string) => void>();
-  private readonly recentApprovals: Array<{ runId: string; command: string; expiresAtMs: number }> = [];
+  private readonly recentApprovals: Array<Approval & { expiresAtMs: number }> = [];
   private server: http.Server | null = null;
   private url = '';
   private shimsReady = false;
@@ -280,16 +288,16 @@ export class PreExecGate {
   }
 
   /**
-   * True only for the approved line itself, or for one program it starts with exactly the same
-   * arguments. A shorter or different command, such as an untargeted destroy, asks again.
+   * True only for the approved line or argv, or for one program it starts with exactly the same
+   * arguments, in the same directory and target environment. Anything else asks again.
    */
-  private isRecentlyApproved(runId: string, command: string, argv: readonly string[] | undefined): boolean {
+  private isRecentlyApproved({ runId, command, argv, context }: Approval): boolean {
     if (!runId || !command) return false;
     this.pruneRecentApprovals(Date.now());
-    const wanted = argv?.length ? JSON.stringify([path.basename(argv[0]!), ...argv.slice(1)]) : '';
     return this.recentApprovals.some(
       (entry) => entry.runId === runId
-        && (entry.command === command || commandArgvs(entry.command).some((a) => JSON.stringify(a) === wanted)),
+        && entry.context === context
+        && (argv?.length ? approvalCovers(entry, command, argv) : entry.command === command),
     );
   }
 
@@ -318,12 +326,13 @@ export class PreExecGate {
       const argv = Array.isArray(body.argv) && body.argv.every((a) => typeof a === 'string')
         ? body.argv as string[]
         : undefined;
+      const context = JSON.stringify([body.cwd, body.envHash]);
       const reasons = inspectPreExec({ command, path: filePath });
       if (reasons.length === 0) {
         reply(200, { allow: true });
         return;
       }
-      if (command && this.isRecentlyApproved(runId, command, argv)) {
+      if (command && this.isRecentlyApproved({ runId, command, argv, context })) {
         reply(200, { allow: true });
         return;
       }
@@ -341,7 +350,9 @@ export class PreExecGate {
           clearTimeout(timer);
           if (approved && runId && command) {
             this.pruneRecentApprovals(Date.now());
-            this.recentApprovals.push({ runId, command, expiresAtMs: Date.now() + APPROVAL_SUPPRESS_TTL_MS });
+            this.recentApprovals.push({
+              runId, command, argv, context, expiresAtMs: Date.now() + APPROVAL_SUPPRESS_TTL_MS,
+            });
           }
           this.options.onSettled?.(request, approved, by);
           resolve({ approved, by });

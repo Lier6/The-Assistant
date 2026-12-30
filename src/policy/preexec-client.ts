@@ -1,6 +1,28 @@
 /** Runs inside the worker: Claude Code `PreToolUse` hook (--hook), agy `PreToolUse` hook (--agy-hook), or PATH shim (--shim). */
+import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
 import { DESTRUCTIVE_SHIMS, shellScript } from './destructive-command.ts';
+
+/** Variables that choose which infrastructure, cluster, database or account a command acts on. */
+const TARGET_ENV = /^(HOME$|TF_WORKSPACE$|TF_VAR_|TF_CLI_ARGS|TF_DATA_DIR$|TG_|TERRAGRUNT_|KUBECONFIG$|HELM_|AWS_|ARM_|CLOUDSDK_|GOOGLE_|CLOUDFLARE_|DOCKER_|COMPOSE_|CONTAINER_HOST$|PG|MYSQL_|GH_(REPO|HOST|CONFIG_DIR)$|npm_config_(registry|userconfig|workspace)$)/;
+
+/** A hash, so that the values, some of them credentials, never leave this process. */
+function targetEnvHash(): string {
+  const entries = Object.entries(process.env)
+    .filter(([name]) => TARGET_ENV.test(name))
+    .sort(([a], [b]) => (a < b ? -1 : 1));
+  return crypto.createHash('sha256').update(JSON.stringify(entries)).digest('hex');
+}
+
+/** Symlinks resolved, so one directory named two ways still matches. */
+function realDir(dir: string): string {
+  try {
+    return fs.realpathSync(dir);
+  } catch {
+    return dir;
+  }
+}
 
 function ask(payload: Record<string, unknown>): Promise<{ allow: boolean; reason?: string }> {
   const url = process.env.THE_ASSISTANT_GATE_URL;
@@ -21,7 +43,13 @@ function ask(payload: Record<string, unknown>): Promise<{ allow: boolean; reason
       });
     });
     req.on('error', reject);
-    req.end(JSON.stringify({ ...payload, runId: process.env.THE_ASSISTANT_GATE_RUN ?? '' }));
+    const cwd = typeof payload.cwd === 'string' ? payload.cwd : process.cwd();
+    req.end(JSON.stringify({
+      ...payload,
+      cwd: realDir(cwd),
+      envHash: targetEnvHash(),
+      runId: process.env.THE_ASSISTANT_GATE_RUN ?? '',
+    }));
   });
 }
 
@@ -72,8 +100,10 @@ async function runAgyHook(): Promise<number> {
     const args = event.toolCall?.args && typeof event.toolCall.args === 'object' ? event.toolCall.args : {};
     const command = firstString(args.CommandLine, args.command, args.cmd);
     const filePath = firstString(args.Path, args.TargetFile, args.AbsolutePath, args.file_path, args.path);
+    const cwd = firstString(args.Cwd, args.cwd);
     const payload: Record<string, unknown> = {
       tool,
+      ...(cwd !== undefined ? { cwd } : {}),
       ...(command !== undefined ? { command } : {}),
       ...(filePath !== undefined ? { path: filePath } : {}),
     };
@@ -102,11 +132,12 @@ async function main(): Promise<number> {
   } else {
     let raw = '';
     for await (const chunk of process.stdin) raw += chunk;
-    const event = JSON.parse(raw) as { tool_name?: string; tool_input?: Record<string, unknown> };
+    const event = JSON.parse(raw) as { cwd?: unknown; tool_name?: string; tool_input?: Record<string, unknown> };
     const input = event.tool_input ?? {};
     const filePath = input.file_path ?? input.notebook_path;
     payload = {
       tool: event.tool_name,
+      ...(typeof event.cwd === 'string' ? { cwd: event.cwd } : {}),
       ...(typeof input.command === 'string' ? { command: input.command } : {}),
       ...(typeof filePath === 'string' ? { path: filePath } : {}),
     };

@@ -191,7 +191,7 @@ Mặc định **bật (`all`)** cho cả 3 CLI:
 - `agy`: hook `PreToolUse` native (tự tạo/gỡ plugin tạm) kèm shim.
 - `codex`: shim `PATH`/`SHELL` (`bash`/`sh`/`zsh`) + fast-filtered shim cho `node`/`python`/`python3`/`perl`/`ruby`.
 - Chặn cả lệnh gọi bằng đường dẫn tuyệt đối (`/bin/rm`, `/usr/bin/git push`) và xóa file qua script (`os.remove`, `shutil.rmtree`, `fs.rmSync`, `find -delete`, `shred`).
-- Gộp cảnh báo trùng trong 15 giây khi lệnh bọc đã được duyệt: chỉ cho qua đúng dòng đó, hoặc chương trình bên trong với **đúng từng tham số**. Lệnh hẹp hơn, rộng hơn hay khác tham số vẫn hỏi lại.
+- Gộp cảnh báo trùng trong 15 giây khi lệnh bọc đã được duyệt: chỉ cho qua đúng dòng đó (`bash -c` không có tham số thừa), hoặc chương trình bên trong với **đúng từng tham số**, trong **cùng thư mục** và cùng biến chọn đích (`TF_WORKSPACE`, `TF_VAR_*`, `KUBECONFIG`, `AWS_*`, `DOCKER_*`, `PG*`, `GH_REPO`…; chỉ gửi mã băm SHA-256). Còn lại hỏi lại, kể cả khi dòng đã duyệt tự `cd` hoặc đặt các biến đó ngay trong dòng.
 
 **Lệnh phá hủy hoặc phát hành ra ngoài worktree** (`src/policy/destructive-command.ts`) luôn cần duyệt:
 
@@ -200,7 +200,7 @@ Mặc định **bật (`all`)** cho cả 3 CLI:
 - Phát hành & GitHub: `npm`/`pnpm`/`yarn`/`bun publish`; `gh pr merge`, `gh repo delete`, `gh release delete`, `gh api -X DELETE`.
 - Chạy thử không hỏi: `kubectl delete|drain --dry-run=client|server`, `npm`/`pnpm`/`bun publish --dry-run`.
 
-Cổng đọc lệnh theo cú pháp shell (cờ đứng trước, `&&`, `;`, pipe, heredoc, `${VAR}`, `bash -c`, `docker exec`, `npm exec`, `find -exec`…), nên `grep "DROP TABLE" src`, `terraform plan`, `kubectl get` hay `SELECT` vẫn chạy thẳng. Với `agy`/`codex`, các chương trình này có shim `PATH` trong `SHIMMED_COMMANDS`.
+Cổng đọc lệnh theo cú pháp shell (cờ đứng trước, `&&`, `;`, pipe, heredoc, `${VAR}`, `$'…'`, `(( … ))`, `bash -c`, `docker exec`, `npm exec`, `find -exec`…), nên `grep "DROP TABLE" src`, `terraform plan`, `kubectl get` hay `SELECT` vẫn chạy thẳng. Với `agy`/`codex`, các chương trình này có shim `PATH` trong `SHIMMED_COMMANDS`.
 
 **Giới hạn còn lại** (đây là lưới an toàn chống nhầm lẫn, không phải sandbox):
 

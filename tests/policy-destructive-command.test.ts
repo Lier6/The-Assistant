@@ -102,3 +102,18 @@ test('lookups and dry runs stay auto-approved, anything that turns the dry run o
     'npm publish --dry-run --no-dry-run', 'npm publish -- --dry-run',
   ]);
 });
+
+test('workspace flags, shell -o values, arithmetic, ANSI quotes and kube flags do not hide them', () => {
+  expectAll('HITL_REQUIRED', [
+    'npm -w app exec -- terraform destroy', 'npm --workspace app x terraform destroy',
+    "bash -c -o pipefail 'terraform destroy'", "bash -ceuo pipefail 'terraform destroy'",
+    "bash -c +O extglob -- 'terraform destroy'",
+    '((1<<2))\nterraform destroy', '(( x = 1 << 2 ))\nnpm publish', 'for ((i=0;i<1<<2;i++)); do ls; done\ndropdb app',
+    '((cd a) ; (terraform destroy))', '((x = $(terraform destroy)))', "sh -c '((terraform destroy))'",
+    "$'terraform' destroy", "terraform $'\\x64estroy'", "psql -c $'DROP\\tTABLE t'", "bash -c $'ls\\nterraform destroy'",
+    '$"terraform" destroy',
+    'kubectl --certificate-authority ca.crt delete pod x', 'kubectl --client-certificate c --client-key k delete pod x',
+    'kubectl --tls-server-name h --cache-dir /tmp/c delete pod x', 'helm --kube-apiserver https://h uninstall web',
+  ]);
+  expectAll('AUTO_APPROVE', ['((1<<2))\nls', 'echo $((1<<2))', "echo $'terraform destroy'", 'npm -w app exec -- eslint .']);
+});
