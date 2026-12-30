@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 import { redactSecrets } from '../policy/redact.ts';
 
 export type AdapterErrorCode =
@@ -152,6 +153,11 @@ export interface CommandRunOptions {
   signal?: AbortSignal;
   killGraceMs?: number;
   onStdoutLine?: (line: string) => void;
+  /**
+   * For callers that read the output through `onStdoutLine`: no size limit, and the returned stdout
+   * holds only the last short lines. Images a CLI reads are echoed in its stream as huge lines.
+   */
+  streamStdout?: boolean;
 }
 
 export interface CommandRunResult {
@@ -165,6 +171,10 @@ export interface CommandRunner {
 }
 
 const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
+const MAX_STDOUT_LINE_CHARS = 64 * 1024 * 1024;
+/** `streamStdout`: longer lines are not kept, and this much is kept in all. */
+const MAX_KEPT_LINE_CHARS = 64 * 1024;
+const MAX_KEPT_STDOUT_CHARS = 1024 * 1024;
 
 const SUBPROCESS_ALLOWED_ENV_KEYS = [
   'HOME',
@@ -301,7 +311,12 @@ export class NativeCommandRunner implements CommandRunner {
       let killFallbackTimer: ReturnType<typeof setTimeout> | null = null;
       let stdoutBytes = 0;
       let stderrBytes = 0;
-      let stdoutLineBuffer = '';
+      // The unfinished last line, in pieces: joining on every chunk is slow for huge lines.
+      let linePieces: string[] = [];
+      let lineChars = 0;
+      const stdoutDecoder = new StringDecoder('utf8');
+      const keptLines: string[] = [];
+      let keptChars = 0;
       const stdoutChunks: Buffer[] = [];
       const stderrChunks: Buffer[] = [];
 
@@ -376,30 +391,48 @@ export class NativeCommandRunner implements CommandRunner {
       }, timeoutMs);
       timer.unref?.();
 
-      child.stdout?.on('data', (chunk: Buffer | string) => {
-        if (aborted) return;
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        if (stdoutBytes + buf.length > MAX_OUTPUT_BYTES) {
-          terminateChildProcess(child);
-          finishReject(new AdapterError('CLI_FAILED', `Command stdout exceeded ${MAX_OUTPUT_BYTES} bytes: ${bin}`));
-          return;
+      const emitLine = (raw: string): void => {
+        const line = raw.replace(/\r$/, '');
+        if (!line.trim()) return;
+        if (opts.streamStdout && line.length <= MAX_KEPT_LINE_CHARS) {
+          keptLines.push(line);
+          keptChars += line.length + 1;
+          while (keptChars > MAX_KEPT_STDOUT_CHARS) keptChars -= keptLines.shift()!.length + 1;
         }
-        stdoutBytes += buf.length;
-        stdoutChunks.push(buf);
-        if (opts.onStdoutLine) {
-          stdoutLineBuffer += buf.toString('utf8');
-          let nlIdx = stdoutLineBuffer.indexOf('\n');
-          while (nlIdx !== -1) {
-            const line = stdoutLineBuffer.slice(0, nlIdx).replace(/\r$/, '');
-            stdoutLineBuffer = stdoutLineBuffer.slice(nlIdx + 1);
-            if (line.trim()) {
-              try {
-                opts.onStdoutLine(line);
-              } catch {
-                // Ignore progress callback failures so subprocess execution continues safely.
-              }
-            }
-            nlIdx = stdoutLineBuffer.indexOf('\n');
+        try {
+          opts.onStdoutLine?.(line);
+        } catch {
+          // Ignore progress callback failures so subprocess execution continues safely.
+        }
+      };
+
+      child.stdout?.on('data', (chunk: Buffer | string) => {
+        if (aborted || settled) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        if (!opts.streamStdout) {
+          if (stdoutBytes + buf.length > MAX_OUTPUT_BYTES) {
+            terminateChildProcess(child);
+            finishReject(new AdapterError('CLI_FAILED', `Command stdout exceeded ${MAX_OUTPUT_BYTES} bytes: ${bin}`));
+            return;
+          }
+          stdoutBytes += buf.length;
+          stdoutChunks.push(buf);
+        }
+        if (opts.onStdoutLine || opts.streamStdout) {
+          const parts = stdoutDecoder.write(buf).split('\n');
+          for (const part of parts.slice(0, -1)) {
+            linePieces.push(part);
+            const line = linePieces.join('');
+            linePieces = [];
+            lineChars = 0;
+            emitLine(line);
+          }
+          const rest = parts.at(-1)!;
+          linePieces.push(rest);
+          lineChars += rest.length;
+          if (lineChars > MAX_STDOUT_LINE_CHARS) {
+            terminateChildProcess(child);
+            finishReject(new AdapterError('CLI_FAILED', `Command stdout line exceeded ${MAX_STDOUT_LINE_CHARS} characters: ${bin}`));
           }
         }
       });
@@ -430,17 +463,10 @@ export class NativeCommandRunner implements CommandRunner {
           finishReject(new AdapterError('CANCELLED', `Command aborted by signal: ${bin}`));
           return;
         }
-        if (opts.onStdoutLine && stdoutLineBuffer.trim()) {
-          try {
-            opts.onStdoutLine(stdoutLineBuffer.replace(/\r$/, ''));
-          } catch {
-            // Ignore trailing progress callback error.
-          }
-          stdoutLineBuffer = '';
-        }
+        if (opts.onStdoutLine || opts.streamStdout) emitLine(linePieces.join('') + stdoutDecoder.end());
         finishResolve({
           exitCode: typeof code === 'number' ? code : 1,
-          stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+          stdout: opts.streamStdout ? keptLines.join('\n') : Buffer.concat(stdoutChunks).toString('utf8'),
           stderr: Buffer.concat(stderrChunks).toString('utf8'),
         });
       });
