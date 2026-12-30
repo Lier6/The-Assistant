@@ -130,7 +130,8 @@ function reviewPrompt(round: { previous: boolean; onlyNew: boolean }): string {
     '',
     'Put the review in "reply", in Vietnamese, at most 8 bullets. Start it with "VERDICT: FAIL" if there is a blocking finding,',
     'otherwise with "VERDICT: PASS", even when there are suggestions. Blocking findings come first and start with "[Chặn]";',
-    'then at most 3 suggestions, starting with "[Góp ý]".',
+    'then at most 3 others: "[Hiếm]" for a real problem that only rare input or circumstances reach, saying when it happens,',
+    'and "[Góp ý]" for the rest.',
   ].join('\n');
 }
 

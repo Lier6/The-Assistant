@@ -76,6 +76,7 @@ test('the second review gets the last findings and only what changed since, comm
     assert.equal(fx.input('previous_review'), '');
     assert.doesNotMatch(fx.asked[0]!.prompt, /previous_review/);
     assert.match(fx.asked[0]!.prompt, /blocking only if/);
+    assert.match(fx.asked[0]!.prompt, /"\[Hiếm\]" for a real problem that only rare input/);
     assert.match(fx.git('status', '--porcelain'), /\?\? new\.txt/, 'the real index is untouched');
 
     // Committing what was already reviewed is no change; b.txt is.
