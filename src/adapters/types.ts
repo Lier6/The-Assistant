@@ -152,6 +152,11 @@ export interface CommandRunOptions {
   signal?: AbortSignal;
   killGraceMs?: number;
   onStdoutLine?: (line: string) => void;
+  /**
+   * For callers that read the output through `onStdoutLine`: past the size limit, keep only the
+   * end of stdout instead of killing the command. Images a CLI reads are echoed in its stream.
+   */
+  keepStdoutTail?: boolean;
 }
 
 export interface CommandRunResult {
@@ -165,6 +170,7 @@ export interface CommandRunner {
 }
 
 const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
+const MAX_STDOUT_LINE_CHARS = 64 * 1024 * 1024;
 
 const SUBPROCESS_ALLOWED_ENV_KEYS = [
   'HOME',
@@ -379,13 +385,16 @@ export class NativeCommandRunner implements CommandRunner {
       child.stdout?.on('data', (chunk: Buffer | string) => {
         if (aborted) return;
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        if (stdoutBytes + buf.length > MAX_OUTPUT_BYTES) {
+        if (!opts.keepStdoutTail && stdoutBytes + buf.length > MAX_OUTPUT_BYTES) {
           terminateChildProcess(child);
           finishReject(new AdapterError('CLI_FAILED', `Command stdout exceeded ${MAX_OUTPUT_BYTES} bytes: ${bin}`));
           return;
         }
         stdoutBytes += buf.length;
         stdoutChunks.push(buf);
+        while (stdoutBytes > MAX_OUTPUT_BYTES && stdoutChunks.length > 1) {
+          stdoutBytes -= stdoutChunks.shift()!.length;
+        }
         if (opts.onStdoutLine) {
           stdoutLineBuffer += buf.toString('utf8');
           let nlIdx = stdoutLineBuffer.indexOf('\n');
@@ -400,6 +409,10 @@ export class NativeCommandRunner implements CommandRunner {
               }
             }
             nlIdx = stdoutLineBuffer.indexOf('\n');
+          }
+          if (stdoutLineBuffer.length > MAX_STDOUT_LINE_CHARS) {
+            terminateChildProcess(child);
+            finishReject(new AdapterError('CLI_FAILED', `Command stdout line exceeded ${MAX_STDOUT_LINE_CHARS} characters: ${bin}`));
           }
         }
       });

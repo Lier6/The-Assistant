@@ -631,6 +631,7 @@ export class ClaudeCodeCliAdapter implements WorkerAdapter {
       env: sanitizedEnv,
       timeoutMs: task.timeoutMs ?? this.timeoutMs,
       signal: task.signal,
+      keepStdoutTail: true,
       onStdoutLine: (line) => {
         parseClaudeStreamLine(line, streamState, task.onProgress);
       },
@@ -646,6 +647,7 @@ export class ClaudeCodeCliAdapter implements WorkerAdapter {
           env: sanitizedEnv,
           timeoutMs: task.timeoutMs ?? this.timeoutMs,
           signal: task.signal,
+          keepStdoutTail: true,
           onStdoutLine: (line) => {
             parseClaudeStreamLine(line, streamState, task.onProgress);
           },
