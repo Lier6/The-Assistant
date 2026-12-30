@@ -233,7 +233,7 @@ export class CodexCliAdapter implements WorkerAdapter {
       env: gatedWorkerEnv('codex', mode, task.runId, buildSanitizedCodexEnv(this.env ?? process.env)),
       timeoutMs: task.timeoutMs ?? this.timeoutMs,
       signal: task.signal,
-      keepStdoutTail: true,
+      streamStdout: true,
       onStdoutLine: (line) => {
         parseCodexJsonlLine(line, jsonlState, task.onProgress);
       },

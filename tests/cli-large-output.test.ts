@@ -6,20 +6,17 @@ import test from 'node:test';
 import { ClaudeCodeCliAdapter } from '../src/adapters/claude-code-cli-adapter.ts';
 import { NativeCommandRunner } from '../src/adapters/types.ts';
 
-const LIMIT = 4 * 1024 * 1024;
-
-test('keepStdoutTail reads every line past the limit and returns only the end', async () => {
+test('streamStdout reads every line past the limit and returns only the short ones', async () => {
   const script = "for (let i = 0; i < 9; i++) console.log(i + 'x'.repeat(1024 * 1024)); console.log('last');";
   const seen: string[] = [];
   const res = await new NativeCommandRunner().run(process.execPath, ['-e', script], {
-    keepStdoutTail: true,
+    streamStdout: true,
     onStdoutLine: (line) => seen.push(line.slice(0, 4)),
   });
   assert.equal(res.exitCode, 0);
   assert.equal(seen.length, 10);
   assert.equal(seen.at(-1), 'last');
-  assert.ok(res.stdout.length <= LIMIT);
-  assert.match(res.stdout, /last\n$/);
+  assert.equal(res.stdout, 'last');
 
   // Callers that parse the whole output still get an error, never a silent cut.
   await assert.rejects(
@@ -55,4 +52,30 @@ say({ type: 'result', is_error: false, result: 'Read all ten images.', usage: { 
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('a failed Claude run shows its error, not image data', { skip: process.platform === 'win32' }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-image-error-'));
+  try {
+    const bin = path.join(dir, 'claude');
+    fs.writeFileSync(bin, `#!${process.execPath}
+console.log(JSON.stringify({ type: 'user', image: 'A'.repeat(5 * 1024 * 1024) }));
+console.log('Something broke');
+process.exitCode = 1;
+`, { mode: 0o755 });
+    await assert.rejects(
+      new ClaudeCodeCliAdapter({ enabled: true, bin }).execute({ runId: 'run-err', prompt: 'x', cwd: dir, mode: 'plan' }),
+      (err: Error) => /Something broke/.test(err.message) && !err.message.includes('AAAA'),
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('characters split between two output chunks stay intact', async () => {
+  const script = `const b = Buffer.from('kỹ năng'); process.stdout.write(b.subarray(0, 2));
+setTimeout(() => process.stdout.write(b.subarray(2)), 100);`;
+  const seen: string[] = [];
+  await new NativeCommandRunner().run(process.execPath, ['-e', script], { onStdoutLine: (line) => seen.push(line) });
+  assert.deepEqual(seen, ['kỹ năng']);
 });
