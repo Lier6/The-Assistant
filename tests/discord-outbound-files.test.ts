@@ -390,3 +390,33 @@ test('sendMarkdownToChannel bundles multiple print files into one zip while keep
   const single = await send(`Chỉ 1 file:\n${stl1}`);
   assert.deepEqual(single.map((m) => m.files.map((f) => f.filename)), [[], ['bracket_left.stl']]);
 }));
+
+test('a zip rejected as too large is resent as the original files', () => withTmp(async ({ root, put }) => {
+  const left = put(root, 'bracket_left.stl', binaryStl(2));
+  const right = put(root, 'bracket_right.stl', binaryStl(2));
+
+  const reply = async (reject: readonly string[]) => {
+    const sent: Array<{ text: string; files: string[] }> = [];
+    const queue = Object.assign(Object.create(SingleFlightTaskQueue.prototype), {
+      onLog: () => {},
+      notifier: {
+        async sendMessageToChannel(channelId: string, payload: unknown, files?: readonly OutboundDiscordAttachment[]) {
+          const names = (files ?? []).map((f) => f.filename);
+          if (names.some((n) => reject.includes(n))) throw new Error('Discord API send message failed (HTTP 413): too large');
+          sent.push({ text: String(payload), files: names });
+          return { channelId, messageId: 'm' };
+        },
+      },
+    }) as { sendMarkdownToChannel(channelId: string, text: string, workdir: string): Promise<void> };
+    await queue.sendMarkdownToChannel('ch', `Xong:\n${left}\n${right}`, root);
+    return sent.filter((m) => m.files.length > 0 || m.text.startsWith('⚠️'));
+  };
+
+  const resent = await reply(['bracket.zip']);
+  assert.deepEqual(resent.map((m) => m.files), [['bracket_left.stl', 'bracket_right.stl']]);
+
+  const partial = await reply(['bracket.zip', 'bracket_right.stl']);
+  assert.deepEqual(partial.map((m) => m.files), [['bracket_left.stl'], []]);
+  assert.match(partial[1]!.text, /bracket_right\.stl.*vượt giới hạn/);
+  assert.doesNotMatch(partial[1]!.text, /bracket\.zip|bracket_left/);
+}));

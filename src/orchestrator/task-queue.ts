@@ -2389,6 +2389,9 @@ export class SingleFlightTaskQueue {
           problems.push(`\`${file.filename}\` (Discord từ chối hoặc lỗi mạng)`);
         } else if (this.driveRemote) {
           tooLarge.push(file);
+        } else if (file.bundledFiles) {
+          // The originals carry no bundledFiles, so this cannot recurse again.
+          for (const originals of batchOutboundFiles(file.bundledFiles)) await upload(originals);
         } else {
           problems.push(`\`${file.filename}\` (${formatSizeMiB(file.size)}, vượt giới hạn của server Discord này)`);
         }

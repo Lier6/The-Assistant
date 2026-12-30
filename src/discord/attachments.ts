@@ -260,6 +260,8 @@ export interface OutboundFileRef {
   data?: Uint8Array;
   /** Original filenames packed into a bundled archive, used for Discord captions. */
   bundledNames?: readonly string[];
+  /** Original files of a bundled archive, sent one by one if Discord rejects the archive as too large. */
+  bundledFiles?: readonly OutboundFileRef[];
 }
 
 export interface ZipArchiveEntry {
@@ -1949,6 +1951,7 @@ export function bundleOutboundPrintFiles(
     size: zipData.length,
     data: zipData,
     bundledNames,
+    bundledFiles: printIndices.map((idx) => files[idx]!),
   };
 
   const firstPrintIdx = printIndices[0]!;
