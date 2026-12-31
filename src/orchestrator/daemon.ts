@@ -413,6 +413,7 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
       ? {
           maxConcurrentTasks: features.maxConcurrentTasks,
           turboRequiresWorktree: features.turboRequiresWorktree,
+          memoryTidyNotes: features.memoryTidyNotes,
           quotaResumeMaxWaitMs: features.quotaResumeMaxHours * 3_600_000,
           ...(features.driveRemote ? { driveRemote: features.driveRemote } : {}),
         }

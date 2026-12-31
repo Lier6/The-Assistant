@@ -89,6 +89,8 @@ export interface WorkerHandoff {
   lessonProposals?: WorkerLessonCandidate[];
   habitProposals?: string[];
   memoryProposals?: string[];
+  /** Opening words of the project notes that helped with the task. */
+  usedNotes?: string[];
   targetBranch?: string;
   verifyStatus: 'PASS' | 'FAIL' | 'SKIPPED' | 'UNKNOWN';
   verifySummary?: string;
@@ -604,6 +606,7 @@ export function normalizeHandoffObject(obj: unknown, defaultSource: string): Wor
   const lessons = asLessons(rec.lessons, rec.lessonProposals);
   const habitProposals = asHabitProposals(rec.habitProposals);
   const memoryProposals = asMemoryProposals(rec.memoryProposals, rec.memoryUpdates, rec.personalNotes);
+  const usedNotes = asProposalStrings([rec.usedNotes]);
   const reply = typeof rec.reply === 'string' && rec.reply.trim() ? rec.reply.trim() : undefined;
 
   return {
@@ -620,6 +623,7 @@ export function normalizeHandoffObject(obj: unknown, defaultSource: string): Wor
     ...(lessons.length > 0 ? { lessons } : {}),
     ...(habitProposals.length > 0 ? { habitProposals } : {}),
     ...(memoryProposals.length > 0 ? { memoryProposals } : {}),
+    ...(usedNotes.length > 0 ? { usedNotes } : {}),
     ...(typeof rec.targetBranch === 'string' && rec.targetBranch.trim()
       ? { targetBranch: rec.targetBranch.trim() }
       : {}),

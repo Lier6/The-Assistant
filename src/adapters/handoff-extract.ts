@@ -104,6 +104,7 @@ const HANDOFF_TOP_KEYS = new Set([
   'memoryProposals',
   'memoryUpdates',
   'personalNotes',
+  'usedNotes',
   'targetBranch',
   'verifyStatus',
   'verifySummary',

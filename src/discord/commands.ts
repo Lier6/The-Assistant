@@ -739,6 +739,8 @@ export const SLASH_COMMAND_DEFINITIONS: readonly DiscordSlashCommandDefinition[]
               { name: 'promote — Mark Core lesson promoted to skill', name_localizations: { vi: 'promote — Đánh dấu đã lên skill' }, value: 'promote' },
               { name: 'sync — Rebuild Core FTS5 index', name_localizations: { vi: 'sync — Đồng bộ lại chỉ mục FTS5 Core' }, value: 'sync' },
               { name: 'undo — Revert the last scheduled lesson cleanup', name_localizations: { vi: 'undo — Hoàn tác lần dọn bài học Core gần nhất' }, value: 'undo' },
+              { name: 'tidy — Merge and retire this project\'s notes now', name_localizations: { vi: 'tidy — Gộp & cất bớt ghi chú của project này' }, value: 'tidy' },
+              { name: 'untidy — Revert the last tidy of this project', name_localizations: { vi: 'untidy — Hoàn tác lần gộp ghi chú gần nhất' }, value: 'untidy' },
             ],
           },
           {

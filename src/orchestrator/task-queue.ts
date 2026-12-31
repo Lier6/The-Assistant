@@ -94,7 +94,13 @@ import {
   patchUserProfileEntry,
   removePersonalMemoryEntry,
   resolveProjectMemoryPath,
+  applyTidy,
+  buildTidyPrompt,
+  countHelpfulNotes,
+  countNewNotes,
+  recordNoteUse,
   selectProjectNotes,
+  undoTidy,
   removeUserProfileEntry,
   validateUserProfileText,
   type AiSkillImpactReview,
@@ -289,6 +295,8 @@ export interface SingleFlightTaskQueueOptions {
   maxConcurrentTasks?: number;
   /** Longest wait for a quota reset before a task fails instead of resuming by itself (0 = off, default). */
   quotaResumeMaxWaitMs?: number;
+  /** New project notes that trigger a tidy (0 = off, default). */
+  memoryTidyNotes?: number;
   /** rclone `remote:folder` for files too large for Discord (off by default). */
   driveRemote?: string;
   rcloneRunner?: RcloneRunner;
@@ -375,6 +383,9 @@ export function pickRadarSession(payload: unknown, driver: RadarSessionDriver, c
   return id;
 }
 
+/** Housekeeping task that merges and retires a project's notes. */
+const TIDY_SOURCE = 'memory:tidy';
+
 const RADAR_RESEARCH_TASK_SOURCES = new Set(['hot-repo-radar', 'hot_repo_compare', 'hot_repo_chat']);
 
 function deriveTaskTitle(rawText: string, maxLen = 80): string {
@@ -443,6 +454,7 @@ export class SingleFlightTaskQueue {
   // Kept strictly in memory — never persist Discord interaction tokens in SQLite.
   private readonly pendingFollowups = new Map<string, PendingFollowupTarget>();
   private readonly taskAttachmentDirs = new Map<string, string>();
+  private readonly memoryTidyNotes: number;
   /** Project notes each thread's CLI session already has. Lost on restart, which only resends them once. */
   private readonly sessionNotes = new Map<string, Set<string>>();
   private readonly backgroundLearningTasks = new Set<Promise<void>>();
@@ -481,6 +493,7 @@ export class SingleFlightTaskQueue {
     this.onLog = options.onLog ?? (() => {});
     const slots = options.maxConcurrentTasks ?? 1;
     this.turboRequiresWorktree = options.turboRequiresWorktree ?? false;
+    this.memoryTidyNotes = Math.max(0, options.memoryTidyNotes ?? 0);
     this.quotaResumeMaxWaitMs = Math.max(0, options.quotaResumeMaxWaitMs ?? 0);
     this.repoFollowup = options.repoFollowup;
     this.onWorktreeResult = options.onWorktreeResult;
@@ -2278,6 +2291,48 @@ export class SingleFlightTaskQueue {
 
   private projectMemoryPath(project: Pick<ProjectRecord, 'id'>): string {
     return resolveProjectMemoryPath(project.id, this.contextOptions?.personalMemoryPath);
+  }
+
+  /** Counts new notes and, once there are enough, has a worker tidy them. */
+  private noteAdded(project: ProjectRecord, added: number): void {
+    try {
+      if (countNewNotes(this.projectMemoryPath(project), added, this.memoryTidyNotes)) this.enqueueTidy(project, 'auto');
+    } catch (err) {
+      const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+      this.onLog('warn', 'project_memory_tidy_skipped', `Tidy of ${project.name} not queued: ${safeMsg}`);
+    }
+  }
+
+  private enqueueTidy(project: ProjectRecord, requestedBy: string): TaskQueueRecord | null {
+    const prompt = buildTidyPrompt(this.projectMemoryPath(project));
+    if (!prompt) return null;
+    return this.enqueueFromCommand({
+      prompt,
+      workdir: project.workdir,
+      mode: 'plan',
+      isolation: 'none',
+      requestedTier: 'medium',
+      splitStrategy: 'single',
+      source: TIDY_SOURCE,
+      requestedBy,
+      channelId: project.discordChannelId,
+    });
+  }
+
+  private async finishTidy(task: TaskQueueRecord, project: ProjectRecord | null, reply: string): Promise<void> {
+    if (!project) return;
+    const res = applyTidy(this.projectMemoryPath(project), task.prompt, reply);
+    this.onLog(
+      'info',
+      'project_memory_tidied',
+      `Tidied memory of ${project.name}: merged=${res.merged}, retired=${res.retired}${res.rejected ? `, dropped: ${redactSecrets(res.rejected)}` : ''} (task ${task.id}).`,
+    );
+    const changed = res.merged + res.retired > 0;
+    // A scheduled tidy that changed nothing is not worth a message.
+    if (!changed && task.requestedBy === 'auto') return;
+    await this.sendMarkdownToChannel(task.channelId, changed
+      ? `🧹 Đã dọn ghi chú của **${project.name}**: gộp ${res.merged} mục, cất ${res.retired} mục. Hoàn tác: \`/memory maintain action:untidy\`.`
+      : `🧹 Ghi chú của **${project.name}** giữ nguyên${res.rejected ? ': bản gộp làm khó tìm lại ghi chú đã từng giúp task nên bị huỷ' : ', không có gì cần gộp'}.`);
   }
 
   /** Lessons are saved in the core's own store, which the handoff for the task folder never reads. */
@@ -4229,7 +4284,7 @@ export class SingleFlightTaskQueue {
             return {
               split: true,
               content: redactSecrets([
-                `**Memory của ${project.name}** (${own.charCount}/${own.maxChars} chars)`,
+                `**Memory của ${project.name}** (${own.charCount}/${own.maxChars} chars • ${countHelpfulNotes(projectPath!)} mục đã giúp task)`,
                 ...own.entries.map((e) => `- ${e}`),
                 `**MEMORY.md dùng chung** (${snapshot?.charCount ?? 0}/${MAX_PERSONAL_MEMORY_CHARS} chars)`,
                 shared,
@@ -4505,6 +4560,23 @@ export class SingleFlightTaskQueue {
               : `✅ Rebuilt Core FTS5 index (\`${res.indexedCount ?? 0}\` indexed, \`${res.skippedFiles?.length ?? 0}\` skipped).`,
           };
         }
+        if (action === 'tidy' || action === 'untidy') {
+          const { project: target } = await this.resolveProjectForChannelAsync(event.channelId);
+          if (!target) return { content: `Hãy chạy \`/memory maintain action:${action}\` trong kênh hoặc thread đã gắn project.`, ephemeral: true };
+          if (action === 'tidy') {
+            const task = this.enqueueTidy(target, event.userId);
+            return {
+              content: task
+                ? `🧹 Đang dọn ghi chú của **${target.name}** (task \`${task.id}\`).`
+                : `**${target.name}** có quá ít ghi chú, chưa cần dọn.`,
+              ephemeral: true,
+            };
+          }
+          const restored = undoTidy(this.projectMemoryPath(target));
+          if (restored === null) return { content: `Chưa có lần dọn ghi chú nào của **${target.name}** để hoàn tác.`, ephemeral: true };
+          this.onLog('info', 'project_memory_untidied', `Restored ${restored} note(s) of ${target.name} by ${event.userId}.`);
+          return { content: `↩️ Đã đưa về **${restored}** ghi chú của **${target.name}**; ghi chú thêm sau đó vẫn giữ.` };
+        }
         if (action === 'undo') {
           if (!this.coreAdapter) {
             return { content: 'Core adapter is not configured on this runner.', ephemeral: true };
@@ -4523,7 +4595,7 @@ export class SingleFlightTaskQueue {
           };
         }
         return {
-          content: `Invalid /memory action "${action}". Allowed: view, add, patch, remove, compact, audit, archive, supersede, promote, sync, undo.`,
+          content: `Invalid /memory action "${action}". Allowed: view, add, patch, remove, compact, audit, archive, supersede, promote, sync, undo, tidy, untidy.`,
           ephemeral: true,
         };
       } catch (err) {
@@ -5195,7 +5267,8 @@ export class SingleFlightTaskQueue {
       const radarChatConvId = radarChatProp && radarChatDir
         ? pickRadarSession(radarChatProp.payload, convDriverKey, radarChatDir.workdir)
         : null;
-      const isMetaTask = task.source === 'discord:compact' || task.source === 'discord:learn';
+      const isMetaTask = task.source === 'discord:compact' || task.source === 'discord:learn'
+        || task.source === TIDY_SOURCE;
       const isParallelIsolated = task.source === 'discord:fanout' || task.source === 'discord:subtask';
       const effectiveConversationId = isMetaTask || isParallelIsolated
         ? undefined
@@ -5250,7 +5323,9 @@ export class SingleFlightTaskQueue {
       const sessionNotesKey = `${task.threadId ?? task.id}:${convDriverKey}`;
       const seenNotes = new Set(effectiveConversationId ? this.sessionNotes.get(sessionNotesKey) : []);
       let contextBlock: string | undefined;
-      if (!effectiveConversationId) {
+      if (task.source === TIDY_SOURCE) {
+        // Works from the notes in its prompt alone.
+      } else if (!effectiveConversationId) {
         contextBlock = await this.buildAssistantContext({ task, project: noteProject, tier: effectiveTier, seenNotes });
       } else if (noteProject) {
         // The session has the rest already; it may lack notes other threads saved or this message is about.
@@ -5259,7 +5334,9 @@ export class SingleFlightTaskQueue {
       }
 
       const targetChannelId = task.threadId ?? task.channelId;
-      let canPostDirectProgressCard = Boolean(targetChannelId && this.notifier?.sendMessageToChannel);
+      let canPostDirectProgressCard = Boolean(
+        targetChannelId && this.notifier?.sendMessageToChannel && task.source !== TIDY_SOURCE,
+      );
       if (canPostDirectProgressCard && !task.threadId && targetChannelId && this.notifier?.getChannelInfo) {
         try {
           const chInfo = await this.notifier.getChannelInfo(targetChannelId);
@@ -5747,6 +5824,11 @@ export class SingleFlightTaskQueue {
           this.store.updateTaskStatus(task.id, 'completed', { resultSummary: summary });
           this.store.updateKanbanTaskStatusByQueueId(task.id, 'done');
 
+          if (task.source === TIDY_SOURCE) {
+            await this.finishTidy(task, noteProject, outcome.reply ?? '');
+            return;
+          }
+
           if (task.source === 'discord:compact' && task.threadId) {
             const compactedText = (outcome.reply ?? outcome.summary ?? '').trim();
             if (compactedText) {
@@ -5867,6 +5949,15 @@ export class SingleFlightTaskQueue {
           }
           // Kept only now: a run that failed may never have reached the session.
           if (task.threadId && !isMetaTask && !isParallelIsolated) this.sessionNotes.set(sessionNotesKey, seenNotes);
+          if (noteProject && !isMetaTask && outcome.usedNotes) {
+            try {
+              const n = recordNoteUse(this.projectMemoryPath(noteProject), task.prompt, outcome.usedNotes);
+              if (n > 0) this.onLog('info', 'project_memory_used', `${n} note(s) of ${noteProject.name} helped task ${task.id}.`);
+            } catch (err) {
+              const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+              this.onLog('warn', 'project_memory_use_skipped', `Note use of ${task.id} not recorded: ${safeMsg}`);
+            }
+          }
           if (outcome.memoryProposals && outcome.memoryProposals.length > 0) {
             if (RADAR_RESEARCH_TASK_SOURCES.has(task.source)) {
               this.onLog(
@@ -5875,7 +5966,8 @@ export class SingleFlightTaskQueue {
                 `Skipped ${outcome.memoryProposals.length} memoryProposal(s) from Radar/research task ${task.id} (source=${task.source}); research insights belong in lessonProposals.`,
               );
             } else {
-              const memoryProject = resolveTaskProject(this.store, task);
+              const memoryProject = noteProject;
+              let addedNotes = 0;
               for (const proposal of outcome.memoryProposals) {
                 const { text: candidate, global } = splitGlobalNote(proposal);
                 const memPath = this.contextOptions?.personalMemoryPath;
@@ -5884,6 +5976,7 @@ export class SingleFlightTaskQueue {
                     const saved = addProjectMemoryEntry(candidate, this.projectMemoryPath(memoryProject));
                     seenNotes.add(saved.entry);
                     if (saved.added) {
+                      addedNotes += 1;
                       this.onLog(
                         'info',
                         'project_memory_recorded',
@@ -5945,6 +6038,7 @@ export class SingleFlightTaskQueue {
                   );
                 }
               }
+              if (memoryProject && addedNotes > 0) this.noteAdded(memoryProject, addedNotes);
             }
           }
           try {
@@ -6955,6 +7049,7 @@ export class SingleFlightTaskQueue {
               ? addProjectMemoryEntry(text, this.projectMemoryPath(memoryProject))
               : addPersonalMemoryEntry(text, this.contextOptions?.personalMemoryPath);
             if (added.added) savedMem += 1;
+            if (added.added && memoryProject && !global) this.noteAdded(memoryProject, 1);
           } catch (err) {
             notes.push(`MEMORY.md lỗi: ${redactSecrets(err instanceof Error ? err.message : String(err))}`);
           }

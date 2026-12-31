@@ -73,6 +73,7 @@ export type StepOutcome =
       verifyFailed?: boolean;
       habitProposals?: string[];
       memoryProposals?: string[];
+      usedNotes?: string[];
       proposedLessons?: CoreLearningRecordInput[];
       learning?: {
         newlySavedCount: number;
@@ -376,6 +377,7 @@ export class TheAssistantOrchestrator {
         ...(handoff.memoryProposals && handoff.memoryProposals.length > 0
           ? { memoryProposals: handoff.memoryProposals }
           : {}),
+        ...(handoff.usedNotes ? { usedNotes: handoff.usedNotes } : {}),
         ...(input.deferLessonPersistence && handoffLessons.length > 0
           ? { proposedLessons: handoffLessons }
           : {}),

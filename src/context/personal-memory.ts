@@ -6,7 +6,7 @@ import { containsSecretMaterial, redactSecrets } from '../policy/redact.ts';
 
 export const MAX_PERSONAL_MEMORY_CHARS = 6000;
 const MAX_ENTRY_CHARS = 320;
-const PROJECT_ARCHIVE_FILE = 'MEMORY.archive.md';
+export const PROJECT_ARCHIVE_FILE = 'MEMORY.archive.md';
 export const MEMORY_NEAR_CAP_RATIO = 0.8;
 
 const PERSONAL_MEMORY_HEADER = '# MEMORY';
@@ -139,9 +139,9 @@ function expandHome(raw: string, homeDir: string): string {
   return trimmed;
 }
 
-const SAVED_DATE_RE = / \(\d{4}-\d{2}-\d{2}\)$/;
+export const SAVED_DATE_RE = / \(\d{4}-\d{2}-\d{2}\)$/;
 
-function normalizeForSimilarity(entry: string): string {
+export function normalizeForSimilarity(entry: string): string {
   return entry
     .replace(SAVED_DATE_RE, '')
     .normalize('NFC')
@@ -162,7 +162,7 @@ function clipPreview(text: string, max = 90): string {
   return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
 }
 
-function formatMemoryDocument(entries: readonly string[]): string {
+export function formatMemoryDocument(entries: readonly string[]): string {
   if (entries.length === 0) {
     return `${PERSONAL_MEMORY_HEADER}\n`;
   }
@@ -181,7 +181,7 @@ function parseMemoryEntries(raw: string): string[] {
   return entries;
 }
 
-function writeFileAtomic(filePath: string, content: string): void {
+export function writeFileAtomic(filePath: string, content: string): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   try {
@@ -494,87 +494,6 @@ export function addProjectMemoryEntry(
 export function splitGlobalNote(raw: string): { text: string; global: boolean } {
   const text = raw.replace(/^\s*(\[rule\]\s*)?\[global\]\s*/i, '$1');
   return { text, global: text !== raw };
-}
-
-/** Up to this size a project's notes are sent whole; above it only the ones that fit the request. */
-export const PROJECT_NOTES_PROMPT_CHARS = 2500;
-const ALWAYS_SENT_NEWEST_NOTES = 5;
-/** Room kept for rules, which rarely share a word with the request they apply to. */
-const RULES_PROMPT_CHARS = 1200;
-const FOLLOW_UP_PROMPT_CHARS = 1000;
-const RULE_RE = /^\[rule\]|^không được |không bao giờ|tuyệt đối|cấm |\b(?:never|must not|do not)\b/i;
-
-function noteWords(text: string): Set<string> {
-  const plain = text.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/g, 'd');
-  const words = plain.match(/[a-z0-9]+/g) ?? [];
-  // Pairs matter in Vietnamese: "bộ" and "nhớ" are common, "bộ nhớ" is a topic.
-  const pairs = words.slice(1).map((word, i) => `${words[i]} ${word}`);
-  return new Set([...words.filter((w) => w.length > 1), ...pairs]);
-}
-
-/**
- * Picks the project notes worth sending for this request, archived ones included: rules, the newest
- * few, then those sharing the rarest words with it. When some are left out, says where to read them.
- *
- * `seen` holds the notes the CLI session already has and gains the ones returned. Once it is not
- * empty, only unseen notes are picked, and only rules or clear matches when there are many.
- */
-export function selectProjectNotes(
-  projectMemoryPath: string,
-  prompt: string,
-  seen: Set<string> = new Set(),
-): string | null {
-  const archivePath = path.join(path.dirname(projectMemoryPath), PROJECT_ARCHIVE_FILE);
-  const current = loadPersonalMemory(projectMemoryPath)?.entries ?? [];
-  const archived = loadPersonalMemory(archivePath)?.entries ?? [];
-  const notes = [...new Set([...archived, ...current])];
-  const followUp = seen.size > 0;
-  const unseen = notes.filter((e) => !seen.has(e));
-  if (unseen.length === 0) return null;
-  const size = (list: readonly string[]) => list.reduce((n, e) => n + e.length + 3, 0);
-  if (size(notes) <= PROJECT_NOTES_PROMPT_CHARS) {
-    for (const note of unseen) seen.add(note);
-    return unseen.map((e) => `- ${e}`).join('\n');
-  }
-
-  const rules = new Set<string>();
-  // Newest first, so the cap drops the oldest rules; those still compete as ordinary notes.
-  for (const note of notes.filter((e) => RULE_RE.test(e)).reverse()) {
-    if (size([...rules, note]) <= RULES_PROMPT_CHARS) rules.add(note);
-  }
-
-  const words = notes.map(noteWords);
-  const weights = [...noteWords(prompt)].map((word) => {
-    const seen = words.filter((w) => w.has(word)).length;
-    return { word, weight: seen > 0 ? Math.log(notes.length / seen) : 0 };
-  });
-  const ranked = notes
-    .map((note, index) => ({
-      note,
-      index,
-      score: weights.reduce((sum, { word, weight }) => sum + (words[index]!.has(word) ? weight : 0), 0),
-      first: rules.has(note) ? 2 : Number(!followUp && index >= notes.length - ALWAYS_SENT_NEWEST_NOTES),
-    }))
-    // In a running session a match must be worth at least one word found in no other note.
-    .filter((n) => !seen.has(n.note) && (n.first > 0 || (followUp ? n.score >= Math.log(notes.length) : n.score > 0)))
-    .sort((a, b) => b.first - a.first || b.score - a.score || b.index - a.index);
-  if (ranked.length === 0) return null;
-  const budget = followUp ? FOLLOW_UP_PROMPT_CHARS : PROJECT_NOTES_PROMPT_CHARS;
-  const picked: typeof ranked = [];
-  let used = 0;
-  for (const item of ranked) {
-    const cost = item.note.length + 3;
-    if (used + cost > budget) continue;
-    picked.push(item);
-    used += cost;
-  }
-  picked.sort((a, b) => a.index - b.index);
-  for (const { note } of picked) seen.add(note);
-  const files = [projectMemoryPath, ...(archived.length > 0 ? [archivePath] : [])].join(' and ');
-  return [
-    `Showing ${picked.length}${followUp ? ' more' : ''} of ${notes.length} notes. If past decisions may matter here, read the rest (never edit): ${files}`,
-    ...picked.map((n) => `- ${n.note}`),
-  ].join('\n');
 }
 
 export function patchPersonalMemoryEntry(

@@ -24,6 +24,7 @@ Node.js 24+ · 0 npm dependencies · Chỉ kết nối ra ngoài tới Discord �
 - **Skill theo project:** task chỉ nạp skill chung và skill của đúng project đó, prompt gọn hơn ([chi tiết](#skill-chung-và-skill-theo-project)).
 - **Nhẹ và riêng tư:** Node.js 24 với **0 gói npm**, chỉ kết nối *ra ngoài* tới Discord (không mở port, trừ khi bạn tự bật webhook GitHub), dùng tài khoản `agy` / `claude` / `codex` của bạn, kèm rule Discord gọn cho điện thoại ở `config/SOUL.example.md` (mỗi lệnh một tin nhắn, có dòng `----------bước 1----------` phía trên, 1 dòng Context & Quota Guard).
 - **Memory theo project:** ghi chú rút ra từ task được lưu vào `projects/<project-id>/MEMORY.md` cạnh `MEMORY.md` dùng chung (mỗi file tối đa 6000 ký tự), nên không mất khi worktree bị dọn. Mỗi mục có ngày lưu để biết mục nào mới hơn; sở thích áp dụng cho mọi project vẫn vào file chung. Khi đầy, mục cũ nhất chuyển sang `MEMORY.archive.md`. Mỗi phiên mới nhận lại ghi chú của project và các bài học đã lưu trong core; khi ghi chú dài quá 2500 ký tự, bot chỉ gửi quy tắc, các mục mới nhất và mục liên quan (kể cả trong file lưu trữ), kèm đường dẫn để CLI tự đọc phần còn lại. Mục bắt đầu bằng `[rule]` là quy tắc: luôn được gửi (tối đa 1200 ký tự, ưu tiên mục mới) dù yêu cầu không nhắc tới. Khi chat tiếp trong một thread, phiên đang chạy nhận thêm những ghi chú nó chưa thấy: mục thread khác vừa lưu, hoặc mục khớp với tin nhắn mới.
+- **Memory tự tối ưu:** CLI báo ghi chú nào đã giúp task; bot nhớ yêu cầu đó cùng ghi chú (`MEMORY.usage.json`) nên lần sau hỏi bằng từ khác vẫn tìm ra. Cứ 15 ghi chú mới, một task dọn sẽ gộp các mục trùng hoặc cập nhật nhau và cất mục hết đúng. Bot bỏ thay đổi nào thêm số lạ, đụng tới quy tắc, cất mục đã từng giúp task, hoặc làm khó tìm lại ghi chú cho các yêu cầu cũ. Bản gốc luôn còn trong `MEMORY.retired.md`; dọn ngay bằng `/memory maintain action:tidy`, hoàn tác bằng `action:untidy`.
 
 ---
 
@@ -156,6 +157,7 @@ Trong kênh hoặc thread đã gắn project, bạn có thể nhắn tiếng Vi�
 | Gửi file quá lớn qua Google Drive | tắt | `THE_ASSISTANT_DRIVE_REMOTE=gdrive:Thư-mục` (cần `rclone` đã đăng nhập; link chỉ tài khoản của bạn mở được) |
 | CLI tự khai báo | tắt | `THE_ASSISTANT_CLI_ADAPTERS=<file JSON>` |
 | Dọn memory định kỳ | tắt | `THE_ASSISTANT_MEMORY_MAINTENANCE_HOURS` (cần triển khai core trước); hoàn tác bằng `/memory maintain action:undo` |
+| Tự gộp ghi chú của project | **bật**, sau mỗi 15 ghi chú mới | `THE_ASSISTANT_MEMORY_TIDY_NOTES=0..500` (`0` = tắt); hoàn tác bằng `/memory maintain action:untidy` |
 
 **Các hành vi chính cần nắm:**
 
