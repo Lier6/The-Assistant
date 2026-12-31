@@ -179,7 +179,7 @@ sudo -u the-assistant -H env AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true agy
 sudo systemctl restart the-assistant
 ```
 
-**Mode and errors:** `THE_ASSISTANT_DEFAULT_MODE=plan|accept-edits|turbo` sets the mode for newly bound projects (default `plan`). A rejected bot token or missing intent stops the service with exit code `78` instead of restarting; check `journalctl -u the-assistant`.
+**Mode and errors:** `THE_ASSISTANT_DEFAULT_MODE=plan|accept-edits|turbo` sets the mode for newly bound projects (default `plan`). A rejected bot token or missing intent stops the service with exit code `78`, and an invalid env value with exit code `2`, instead of restarting; check `journalctl -u the-assistant`.
 
 **Use Claude:** install `claude` outside `/home`, set `CLAUDE_CLI_ENABLED=true` and `CLAUDE_CONFIG_DIR=/var/lib/the-assistant/.claude` in `/etc/the-assistant/the-assistant.env`, set `"disabled": false` on the `claude-*` groups in `/opt/the-core/config/routing.local.json`, sign in as below, then restart.
 

@@ -1005,7 +1005,8 @@ function cmdCooldown(args: string[]): number {
 
 function cmdRecall(args: string[]): number {
   const asJson = args.includes('--json');
-  const dbPath = getFlagValue(args, '--db') ?? process.env.THE_ASSISTANT_DB_PATH ?? DEFAULT_DB_PATH;
+  const dbPath = getFlagValue(args, '--db')
+    ?? (process.env.THE_ASSISTANT_DB_PATH?.trim() || './data/the-assistant.sqlite');
   const query = getFlagValue(args, '--query') ?? '';
   const projectId = getFlagValue(args, '--project');
   const limitRaw = getFlagValue(args, '--limit');

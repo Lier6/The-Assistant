@@ -55,7 +55,7 @@ sudo bash ~/apps/the-assistant/deploy/install-linux.sh
 
 **Kiểm tra trước khi deploy:**
 
-- [ ] **Message Content Intent** đã bật, `setup` tự làm việc này (token sai hoặc thiếu intent thì service dừng với mã `78`).
+- [ ] **Message Content Intent** đã bật, `setup` tự làm việc này (token sai hoặc thiếu intent thì service dừng với mã `78`, biến env sai thì mã `2`).
 - [ ] Đã đăng nhập AI CLI bạn bật cho user service `the-assistant` (xem [SETUP](./docs/SETUP.vi.md)).
 - [ ] Project mới bắt đầu ở `plan` chỉ đọc; muốn AI sửa file thì `/project config` đổi sang `turbo` (ở `plan`, `/run workflow:goal` cũng chỉ lập kế hoạch).
 - [ ] Thay đổi ở `turbo` nằm trên nhánh worktree và cần merge; file chưa commit ở checkout chính không có trong worktree.

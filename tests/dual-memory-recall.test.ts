@@ -150,3 +150,26 @@ test('normalizeHandoffObject separates personal memoryProposals from scoped code
   assert.deepEqual(handoff.memoryProposals, ['User deploys Linux services on Sunday evenings.']);
   assert.equal(handoff.lessons?.[0]?.scope, 'project:demo-app');
 });
+
+test('recall CLI falls back to the default db path without --db or env', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'recall-default-'));
+  try {
+    const env = { ...process.env };
+    delete env.THE_ASSISTANT_DB_PATH;
+    const cliPath = path.resolve(import.meta.dirname, '..', 'bin', 'the-assistant.ts');
+    const out = execFileSync(process.execPath, [cliPath, 'recall', '--query', 'x', '--json'], {
+      cwd: tmp,
+      env,
+      encoding: 'utf8',
+    });
+    assert.equal((JSON.parse(out) as { ok: boolean }).ok, true);
+    assert.equal(fs.existsSync(path.join(tmp, 'data', 'the-assistant.sqlite')), true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('systemd unit does not restart on config exit codes', () => {
+  const unit = fs.readFileSync(path.resolve(import.meta.dirname, '..', 'deploy', 'systemd', 'the-assistant.service'), 'utf8');
+  assert.match(unit, /^RestartPreventExitStatus=2 78\r?$/m);
+});

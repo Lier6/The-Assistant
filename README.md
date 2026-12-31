@@ -55,7 +55,7 @@ sudo bash ~/apps/the-assistant/deploy/install-linux.sh
 
 **Before you deploy:**
 
-- [ ] **Message Content Intent** is enabled, which `setup` does for you (a bad token or missing intent stops the service with exit `78`).
+- [ ] **Message Content Intent** is enabled, which `setup` does for you (a bad token or missing intent stops the service with exit `78`, an invalid env value with exit `2`).
 - [ ] The AI CLI you enabled is signed in for the `the-assistant` service user (see [SETUP](./docs/SETUP.md)).
 - [ ] New projects start in read-only `plan`; switch to `turbo` in `/project config` to let the AI edit (in `plan`, `/run workflow:goal` only plans).
 - [ ] `turbo` changes land on a worktree branch that you merge; uncommitted files in the main checkout are not in the worktree.
