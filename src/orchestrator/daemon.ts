@@ -413,6 +413,7 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
       ? {
           maxConcurrentTasks: features.maxConcurrentTasks,
           turboRequiresWorktree: features.turboRequiresWorktree,
+          memoryTidyNotes: features.memoryTidyNotes,
           quotaResumeMaxWaitMs: features.quotaResumeMaxHours * 3_600_000,
           ...(features.driveRemote ? { driveRemote: features.driveRemote } : {}),
         }
@@ -489,6 +490,7 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
   let stopPromise: Promise<void> | null = null;
   let maintenanceTimer: ReturnType<typeof setInterval> | null = null;
   let worktreeTimer: ReturnType<typeof setInterval> | null = null;
+  let selfImproveTimer: ReturnType<typeof setInterval> | null = null;
   let worktreeSweep: Promise<void> | null = null;
 
   return {
@@ -539,6 +541,10 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
         }, features.memoryMaintenanceHours * 3_600_000);
         maintenanceTimer.unref();
       }
+      selfImproveTimer = setInterval(() => {
+        taskQueue.runDueSelfImprove().catch((err) => emitLog('warn', 'self_improve_check_failed', redactSecrets(String(err))));
+      }, 3_600_000);
+      selfImproveTimer.unref();
       if (worktreeManager?.hasWorktreeRoot) {
         worktreeTimer = setInterval(() => {
           worktreeSweep ??= worktreeManager.sweepWorktrees()
@@ -579,6 +585,7 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
           await fleetServer?.stop();
           if (maintenanceTimer) clearInterval(maintenanceTimer);
           if (worktreeTimer) clearInterval(worktreeTimer);
+          if (selfImproveTimer) clearInterval(selfImproveTimer);
           await worktreeSweep; // it still writes to the store
           await reviewServer?.stop();
           await preExecGate?.stop();

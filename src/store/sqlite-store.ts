@@ -1737,7 +1737,7 @@ export class AssistantStore {
       't.thread_id = ?',
       't.id != ?',
       "t.status IN ('completed', 'waiting_hitl', 'failed')",
-      "t.source NOT IN ('discord:compact', 'discord:learn')",
+      "t.source NOT IN ('discord:compact', 'discord:learn', 'memory:tidy')",
     ];
     const params: Array<string | number> = [threadId, excludeTaskId ?? ''];
     if (sinceIso?.trim()) {
@@ -3933,6 +3933,14 @@ export class AssistantStore {
     return rows.map(mapLog);
   }
 
+  /** Warnings and errors since `sinceIso`, newest first. */
+  listProblemLogs(sinceIso: string, limit = 20_000): EventLogRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM event_logs WHERE level IN ('warn', 'error') AND created_at >= ? ORDER BY id DESC LIMIT ?")
+      .all(sinceIso, limit) as unknown as EventLogRow[];
+    return rows.map(mapLog);
+  }
+
   recordProjectUsageDelta(
     projectId: string,
     bucket: string,
@@ -3989,7 +3997,7 @@ export class AssistantStore {
     // Housekeeping tasks (compact, learn, radar) say nothing about the quality of the work.
     const where = [
       "t.status IN ('completed', 'failed', 'cancelled')",
-      "t.source NOT IN ('discord:compact', 'discord:learn')",
+      "t.source NOT IN ('discord:compact', 'discord:learn', 'memory:tidy')",
       "t.source NOT LIKE '%radar%'",
       "t.source NOT LIKE 'hot_repo%'",
       "t.source NOT LIKE '%skill%'",

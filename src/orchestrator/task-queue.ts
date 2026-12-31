@@ -78,6 +78,7 @@ import {
   PersonalMemoryError,
   addPersonalMemoryEntry,
   addProjectMemoryEntry,
+  splitGlobalNote,
   addUserProfileEntry,
   compactPersonalMemory,
   auditSkills,
@@ -93,7 +94,13 @@ import {
   patchUserProfileEntry,
   removePersonalMemoryEntry,
   resolveProjectMemoryPath,
+  applyTidy,
+  buildTidyPrompt,
+  countHelpfulNotes,
+  countNewNotes,
+  recordNoteUse,
   selectProjectNotes,
+  undoTidy,
   removeUserProfileEntry,
   validateUserProfileText,
   type AiSkillImpactReview,
@@ -181,6 +188,24 @@ import {
   resolveRadarLang,
 } from './radar-localize.ts';
 import { SkillProposals, skillDiscoveryOptions } from './skill-proposals.ts';
+import {
+  LOOK_BACK_DAYS,
+  SELF_IMPROVE_EVERY_DAYS,
+  SELF_IMPROVE_SOURCE,
+  buildSelfImprovePrompt,
+  checkSelfChange,
+  collectSelfEvidence,
+  deployHint,
+  describeChanges,
+  findSelfRepo,
+  isSelfImproveDue,
+  listProblems,
+  loadSelfImproveState,
+  readTarget,
+  recordSelfChange,
+  saveSelfImproveState,
+  type Problem,
+} from './self-improve.ts';
 import { findProjectByWorkdir, projectMemoryScope, resolveCandidateOrigin, resolveTaskProject } from './project-origin.ts';
 
 function applyWorkflowPrompt(rawPrompt: string, workflow?: NaturalWorkflow): string {
@@ -288,6 +313,8 @@ export interface SingleFlightTaskQueueOptions {
   maxConcurrentTasks?: number;
   /** Longest wait for a quota reset before a task fails instead of resuming by itself (0 = off, default). */
   quotaResumeMaxWaitMs?: number;
+  /** New project notes that trigger a tidy (0 = off, default). */
+  memoryTidyNotes?: number;
   /** rclone `remote:folder` for files too large for Discord (off by default). */
   driveRemote?: string;
   rcloneRunner?: RcloneRunner;
@@ -374,6 +401,9 @@ export function pickRadarSession(payload: unknown, driver: RadarSessionDriver, c
   return id;
 }
 
+/** Housekeeping task that merges and retires a project's notes. */
+const TIDY_SOURCE = 'memory:tidy';
+
 const RADAR_RESEARCH_TASK_SOURCES = new Set(['hot-repo-radar', 'hot_repo_compare', 'hot_repo_chat']);
 
 function deriveTaskTitle(rawText: string, maxLen = 80): string {
@@ -442,6 +472,9 @@ export class SingleFlightTaskQueue {
   // Kept strictly in memory — never persist Discord interaction tokens in SQLite.
   private readonly pendingFollowups = new Map<string, PendingFollowupTarget>();
   private readonly taskAttachmentDirs = new Map<string, string>();
+  private readonly memoryTidyNotes: number;
+  /** Project notes each thread's CLI session already has. Lost on restart, which only resends them once. */
+  private readonly sessionNotes = new Map<string, Set<string>>();
   private readonly backgroundLearningTasks = new Set<Promise<void>>();
   private readonly driveUploads = new Set<Promise<void>>();
   private readonly driveRemote?: string;
@@ -478,6 +511,7 @@ export class SingleFlightTaskQueue {
     this.onLog = options.onLog ?? (() => {});
     const slots = options.maxConcurrentTasks ?? 1;
     this.turboRequiresWorktree = options.turboRequiresWorktree ?? false;
+    this.memoryTidyNotes = Math.max(0, options.memoryTidyNotes ?? 0);
     this.quotaResumeMaxWaitMs = Math.max(0, options.quotaResumeMaxWaitMs ?? 0);
     this.repoFollowup = options.repoFollowup;
     this.onWorktreeResult = options.onWorktreeResult;
@@ -2273,8 +2307,121 @@ export class SingleFlightTaskQueue {
     return formatSkillAudit(findings, shared.length + projects.reduce((n, p) => n + p.skills.length, 0));
   }
 
+  private enqueueSelfImprove(channelId: string, requestedBy: string, focus: string): TaskQueueRecord {
+    const repo = findSelfRepo(this.store, this.workdirPolicy);
+    if (!repo) throw new Error('Không tìm thấy repo code của bot trong các thư mục được phép.');
+    const task = this.enqueueFromCommand({
+      prompt: buildSelfImprovePrompt(focus),
+      workdir: repo,
+      mode: 'turbo',
+      isolation: 'worktree',
+      requestedTier: 'high',
+      splitStrategy: 'single',
+      source: SELF_IMPROVE_SOURCE,
+      requestedBy,
+      channelId,
+    });
+    saveSelfImproveState(this.store, { ...loadSelfImproveState(this.store), lastRunAt: new Date(this.nowFn()).toISOString() });
+    return task;
+  }
+
+  /** Starts the weekly run when the owner turned it on, there is something to fix and the bot is idle. */
+  async runDueSelfImprove(): Promise<boolean> {
+    if (this.activeTasks.size > 0 || this.store.getDaemonPaused() || this.store.listPendingHitl().length > 0) return false;
+    const { autoChannelId } = loadSelfImproveState(this.store);
+    const repo = autoChannelId ? findSelfRepo(this.store, this.workdirPolicy) : null;
+    if (!autoChannelId || !repo || !(await isSelfImproveDue(this.store, repo, this.nowFn()))) return false;
+    this.enqueueSelfImprove(autoChannelId, 'auto', '');
+    return true;
+  }
+
+  /** Tests a finished self-improvement and tells the owner whether it may go live. */
+  private async finishSelfImprove(
+    task: TaskQueueRecord,
+    worktreeId: string | undefined,
+    reply: string,
+    problems: readonly Problem[],
+    signal: AbortSignal,
+  ): Promise<void> {
+    const { target, text } = readTarget(reply, problems);
+    const wt = worktreeId ? this.store.getWorktree(worktreeId) : null;
+    if (!wt) throw new Error('Self-improvement ran without a worktree.');
+    const send = (message: string) => this.sendMarkdownToChannel(task.channelId, message, wt.worktreePath);
+    await send('🧪 Bot đang tự chạy lại toàn bộ test trên bản sửa…');
+    const check = await checkSelfChange(wt, { signal });
+    if (!check.changed) {
+      await send(`🛠️ Lần này bot không sửa gì trong code của mình.\n${text}`);
+      return;
+    }
+    const ready = check.blockers.length === 0;
+    recordSelfChange(this.store, {
+      at: new Date(this.nowFn()).toISOString(),
+      branch: wt.branchName,
+      sha: check.sha,
+      target: target?.signature ?? null,
+      before: target?.count ?? 0,
+      ready,
+      summary: truncate(text.split('\n').find((l) => l.trim())?.trim() ?? 'không có mô tả', 160),
+    });
+    this.onLog('info', 'self_improve_checked', `Self-improvement ${wt.branchName}: ready=${ready}, files=${check.files.length} (task ${task.id}).`);
+    const known = check.knownFailures.length > 0
+      ? ` (${check.knownFailures.length} test vốn đã hỏng ở bản hiện tại)`
+      : '';
+    const mention = task.requestedBy === 'auto' ? this.notifyUserIds.map((id) => `<@${id}> `).join('') : '';
+    await send([
+      ready
+        ? `${mention}🛠️ **Bot đã tự sửa code của mình**, test đều qua${known}.`
+        : `${mention}⚠️ **Bot đã thử tự sửa code nhưng bản này chưa được triển khai**: ${check.blockers.join('; ')}.`,
+      text,
+      `Nhánh \`${wt.branchName}\`, ${check.files.length} file: ${truncate(check.files.map((f) => `\`${f}\``).join(', '), 600)}`,
+      ready ? `Đồng ý thì chạy:\n${deployHint(wt.repoWorkdir, wt.branchName)}` : 'Xem kỹ diff rồi tự quyết định, hoặc bỏ nhánh này.',
+    ].filter(Boolean).join('\n\n'));
+  }
+
   private projectMemoryPath(project: Pick<ProjectRecord, 'id'>): string {
     return resolveProjectMemoryPath(project.id, this.contextOptions?.personalMemoryPath);
+  }
+
+  /** Counts new notes and, once there are enough, has a worker tidy them. */
+  private noteAdded(project: ProjectRecord, added: number): void {
+    try {
+      if (countNewNotes(this.projectMemoryPath(project), added, this.memoryTidyNotes)) this.enqueueTidy(project, 'auto');
+    } catch (err) {
+      const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+      this.onLog('warn', 'project_memory_tidy_skipped', `Tidy of ${project.name} not queued: ${safeMsg}`);
+    }
+  }
+
+  private enqueueTidy(project: ProjectRecord, requestedBy: string): TaskQueueRecord | null {
+    const prompt = buildTidyPrompt(this.projectMemoryPath(project));
+    if (!prompt) return null;
+    return this.enqueueFromCommand({
+      prompt,
+      workdir: project.workdir,
+      mode: 'plan',
+      isolation: 'none',
+      requestedTier: 'medium',
+      splitStrategy: 'single',
+      source: TIDY_SOURCE,
+      requestedBy,
+      channelId: project.discordChannelId,
+    });
+  }
+
+  private async finishTidy(task: TaskQueueRecord, project: ProjectRecord | null, reply: string): Promise<void> {
+    if (!project) return;
+    const res = applyTidy(this.projectMemoryPath(project), task.prompt, reply);
+    this.onLog(
+      'info',
+      'project_memory_tidied',
+      `Tidied memory of ${project.name}: merged=${res.merged}, retired=${res.retired}${res.rejected ? `, dropped: ${redactSecrets(res.rejected)}` : ''} (task ${task.id}).`,
+    );
+    const changed = res.merged + res.retired > 0;
+    // A scheduled tidy that changed nothing is not worth a message.
+    if (!changed && task.requestedBy === 'auto') return;
+    await this.sendMarkdownToChannel(task.channelId, changed
+      ? `🧹 Đã dọn ghi chú của **${project.name}**: gộp ${res.merged} mục, cất ${res.retired} mục. Hoàn tác: \`/memory maintain action:untidy\`.`
+      : `🧹 Ghi chú của **${project.name}** giữ nguyên${res.rejected ? ': bản gộp làm khó tìm lại ghi chú đã từng giúp task nên bị huỷ' : ', không có gì cần gộp'}.`);
   }
 
   /** Lessons are saved in the core's own store, which the handoff for the task folder never reads. */
@@ -2303,6 +2450,7 @@ export class SingleFlightTaskQueue {
     task: TaskQueueRecord;
     project: ProjectRecord | null;
     tier: ProjectDefaultTier;
+    seenNotes: Set<string>;
   }): Promise<string | undefined> {
     const soul = loadSoulDocument(this.contextOptions?.soulPath);
     const userProfile = loadUserProfile(this.contextOptions?.userProfilePath);
@@ -2326,7 +2474,7 @@ export class SingleFlightTaskQueue {
       }
     }
     const projectMemory = input.project
-      ? selectProjectNotes(this.projectMemoryPath(input.project), input.task.prompt)
+      ? selectProjectNotes(this.projectMemoryPath(input.project), input.task.prompt, input.seenNotes)
       : null;
     const savedLessons = await this.loadSavedLessons(input.task, projectScope);
     const block = formatAssistantContextBlock({
@@ -2769,6 +2917,51 @@ export class SingleFlightTaskQueue {
       };
     }
 
+    if (cmd === 'improve') {
+      const action = (event.options.action ?? 'run').trim().toLowerCase() || 'run';
+      try {
+        const repo = findSelfRepo(this.store, this.workdirPolicy);
+        if (!repo) throw new Error('Không tìm thấy repo code của bot trong các thư mục được phép.');
+        const state = loadSelfImproveState(this.store);
+        if (action === 'run') {
+          const task = this.enqueueSelfImprove(event.channelId, event.userId, (event.options.focus ?? '').trim());
+          return {
+            content: `🛠️ Bot bắt đầu tìm và sửa một điểm trong code của mình (task \`${task.id}\`). Kết quả nằm trên nhánh riêng, bạn duyệt rồi mới triển khai.`,
+          };
+        }
+        if (action === 'auto-on' || action === 'auto-off') {
+          const on = action === 'auto-on';
+          if (on) this.assertWorktreeIsolationReady('worktree');
+          saveSelfImproveState(this.store, { ...state, autoChannelId: on ? event.channelId : null });
+          return {
+            content: on
+              ? `✅ Khi rảnh và có lỗi lặp lại, bot tự sửa code tối đa một lần mỗi ${SELF_IMPROVE_EVERY_DAYS} ngày và báo ở kênh này. Bot không tự triển khai.`
+              : '✅ Đã tắt tự sửa code hằng tuần. Vẫn chạy tay được bằng `/improve`.',
+          };
+        }
+        if (action === 'status') {
+          const now = this.nowFn();
+          const problems = listProblems(this.store, now - LOOK_BACK_DAYS * 24 * 60 * 60_000).slice(0, 8);
+          const changes = await describeChanges(this.store, repo, now);
+          return {
+            split: true,
+            ephemeral: true,
+            content: redactSecrets([
+              `**Tự sửa code:** tự chạy hằng tuần đang ${state.autoChannelId ? `bật ở <#${state.autoChannelId}>` : 'tắt'}.`,
+              `**Lỗi trong ${LOOK_BACK_DAYS} ngày qua:**`,
+              ...(problems.length > 0 ? problems.map((p) => `- ${p.count} lần: ${p.signature}`) : ['- không có']),
+              '**Các lần đã sửa:**',
+              ...(changes.length > 0 ? changes.map((c) => `- ${c}`) : ['- chưa có']),
+            ].join('\n')),
+          };
+        }
+        return { content: `Invalid /improve action "${action}". Allowed: run, status, auto-on, auto-off.`, ephemeral: true };
+      } catch (err) {
+        const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+        return { content: `Không chạy được /improve: ${safeMsg}`, ephemeral: true };
+      }
+    }
+
     if (cmd === 'learn') {
       const { project: proj, thread: thr } = await this.resolveProjectForChannelAsync(event.channelId);
       if (!proj) {
@@ -2780,7 +2973,7 @@ export class SingleFlightTaskQueue {
       const focus = (event.options.focus ?? '').trim();
       const learnPrompt = [
         'Rà soát lại các lượt hội thoại gần đây trong `thread_history` của phiên này để rút trích các quy ước, sửa lỗi hoặc bài học tái sử dụng được:',
-        '- Đặt các ghi chú cá nhân / quy tắc vận hành ngắn (<= 280 chars, tối đa 3 mục) vào `memoryProposals`.',
+        '- Đặt quyết định kèm lý do, quy tắc, lệnh đã chạy được và cách đã thử nhưng hỏng của project (<= 280 chars, tối đa 3 mục, đọc riêng vẫn hiểu) vào `memoryProposals`; quy tắc phải luôn tuân theo thì bắt đầu bằng `[rule] `, mục chủ máy nói áp dụng cho mọi project thì bắt đầu bằng `[global] `.',
         '- Đặt các thói quen lâu dài của chủ máy (nếu có rõ ràng) vào `habitProposals`.',
         '- Đặt các bài học kỹ thuật / engineering patterns đã kiểm chứng (tối đa 2 mục gồm `title`, `content`, `tags`, `verified`) vào `lessonProposals`.',
         ...(focus ? [`Tập trung rút trích về: ${focus}`] : []),
@@ -4225,7 +4418,7 @@ export class SingleFlightTaskQueue {
             return {
               split: true,
               content: redactSecrets([
-                `**Memory của ${project.name}** (${own.charCount}/${own.maxChars} chars)`,
+                `**Memory của ${project.name}** (${own.charCount}/${own.maxChars} chars • ${countHelpfulNotes(projectPath!)} mục đã giúp task)`,
                 ...own.entries.map((e) => `- ${e}`),
                 `**MEMORY.md dùng chung** (${snapshot?.charCount ?? 0}/${MAX_PERSONAL_MEMORY_CHARS} chars)`,
                 shared,
@@ -4501,6 +4694,23 @@ export class SingleFlightTaskQueue {
               : `✅ Rebuilt Core FTS5 index (\`${res.indexedCount ?? 0}\` indexed, \`${res.skippedFiles?.length ?? 0}\` skipped).`,
           };
         }
+        if (action === 'tidy' || action === 'untidy') {
+          const { project: target } = await this.resolveProjectForChannelAsync(event.channelId);
+          if (!target) return { content: `Hãy chạy \`/memory maintain action:${action}\` trong kênh hoặc thread đã gắn project.`, ephemeral: true };
+          if (action === 'tidy') {
+            const task = this.enqueueTidy(target, event.userId);
+            return {
+              content: task
+                ? `🧹 Đang dọn ghi chú của **${target.name}** (task \`${task.id}\`).`
+                : `**${target.name}** có quá ít ghi chú, chưa cần dọn.`,
+              ephemeral: true,
+            };
+          }
+          const restored = undoTidy(this.projectMemoryPath(target));
+          if (restored === null) return { content: `Chưa có lần dọn ghi chú nào của **${target.name}** để hoàn tác.`, ephemeral: true };
+          this.onLog('info', 'project_memory_untidied', `Restored ${restored} note(s) of ${target.name} by ${event.userId}.`);
+          return { content: `↩️ Đã đưa về **${restored}** ghi chú của **${target.name}**; ghi chú thêm sau đó vẫn giữ.` };
+        }
         if (action === 'undo') {
           if (!this.coreAdapter) {
             return { content: 'Core adapter is not configured on this runner.', ephemeral: true };
@@ -4519,7 +4729,7 @@ export class SingleFlightTaskQueue {
           };
         }
         return {
-          content: `Invalid /memory action "${action}". Allowed: view, add, patch, remove, compact, audit, archive, supersede, promote, sync, undo.`,
+          content: `Invalid /memory action "${action}". Allowed: view, add, patch, remove, compact, audit, archive, supersede, promote, sync, undo, tidy, untidy.`,
           ephemeral: true,
         };
       } catch (err) {
@@ -5191,7 +5401,8 @@ export class SingleFlightTaskQueue {
       const radarChatConvId = radarChatProp && radarChatDir
         ? pickRadarSession(radarChatProp.payload, convDriverKey, radarChatDir.workdir)
         : null;
-      const isMetaTask = task.source === 'discord:compact' || task.source === 'discord:learn';
+      const isMetaTask = task.source === 'discord:compact' || task.source === 'discord:learn'
+        || task.source === TIDY_SOURCE;
       const isParallelIsolated = task.source === 'discord:fanout' || task.source === 'discord:subtask';
       const effectiveConversationId = isMetaTask || isParallelIsolated
         ? undefined
@@ -5242,12 +5453,24 @@ export class SingleFlightTaskQueue {
       for (const other of this.activeTasks.values()) {
         other.peakConcurrency = Math.max(other.peakConcurrency, this.activeTasks.size);
       }
-      const contextBlock = !effectiveConversationId
-        ? await this.buildAssistantContext({ task, project: resolveTaskProject(this.store, task), tier: effectiveTier })
-        : undefined;
+      const noteProject = resolveTaskProject(this.store, task);
+      const sessionNotesKey = `${task.threadId ?? task.id}:${convDriverKey}`;
+      const seenNotes = new Set(effectiveConversationId ? this.sessionNotes.get(sessionNotesKey) : []);
+      let contextBlock: string | undefined;
+      if (task.source === TIDY_SOURCE) {
+        // Works from the notes in its prompt alone.
+      } else if (!effectiveConversationId) {
+        contextBlock = await this.buildAssistantContext({ task, project: noteProject, tier: effectiveTier, seenNotes });
+      } else if (noteProject) {
+        // The session has the rest already; it may lack notes other threads saved or this message is about.
+        const projectMemory = selectProjectNotes(this.projectMemoryPath(noteProject), task.prompt, seenNotes);
+        if (projectMemory) contextBlock = formatAssistantContextBlock({ projectMemory, skills: [] });
+      }
 
       const targetChannelId = task.threadId ?? task.channelId;
-      let canPostDirectProgressCard = Boolean(targetChannelId && this.notifier?.sendMessageToChannel);
+      let canPostDirectProgressCard = Boolean(
+        targetChannelId && this.notifier?.sendMessageToChannel && task.source !== TIDY_SOURCE,
+      );
       if (canPostDirectProgressCard && !task.threadId && targetChannelId && this.notifier?.getChannelInfo) {
         try {
           const chInfo = await this.notifier.getChannelInfo(targetChannelId);
@@ -5493,6 +5716,9 @@ export class SingleFlightTaskQueue {
               return undefined;
             })
           : undefined;
+        const selfEvidence = task.source === SELF_IMPROVE_SOURCE
+          ? await collectSelfEvidence(this.store, task.workdir, this.nowFn())
+          : undefined;
         const usageRunStartedAtMs = this.nowFn();
         const usageSteps: StepUsageInfo[] = [];
         let result: Awaited<ReturnType<TaskExecutionEngine['executeTask']>> | undefined;
@@ -5530,6 +5756,7 @@ export class SingleFlightTaskQueue {
           },
           ...(effectiveConversationId ? { conversationId: effectiveConversationId } : {}),
           ...(contextBlock ? { contextBlock } : {}),
+          ...(selfEvidence ? { untrustedInputs: selfEvidence.inputs } : {}),
           ...(task.source === 'discord:learn' ? { deferLessonPersistence: true } : {}),
           conversational: isThreadChat,
           allowPlainTextChatFallback: isThreadChat,
@@ -5735,6 +5962,11 @@ export class SingleFlightTaskQueue {
           this.store.updateTaskStatus(task.id, 'completed', { resultSummary: summary });
           this.store.updateKanbanTaskStatusByQueueId(task.id, 'done');
 
+          if (task.source === TIDY_SOURCE) {
+            await this.finishTidy(task, noteProject, outcome.reply ?? '');
+            return;
+          }
+
           if (task.source === 'discord:compact' && task.threadId) {
             const compactedText = (outcome.reply ?? outcome.summary ?? '').trim();
             if (compactedText) {
@@ -5853,6 +6085,17 @@ export class SingleFlightTaskQueue {
               }
             }
           }
+          // Kept only now: a run that failed may never have reached the session.
+          if (task.threadId && !isMetaTask && !isParallelIsolated) this.sessionNotes.set(sessionNotesKey, seenNotes);
+          if (noteProject && !isMetaTask && outcome.usedNotes) {
+            try {
+              const n = recordNoteUse(this.projectMemoryPath(noteProject), task.prompt, outcome.usedNotes);
+              if (n > 0) this.onLog('info', 'project_memory_used', `${n} note(s) of ${noteProject.name} helped task ${task.id}.`);
+            } catch (err) {
+              const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+              this.onLog('warn', 'project_memory_use_skipped', `Note use of ${task.id} not recorded: ${safeMsg}`);
+            }
+          }
           if (outcome.memoryProposals && outcome.memoryProposals.length > 0) {
             if (RADAR_RESEARCH_TASK_SOURCES.has(task.source)) {
               this.onLog(
@@ -5861,13 +6104,17 @@ export class SingleFlightTaskQueue {
                 `Skipped ${outcome.memoryProposals.length} memoryProposal(s) from Radar/research task ${task.id} (source=${task.source}); research insights belong in lessonProposals.`,
               );
             } else {
-              const memoryProject = resolveTaskProject(this.store, task);
-              for (const candidate of outcome.memoryProposals) {
+              const memoryProject = noteProject;
+              let addedNotes = 0;
+              for (const proposal of outcome.memoryProposals) {
+                const { text: candidate, global } = splitGlobalNote(proposal);
                 const memPath = this.contextOptions?.personalMemoryPath;
                 try {
-                  if (memoryProject) {
+                  if (memoryProject && !global) {
                     const saved = addProjectMemoryEntry(candidate, this.projectMemoryPath(memoryProject));
+                    seenNotes.add(saved.entry);
                     if (saved.added) {
+                      addedNotes += 1;
                       this.onLog(
                         'info',
                         'project_memory_recorded',
@@ -5929,6 +6176,7 @@ export class SingleFlightTaskQueue {
                   );
                 }
               }
+              if (memoryProject && addedNotes > 0) this.noteAdded(memoryProject, addedNotes);
             }
           }
           try {
@@ -6338,6 +6586,19 @@ export class SingleFlightTaskQueue {
             }).catch((err) => {
               const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
               this.onLog('warn', 'repo_followup_failed', `Review follow-up failed for ${task.id}: ${safeMsg}`);
+            });
+          }
+          if (selfEvidence) {
+            await this.finishSelfImprove(
+              task,
+              result.preparedWorktree?.worktreeId,
+              outcome.reply ?? outcome.summary ?? '',
+              selfEvidence.problems,
+              controller.signal,
+            ).catch(async (err) => {
+              const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+              this.onLog('warn', 'self_improve_check_failed', `Self-improvement ${task.id} not checked: ${safeMsg}`);
+              await this.sendMarkdownToChannel(task.channelId, `⚠️ Không kiểm tra được bản tự sửa (task \`${task.id}\`): ${safeMsg}`);
             });
           }
           await this.notifyResult(followup, task.threadId, `Task \`${task.id}\` **completed**: ${summary}`);
@@ -6934,10 +7195,12 @@ export class SingleFlightTaskQueue {
         const memoryProject = bundle.projectId ? this.store.getProject(bundle.projectId) : null;
         for (const item of bundle.memoryItems) {
           try {
-            const added = memoryProject
-              ? addProjectMemoryEntry(item, this.projectMemoryPath(memoryProject))
-              : addPersonalMemoryEntry(item, this.contextOptions?.personalMemoryPath);
+            const { text, global } = splitGlobalNote(item);
+            const added = memoryProject && !global
+              ? addProjectMemoryEntry(text, this.projectMemoryPath(memoryProject))
+              : addPersonalMemoryEntry(text, this.contextOptions?.personalMemoryPath);
             if (added.added) savedMem += 1;
+            if (added.added && memoryProject && !global) this.noteAdded(memoryProject, 1);
           } catch (err) {
             notes.push(`MEMORY.md lỗi: ${redactSecrets(err instanceof Error ? err.message : String(err))}`);
           }

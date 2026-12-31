@@ -5,7 +5,8 @@ import path from 'node:path';
 import { containsSecretMaterial, redactSecrets } from '../policy/redact.ts';
 
 export const MAX_PERSONAL_MEMORY_CHARS = 6000;
-const PROJECT_ARCHIVE_FILE = 'MEMORY.archive.md';
+const MAX_ENTRY_CHARS = 320;
+export const PROJECT_ARCHIVE_FILE = 'MEMORY.archive.md';
 export const MEMORY_NEAR_CAP_RATIO = 0.8;
 
 const PERSONAL_MEMORY_HEADER = '# MEMORY';
@@ -138,8 +139,11 @@ function expandHome(raw: string, homeDir: string): string {
   return trimmed;
 }
 
-function normalizeForSimilarity(entry: string): string {
+export const SAVED_DATE_RE = / \(\d{4}-\d{2}-\d{2}\)$/;
+
+export function normalizeForSimilarity(entry: string): string {
   return entry
+    .replace(SAVED_DATE_RE, '')
     .normalize('NFC')
     .toLowerCase()
     .replace(/\s+/g, ' ')
@@ -158,7 +162,7 @@ function clipPreview(text: string, max = 90): string {
   return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
 }
 
-function formatMemoryDocument(entries: readonly string[]): string {
+export function formatMemoryDocument(entries: readonly string[]): string {
   if (entries.length === 0) {
     return `${PERSONAL_MEMORY_HEADER}\n`;
   }
@@ -177,7 +181,7 @@ function parseMemoryEntries(raw: string): string[] {
   return entries;
 }
 
-function writeFileAtomic(filePath: string, content: string): void {
+export function writeFileAtomic(filePath: string, content: string): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   try {
@@ -230,10 +234,10 @@ export function validatePersonalMemoryText(rawText: string): string {
   if (!cleaned) {
     throw new PersonalMemoryError('INVALID_INPUT', 'MEMORY.md entry cannot be empty.');
   }
-  if (cleaned.length > 320) {
+  if (cleaned.length > MAX_ENTRY_CHARS) {
     throw new PersonalMemoryError(
       'INVALID_INPUT',
-      `Single MEMORY.md entry is too long (${cleaned.length} chars; max 320).`,
+      `Single MEMORY.md entry is too long (${cleaned.length} chars; max ${MAX_ENTRY_CHARS}).`,
     );
   }
   if (containsSecretMaterial(cleaned) || EXTRA_SECRET_PATTERNS.some((re) => re.test(cleaned))) {
@@ -457,15 +461,20 @@ export function addPersonalMemoryEntry(
 export function addProjectMemoryEntry(
   rawText: string,
   projectMemoryPath: string,
+  now: Date = new Date(),
 ): AddPersonalMemoryEntryResult & { archivedCount: number } {
+  // Dated, so a reader can tell which of two conflicting notes is current.
+  const clean = validatePersonalMemoryText(rawText);
+  const dated = `${clean} (${now.toLocaleDateString('sv-SE')})`;
+  const text = SAVED_DATE_RE.test(clean) || dated.length > MAX_ENTRY_CHARS ? clean : dated;
   const isFull = (err: unknown) => err instanceof PersonalMemoryError && err.code === 'MEMORY_FULL';
   try {
-    return { ...addPersonalMemoryEntry(rawText, projectMemoryPath), archivedCount: 0 };
+    return { ...addPersonalMemoryEntry(text, projectMemoryPath), archivedCount: 0 };
   } catch (err) {
     if (!isFull(err)) throw err;
   }
   compactPersonalMemory(projectMemoryPath);
-  const entry = validatePersonalMemoryText(rawText);
+  const entry = validatePersonalMemoryText(text);
   const entries = loadPersonalMemory(projectMemoryPath)?.entries ?? [];
   let drop = 0;
   while (
@@ -478,59 +487,13 @@ export function addProjectMemoryEntry(
     fs.appendFileSync(archivePath, entries.slice(0, drop).map((e) => `- ${e}\n`).join(''), 'utf8');
     writeFileAtomic(projectMemoryPath, formatMemoryDocument(entries.slice(drop)));
   }
-  return { ...addPersonalMemoryEntry(rawText, projectMemoryPath), archivedCount: drop };
+  return { ...addPersonalMemoryEntry(text, projectMemoryPath), archivedCount: drop };
 }
 
-/** Up to this size a project's notes are sent whole; above it only the ones that fit the request. */
-export const PROJECT_NOTES_PROMPT_CHARS = 2500;
-const ALWAYS_SENT_NEWEST_NOTES = 5;
-
-function noteWords(text: string): Set<string> {
-  const plain = text.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/g, 'd');
-  return new Set(plain.match(/[a-z0-9]{2,}/g) ?? []);
-}
-
-/**
- * Picks the project notes worth sending for this request, archived ones included: the newest few,
- * then those sharing the rarest words with it. When some are left out, says where to read them.
- */
-export function selectProjectNotes(projectMemoryPath: string, prompt: string): string | null {
-  const archivePath = path.join(path.dirname(projectMemoryPath), PROJECT_ARCHIVE_FILE);
-  const current = loadPersonalMemory(projectMemoryPath)?.entries ?? [];
-  const archived = loadPersonalMemory(archivePath)?.entries ?? [];
-  const notes = [...new Set([...archived, ...current])];
-  if (notes.length === 0) return null;
-  const size = (list: readonly string[]) => list.reduce((n, e) => n + e.length + 3, 0);
-  if (size(notes) <= PROJECT_NOTES_PROMPT_CHARS) return notes.map((e) => `- ${e}`).join('\n');
-
-  const words = notes.map(noteWords);
-  const weights = [...noteWords(prompt)].map((word) => {
-    const seen = words.filter((w) => w.has(word)).length;
-    return { word, weight: seen > 0 ? Math.log(notes.length / seen) : 0 };
-  });
-  const ranked = notes
-    .map((note, index) => ({
-      note,
-      index,
-      score: weights.reduce((sum, { word, weight }) => sum + (words[index]!.has(word) ? weight : 0), 0),
-      newest: index >= notes.length - ALWAYS_SENT_NEWEST_NOTES,
-    }))
-    .filter((n) => n.newest || n.score > 0)
-    .sort((a, b) => Number(b.newest) - Number(a.newest) || b.score - a.score || b.index - a.index);
-  const picked: typeof ranked = [];
-  let used = 0;
-  for (const item of ranked) {
-    const cost = item.note.length + 3;
-    if (used + cost > PROJECT_NOTES_PROMPT_CHARS) continue;
-    picked.push(item);
-    used += cost;
-  }
-  picked.sort((a, b) => a.index - b.index);
-  const files = [projectMemoryPath, ...(archived.length > 0 ? [archivePath] : [])].join(' and ');
-  return [
-    `Showing ${picked.length} of ${notes.length} notes. If past decisions may matter here, search the rest (read-only): ${files}`,
-    ...picked.map((n) => `- ${n.note}`),
-  ].join('\n');
+/** A worker marks a note that applies everywhere with a leading `[global]`; the rest belong to the project. */
+export function splitGlobalNote(raw: string): { text: string; global: boolean } {
+  const text = raw.replace(/^\s*(\[rule\]\s*)?\[global\]\s*/i, '$1');
+  return { text, global: text !== raw };
 }
 
 export function patchPersonalMemoryEntry(

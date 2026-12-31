@@ -487,7 +487,7 @@ export function formatAssistantContextBlock(input: FormatAssistantContextInput):
     sections.push(title, body);
     if (input.maxTotalChars === undefined) maxTotal += title.length + body.length + 4;
   };
-  addProjectSection('### Project Memory (this project only)', input.projectMemory, MAX_PERSONAL_MEMORY_SECTION_CHARS);
+  addProjectSection('### Project Memory (this project only; [rule] notes always apply; if notes conflict, the newer date wins; the code itself wins over both)', input.projectMemory, MAX_PERSONAL_MEMORY_SECTION_CHARS);
   addProjectSection('### Lessons saved by earlier tasks', input.savedLessons, MAX_SAVED_LESSONS_SECTION_CHARS);
 
   // Skills are listed here but sized last, so they only use what the other sections leave free.

@@ -24,6 +24,8 @@ export interface FeatureConfig {
   feedbackAutorun: boolean;
   cliSpecs: GenericCliSpec[];
   memoryMaintenanceHours: number;
+  /** New project notes that trigger a tidy by a worker (0 = off). */
+  memoryTidyNotes: number;
   /** Longest wait for a quota reset before a task fails instead of resuming by itself (0 = off). */
   quotaResumeMaxHours: number;
   /** Claude does not start with this much or less of its 5h window left. */
@@ -112,6 +114,7 @@ export function loadFeatureConfig(env: Env): FeatureConfig {
       : {}),
     feedbackAutorun: boolEnv(env, 'THE_ASSISTANT_FEEDBACK_AUTORUN'),
     cliSpecs: specFile ? loadGenericCliSpecs(path.resolve(specFile)) : [],
+    memoryTidyNotes: intEnv(env, 'THE_ASSISTANT_MEMORY_TIDY_NOTES', 15, 0, 500),
     memoryMaintenanceHours: intEnv(env, 'THE_ASSISTANT_MEMORY_MAINTENANCE_HOURS', 0, 0, 720),
     quotaResumeMaxHours: intEnv(env, 'THE_ASSISTANT_QUOTA_RESUME_MAX_HOURS', 6, 0, 168),
     claudeMinRemainingPercent: intEnv(env, 'THE_ASSISTANT_CLAUDE_MIN_REMAINING_PERCENT', 10, 0, 90),
