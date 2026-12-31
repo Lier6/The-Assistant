@@ -27,6 +27,7 @@ export {
 export {
   MAX_PERSONAL_MEMORY_CHARS,
   MEMORY_NEAR_CAP_RATIO,
+  PROJECT_NOTES_PROMPT_CHARS,
   PersonalMemoryError,
   addPersonalMemoryEntry,
   addProjectMemoryEntry,
@@ -37,6 +38,7 @@ export {
   removePersonalMemoryEntry,
   resolvePersonalMemoryPath,
   resolveProjectMemoryPath,
+  selectProjectNotes,
   validatePersonalMemoryText,
   type AddPersonalMemoryEntryResult,
   type CompactPersonalMemoryResult,

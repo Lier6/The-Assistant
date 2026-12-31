@@ -5,6 +5,7 @@ import path from 'node:path';
 import { containsSecretMaterial, redactSecrets } from '../policy/redact.ts';
 
 export const MAX_PERSONAL_MEMORY_CHARS = 6000;
+const PROJECT_ARCHIVE_FILE = 'MEMORY.archive.md';
 export const MEMORY_NEAR_CAP_RATIO = 0.8;
 
 const PERSONAL_MEMORY_HEADER = '# MEMORY';
@@ -473,11 +474,63 @@ export function addProjectMemoryEntry(
   ) drop += 1;
   if (drop > 0) {
     // Archived before they leave MEMORY.md, so a crash in between duplicates notes instead of losing them.
-    const archivePath = path.join(path.dirname(projectMemoryPath), 'MEMORY.archive.md');
+    const archivePath = path.join(path.dirname(projectMemoryPath), PROJECT_ARCHIVE_FILE);
     fs.appendFileSync(archivePath, entries.slice(0, drop).map((e) => `- ${e}\n`).join(''), 'utf8');
     writeFileAtomic(projectMemoryPath, formatMemoryDocument(entries.slice(drop)));
   }
   return { ...addPersonalMemoryEntry(rawText, projectMemoryPath), archivedCount: drop };
+}
+
+/** Up to this size a project's notes are sent whole; above it only the ones that fit the request. */
+export const PROJECT_NOTES_PROMPT_CHARS = 2500;
+const ALWAYS_SENT_NEWEST_NOTES = 5;
+
+function noteWords(text: string): Set<string> {
+  const plain = text.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/g, 'd');
+  return new Set(plain.match(/[a-z0-9]{2,}/g) ?? []);
+}
+
+/**
+ * Picks the project notes worth sending for this request, archived ones included: the newest few,
+ * then those sharing the rarest words with it. When some are left out, says where to read them.
+ */
+export function selectProjectNotes(projectMemoryPath: string, prompt: string): string | null {
+  const archivePath = path.join(path.dirname(projectMemoryPath), PROJECT_ARCHIVE_FILE);
+  const current = loadPersonalMemory(projectMemoryPath)?.entries ?? [];
+  const archived = loadPersonalMemory(archivePath)?.entries ?? [];
+  const notes = [...new Set([...archived, ...current])];
+  if (notes.length === 0) return null;
+  const size = (list: readonly string[]) => list.reduce((n, e) => n + e.length + 3, 0);
+  if (size(notes) <= PROJECT_NOTES_PROMPT_CHARS) return notes.map((e) => `- ${e}`).join('\n');
+
+  const words = notes.map(noteWords);
+  const weights = [...noteWords(prompt)].map((word) => {
+    const seen = words.filter((w) => w.has(word)).length;
+    return { word, weight: seen > 0 ? Math.log(notes.length / seen) : 0 };
+  });
+  const ranked = notes
+    .map((note, index) => ({
+      note,
+      index,
+      score: weights.reduce((sum, { word, weight }) => sum + (words[index]!.has(word) ? weight : 0), 0),
+      newest: index >= notes.length - ALWAYS_SENT_NEWEST_NOTES,
+    }))
+    .filter((n) => n.newest || n.score > 0)
+    .sort((a, b) => Number(b.newest) - Number(a.newest) || b.score - a.score || b.index - a.index);
+  const picked: typeof ranked = [];
+  let used = 0;
+  for (const item of ranked) {
+    const cost = item.note.length + 3;
+    if (used + cost > PROJECT_NOTES_PROMPT_CHARS) continue;
+    picked.push(item);
+    used += cost;
+  }
+  picked.sort((a, b) => a.index - b.index);
+  const files = [projectMemoryPath, ...(archived.length > 0 ? [archivePath] : [])].join(' and ');
+  return [
+    `Showing ${picked.length} of ${notes.length} notes. If past decisions may matter here, search the rest (read-only): ${files}`,
+    ...picked.map((n) => `- ${n.note}`),
+  ].join('\n');
 }
 
 export function patchPersonalMemoryEntry(

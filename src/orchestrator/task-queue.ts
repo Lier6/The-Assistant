@@ -93,6 +93,7 @@ import {
   patchUserProfileEntry,
   removePersonalMemoryEntry,
   resolveProjectMemoryPath,
+  selectProjectNotes,
   removeUserProfileEntry,
   validateUserProfileText,
   type AiSkillImpactReview,
@@ -2324,13 +2325,15 @@ export class SingleFlightTaskQueue {
         this.onLog('warn', 'assistant_core_handoff_skipped', `Core handoff skipped for ${input.task.id}: ${safeMsg}`);
       }
     }
-    const projectMemory = input.project ? loadPersonalMemory(this.projectMemoryPath(input.project)) : null;
+    const projectMemory = input.project
+      ? selectProjectNotes(this.projectMemoryPath(input.project), input.task.prompt)
+      : null;
     const savedLessons = await this.loadSavedLessons(input.task, projectScope);
     const block = formatAssistantContextBlock({
       soul: soul?.content ?? null,
       userProfile: userProfile?.content ?? null,
       personalMemory: personalMemory?.content ?? null,
-      projectMemory: projectMemory?.entries.map((e) => `- ${e}`).join('\n') ?? null,
+      projectMemory,
       savedLessons,
       skills,
       coreHandoffText,

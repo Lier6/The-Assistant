@@ -6,10 +6,12 @@ import test from 'node:test';
 import type { CoreCliAdapter } from '../src/adapters/core-cli-adapter.ts';
 import {
   MAX_PERSONAL_MEMORY_CHARS,
+  PROJECT_NOTES_PROMPT_CHARS,
   addPersonalMemoryEntry,
   addProjectMemoryEntry,
   loadPersonalMemory,
   resolveProjectMemoryPath,
+  selectProjectNotes,
 } from '../src/context/index.ts';
 import { SingleFlightTaskQueue } from '../src/orchestrator/task-queue.ts';
 import { AssistantStore } from '../src/store/sqlite-store.ts';
@@ -31,6 +33,25 @@ test('A full project memory archives its oldest notes instead of refusing new on
   const archived = fs.readFileSync(path.join(path.dirname(file), 'MEMORY.archive.md'), 'utf8')
     .trim().split('\n').map((l) => l.replace(/^- /, ''));
   assert.deepEqual([...archived, ...kept.entries], notes, 'every note is still on disk, in order');
+});
+
+test('Long project notes are narrowed to the newest and the relevant ones, archive included', (t) => {
+  const file = resolveProjectMemoryPath('proj_a', path.join(tmpDir(t), 'MEMORY.md'));
+  assert.equal(selectProjectNotes(file, 'x'), null);
+  addProjectMemoryEntry('Máy in dùng nhựa PETG, sấy 6 giờ trước khi in.', file);
+  assert.equal(selectProjectNotes(file, 'deploy'), '- Máy in dùng nhựa PETG, sấy 6 giờ trước khi in.', 'short notes go whole');
+  for (let i = 0; i < 60; i += 1) addProjectMemoryEntry(`Topic${i} keeps setting ${i}: ${'z'.repeat(150)}`, file);
+  assert.ok(!loadPersonalMemory(file)!.entries.some((e) => e.includes('PETG')), 'the first note was archived');
+
+  const hit = selectProjectNotes(file, 'sấy nhựa petg bao lâu, giống topic30')!;
+  assert.match(hit, /PETG/, 'found in the archive');
+  assert.match(hit, /Topic30 /);
+  assert.match(hit, /Topic59 /, 'newest is always there');
+  assert.doesNotMatch(hit, /Topic12 /);
+  assert.ok(hit.includes(file) && hit.includes('MEMORY.archive.md'), 'says where the rest is');
+  assert.ok(hit.length < PROJECT_NOTES_PROMPT_CHARS + 500);
+  assert.match(selectProjectNotes(file, 'say nhua')!, /PETG/, 'typed without accents');
+  assert.doesNotMatch(selectProjectNotes(file, 'tiếp tục')!, /PETG/);
 });
 
 test('Project ids cannot escape the memory folder', () => {
