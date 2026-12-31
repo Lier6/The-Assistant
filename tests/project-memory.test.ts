@@ -12,6 +12,7 @@ import {
   loadPersonalMemory,
   resolveProjectMemoryPath,
   selectProjectNotes,
+  splitGlobalNote,
 } from '../src/context/index.ts';
 import { SingleFlightTaskQueue } from '../src/orchestrator/task-queue.ts';
 import { AssistantStore } from '../src/store/sqlite-store.ts';
@@ -53,6 +54,44 @@ test('Long project notes are narrowed to the newest and the relevant ones, archi
   assert.ok(hit.length < PROJECT_NOTES_PROMPT_CHARS + 500);
   assert.match(selectProjectNotes(file, 'say nhua')!, /PETG/, 'typed without accents');
   assert.doesNotMatch(selectProjectNotes(file, 'tiếp tục')!, /PETG/);
+});
+
+test('Rules are sent even when the request shares no word with them, within their own room', (t) => {
+  const file = resolveProjectMemoryPath('proj_a', path.join(tmpDir(t), 'MEMORY.md'));
+  addProjectMemoryEntry('[rule] Hỏi chủ máy trước khi đổi giá.', file);
+  addProjectMemoryEntry('Không bao giờ xoá đơn cũ.', file);
+  addProjectMemoryEntry('Ordinary old note about shipping.', file);
+  for (let i = 0; i < 60; i += 1) addProjectMemoryEntry(`Topic${i} keeps setting ${i}: ${'z'.repeat(150)}`, file);
+  const sent = selectProjectNotes(file, 'fix topic30')!;
+  assert.match(sent, /Hỏi chủ máy/, 'marked rule, already archived');
+  assert.match(sent, /xoá đơn/, 'a plain "never" counts as a rule');
+  assert.match(sent, /Topic30 /);
+  assert.doesNotMatch(sent, /shipping/);
+
+  for (let i = 0; i < 40; i += 1) addProjectMemoryEntry(`[rule] Rule${i} ${'r'.repeat(150)}`, file);
+  const crowded = selectProjectNotes(file, 'fix topic30')!;
+  assert.match(crowded, /Topic30 /, 'many rules still leave room for matching notes');
+  assert.match(crowded, /Rule39 /);
+  assert.ok(crowded.length < PROJECT_NOTES_PROMPT_CHARS + 500);
+  assert.deepEqual(splitGlobalNote('[rule] [global] Ask first.'), { text: '[rule] Ask first.', global: true });
+});
+
+test('A running session only gets notes it has not seen that clearly match', (t) => {
+  const file = resolveProjectMemoryPath('proj_a', path.join(tmpDir(t), 'MEMORY.md'));
+  const seen = new Set<string>();
+  addProjectMemoryEntry('Alpha builds with make.', file);
+  assert.match(selectProjectNotes(file, 'x', seen)!, /Alpha/);
+  assert.equal(selectProjectNotes(file, 'alpha', seen), null, 'nothing new');
+  addProjectMemoryEntry('Beta ships on Friday.', file);
+  assert.match(selectProjectNotes(file, 'x', seen)!, /^- Beta[^\n]*$/, 'a note saved meanwhile');
+
+  for (let i = 0; i < 60; i += 1) addProjectMemoryEntry(`Topic${i} keeps setting ${i}: ${'z'.repeat(150)}`, file);
+  assert.equal(selectProjectNotes(file, 'keeps going', seen), null, 'a common word is not a match');
+  const more = selectProjectNotes(file, 'now topic30', seen)!;
+  assert.match(more, /Showing 1 more of 62 notes[\s\S]*Topic30 /);
+  assert.equal(selectProjectNotes(file, 'now topic30', seen), null);
+  addProjectMemoryEntry('[rule] Ask before deploying.', file);
+  assert.match(selectProjectNotes(file, 'thanks', seen)!, /Ask before deploying/);
 });
 
 test('Saving the same note on another day does not add it twice', (t) => {
@@ -148,4 +187,63 @@ test('A finished task saves to its project even when the shared file is full, an
   await queue.handleSlashCommand({ ...event, options: { action: 'remove', match: 'alpha builds' } } as never);
   assert.equal(loadPersonalMemory(resolveProjectMemoryPath(alpha.id, memPath))?.entries.length, 0);
   assert.equal(fs.readFileSync(memPath, 'utf8'), sharedAfter);
+});
+
+test('A continued thread is told about notes saved since its session started, once', async (t) => {
+  const dir = tmpDir(t);
+  const store = new AssistantStore({ dbPath: path.join(dir, 'a.sqlite') });
+  t.after(() => store.close());
+  const memPath = path.join(dir, 'memory', 'MEMORY.md');
+  const project = store.upsertProject({ name: 'alpha', discordChannelId: '600000000000000001', workdir: dir });
+  store.upsertThread({ threadId: 't1', projectId: project.id });
+  const file = resolveProjectMemoryPath(project.id, memPath);
+  addProjectMemoryEntry('Alpha builds with make.', file);
+
+  const runs: Array<{ contextBlock?: string; conversationId?: string }> = [];
+  let failNext = false;
+  const queue = new SingleFlightTaskQueue({
+    store,
+    workdirPolicy: { defaultRoot: dir, allowedRoots: [dir] },
+    contextOptions: { personalMemoryPath: memPath },
+    engine: {
+      async executeTask(input: { contextBlock?: string; conversationId?: string }) {
+        runs.push(input);
+        if (failNext) { failNext = false; throw new Error('worker did not start'); }
+        return {
+          dryRun: false, runId: `run-${runs.length}`, workdir: dir, workerName: 'agy', mode: 'plan', isolation: 'none',
+          routeDecision: { source: 'default', driver: 'agy', groupId: 'g', effectiveTier: 'medium' },
+          fallbackUsed: false,
+          stepOutcome: {
+            outcome: 'auto_approved', runId: `run-${runs.length}`, summary: 'ok', reply: 'done', conversationId: 'conv-1',
+            memoryProposals: runs.length === 1 ? ['Written by this session.'] : [],
+          },
+        };
+      },
+    } as never,
+  });
+  t.after(() => queue.stop());
+  queue.start();
+  const run = async (prompt: string) => {
+    const task = store.enqueueTask({
+      prompt, workdir: dir, mode: 'plan', isolationMode: 'none', harness: 'agy',
+      source: 'discord:thread', requestedBy: 'discord:u1', channelId: project.discordChannelId, threadId: 't1',
+    });
+    queue.kick();
+    const deadline = Date.now() + 5_000;
+    while (!['completed', 'failed'].includes(store.getTask(task.id)!.status)) {
+      assert.ok(Date.now() < deadline, `status: ${store.getTask(task.id)?.status}`);
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    return runs.at(-1)!.contextBlock ?? '';
+  };
+  assert.match(await run('start'), /Alpha builds with make/);
+  assert.equal(await run('continue'), '', 'no repeat of what it saw or wrote itself');
+  assert.equal(runs[1]!.conversationId, 'conv-1');
+  addProjectMemoryEntry('Another thread moved the port to 9100.', file);
+  failNext = true;
+  assert.match(await run('continue'), /port to 9100/);
+  const retried = await run('continue');
+  assert.match(retried, /Project Memory[\s\S]*port to 9100/, 'sent again when the run failed');
+  assert.doesNotMatch(retried, /builds with make/);
+  assert.equal(await run('continue'), '');
 });

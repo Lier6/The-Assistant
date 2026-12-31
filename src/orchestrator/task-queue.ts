@@ -443,6 +443,8 @@ export class SingleFlightTaskQueue {
   // Kept strictly in memory — never persist Discord interaction tokens in SQLite.
   private readonly pendingFollowups = new Map<string, PendingFollowupTarget>();
   private readonly taskAttachmentDirs = new Map<string, string>();
+  /** Project notes each thread's CLI session already has. Lost on restart, which only resends them once. */
+  private readonly sessionNotes = new Map<string, Set<string>>();
   private readonly backgroundLearningTasks = new Set<Promise<void>>();
   private readonly driveUploads = new Set<Promise<void>>();
   private readonly driveRemote?: string;
@@ -2304,6 +2306,7 @@ export class SingleFlightTaskQueue {
     task: TaskQueueRecord;
     project: ProjectRecord | null;
     tier: ProjectDefaultTier;
+    seenNotes: Set<string>;
   }): Promise<string | undefined> {
     const soul = loadSoulDocument(this.contextOptions?.soulPath);
     const userProfile = loadUserProfile(this.contextOptions?.userProfilePath);
@@ -2327,7 +2330,7 @@ export class SingleFlightTaskQueue {
       }
     }
     const projectMemory = input.project
-      ? selectProjectNotes(this.projectMemoryPath(input.project), input.task.prompt)
+      ? selectProjectNotes(this.projectMemoryPath(input.project), input.task.prompt, input.seenNotes)
       : null;
     const savedLessons = await this.loadSavedLessons(input.task, projectScope);
     const block = formatAssistantContextBlock({
@@ -2781,7 +2784,7 @@ export class SingleFlightTaskQueue {
       const focus = (event.options.focus ?? '').trim();
       const learnPrompt = [
         'Rà soát lại các lượt hội thoại gần đây trong `thread_history` của phiên này để rút trích các quy ước, sửa lỗi hoặc bài học tái sử dụng được:',
-        '- Đặt quyết định kèm lý do, quy tắc và lệnh đã chạy được của project (<= 280 chars, tối đa 3 mục, đọc riêng vẫn hiểu) vào `memoryProposals`; mục áp dụng cho mọi project thì bắt đầu bằng `[global] `.',
+        '- Đặt quyết định kèm lý do, quy tắc, lệnh đã chạy được và cách đã thử nhưng hỏng của project (<= 280 chars, tối đa 3 mục, đọc riêng vẫn hiểu) vào `memoryProposals`; quy tắc phải luôn tuân theo thì bắt đầu bằng `[rule] `, mục chủ máy nói áp dụng cho mọi project thì bắt đầu bằng `[global] `.',
         '- Đặt các thói quen lâu dài của chủ máy (nếu có rõ ràng) vào `habitProposals`.',
         '- Đặt các bài học kỹ thuật / engineering patterns đã kiểm chứng (tối đa 2 mục gồm `title`, `content`, `tags`, `verified`) vào `lessonProposals`.',
         ...(focus ? [`Tập trung rút trích về: ${focus}`] : []),
@@ -5243,9 +5246,17 @@ export class SingleFlightTaskQueue {
       for (const other of this.activeTasks.values()) {
         other.peakConcurrency = Math.max(other.peakConcurrency, this.activeTasks.size);
       }
-      const contextBlock = !effectiveConversationId
-        ? await this.buildAssistantContext({ task, project: resolveTaskProject(this.store, task), tier: effectiveTier })
-        : undefined;
+      const noteProject = resolveTaskProject(this.store, task);
+      const sessionNotesKey = `${task.threadId ?? task.id}:${convDriverKey}`;
+      const seenNotes = new Set(effectiveConversationId ? this.sessionNotes.get(sessionNotesKey) : []);
+      let contextBlock: string | undefined;
+      if (!effectiveConversationId) {
+        contextBlock = await this.buildAssistantContext({ task, project: noteProject, tier: effectiveTier, seenNotes });
+      } else if (noteProject) {
+        // The session has the rest already; it may lack notes other threads saved or this message is about.
+        const projectMemory = selectProjectNotes(this.projectMemoryPath(noteProject), task.prompt, seenNotes);
+        if (projectMemory) contextBlock = formatAssistantContextBlock({ projectMemory, skills: [] });
+      }
 
       const targetChannelId = task.threadId ?? task.channelId;
       let canPostDirectProgressCard = Boolean(targetChannelId && this.notifier?.sendMessageToChannel);
@@ -5854,6 +5865,8 @@ export class SingleFlightTaskQueue {
               }
             }
           }
+          // Kept only now: a run that failed may never have reached the session.
+          if (task.threadId && !isMetaTask && !isParallelIsolated) this.sessionNotes.set(sessionNotesKey, seenNotes);
           if (outcome.memoryProposals && outcome.memoryProposals.length > 0) {
             if (RADAR_RESEARCH_TASK_SOURCES.has(task.source)) {
               this.onLog(
@@ -5869,6 +5882,7 @@ export class SingleFlightTaskQueue {
                 try {
                   if (memoryProject && !global) {
                     const saved = addProjectMemoryEntry(candidate, this.projectMemoryPath(memoryProject));
+                    seenNotes.add(saved.entry);
                     if (saved.added) {
                       this.onLog(
                         'info',
