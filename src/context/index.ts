@@ -31,6 +31,7 @@ export {
   PersonalMemoryError,
   addPersonalMemoryEntry,
   addProjectMemoryEntry,
+  splitGlobalNote,
   compactPersonalMemory,
   inspectPersonalMemoryHealth,
   loadPersonalMemory,

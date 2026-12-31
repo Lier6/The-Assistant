@@ -78,6 +78,7 @@ import {
   PersonalMemoryError,
   addPersonalMemoryEntry,
   addProjectMemoryEntry,
+  splitGlobalNote,
   addUserProfileEntry,
   compactPersonalMemory,
   auditSkills,
@@ -2780,7 +2781,7 @@ export class SingleFlightTaskQueue {
       const focus = (event.options.focus ?? '').trim();
       const learnPrompt = [
         'Rà soát lại các lượt hội thoại gần đây trong `thread_history` của phiên này để rút trích các quy ước, sửa lỗi hoặc bài học tái sử dụng được:',
-        '- Đặt các ghi chú cá nhân / quy tắc vận hành ngắn (<= 280 chars, tối đa 3 mục) vào `memoryProposals`.',
+        '- Đặt quyết định kèm lý do, quy tắc và lệnh đã chạy được của project (<= 280 chars, tối đa 3 mục, đọc riêng vẫn hiểu) vào `memoryProposals`; mục áp dụng cho mọi project thì bắt đầu bằng `[global] `.',
         '- Đặt các thói quen lâu dài của chủ máy (nếu có rõ ràng) vào `habitProposals`.',
         '- Đặt các bài học kỹ thuật / engineering patterns đã kiểm chứng (tối đa 2 mục gồm `title`, `content`, `tags`, `verified`) vào `lessonProposals`.',
         ...(focus ? [`Tập trung rút trích về: ${focus}`] : []),
@@ -5862,10 +5863,11 @@ export class SingleFlightTaskQueue {
               );
             } else {
               const memoryProject = resolveTaskProject(this.store, task);
-              for (const candidate of outcome.memoryProposals) {
+              for (const proposal of outcome.memoryProposals) {
+                const { text: candidate, global } = splitGlobalNote(proposal);
                 const memPath = this.contextOptions?.personalMemoryPath;
                 try {
-                  if (memoryProject) {
+                  if (memoryProject && !global) {
                     const saved = addProjectMemoryEntry(candidate, this.projectMemoryPath(memoryProject));
                     if (saved.added) {
                       this.onLog(
@@ -6934,9 +6936,10 @@ export class SingleFlightTaskQueue {
         const memoryProject = bundle.projectId ? this.store.getProject(bundle.projectId) : null;
         for (const item of bundle.memoryItems) {
           try {
-            const added = memoryProject
-              ? addProjectMemoryEntry(item, this.projectMemoryPath(memoryProject))
-              : addPersonalMemoryEntry(item, this.contextOptions?.personalMemoryPath);
+            const { text, global } = splitGlobalNote(item);
+            const added = memoryProject && !global
+              ? addProjectMemoryEntry(text, this.projectMemoryPath(memoryProject))
+              : addPersonalMemoryEntry(text, this.contextOptions?.personalMemoryPath);
             if (added.added) savedMem += 1;
           } catch (err) {
             notes.push(`MEMORY.md lỗi: ${redactSecrets(err instanceof Error ? err.message : String(err))}`);

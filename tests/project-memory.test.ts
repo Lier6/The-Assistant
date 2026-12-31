@@ -29,17 +29,18 @@ test('A full project memory archives its oldest notes instead of refusing new on
 
   const kept = loadPersonalMemory(file)!;
   assert.ok(kept.charCount <= MAX_PERSONAL_MEMORY_CHARS);
-  assert.equal(kept.entries.at(-1), notes.at(-1));
+  const undated = (e: string) => e.replace(/ \(\d{4}-\d{2}-\d{2}\)$/, '');
+  assert.equal(undated(kept.entries.at(-1)!), notes.at(-1));
   const archived = fs.readFileSync(path.join(path.dirname(file), 'MEMORY.archive.md'), 'utf8')
     .trim().split('\n').map((l) => l.replace(/^- /, ''));
-  assert.deepEqual([...archived, ...kept.entries], notes, 'every note is still on disk, in order');
+  assert.deepEqual([...archived, ...kept.entries].map(undated), notes, 'every note is still on disk, in order');
 });
 
 test('Long project notes are narrowed to the newest and the relevant ones, archive included', (t) => {
   const file = resolveProjectMemoryPath('proj_a', path.join(tmpDir(t), 'MEMORY.md'));
   assert.equal(selectProjectNotes(file, 'x'), null);
-  addProjectMemoryEntry('Máy in dùng nhựa PETG, sấy 6 giờ trước khi in.', file);
-  assert.equal(selectProjectNotes(file, 'deploy'), '- Máy in dùng nhựa PETG, sấy 6 giờ trước khi in.', 'short notes go whole');
+  addProjectMemoryEntry('Máy in dùng nhựa PETG, sấy 6 giờ trước khi in.', file, new Date(2026, 11, 31));
+  assert.equal(selectProjectNotes(file, 'deploy'), '- Máy in dùng nhựa PETG, sấy 6 giờ trước khi in. (2026-12-31)', 'short notes go whole');
   for (let i = 0; i < 60; i += 1) addProjectMemoryEntry(`Topic${i} keeps setting ${i}: ${'z'.repeat(150)}`, file);
   assert.ok(!loadPersonalMemory(file)!.entries.some((e) => e.includes('PETG')), 'the first note was archived');
 
@@ -54,6 +55,13 @@ test('Long project notes are narrowed to the newest and the relevant ones, archi
   assert.doesNotMatch(selectProjectNotes(file, 'tiếp tục')!, /PETG/);
 });
 
+test('Saving the same note on another day does not add it twice', (t) => {
+  const file = resolveProjectMemoryPath('proj_a', path.join(tmpDir(t), 'MEMORY.md'));
+  assert.equal(addProjectMemoryEntry('Deploy with make ship.', file, new Date(2026, 0, 1)).added, true);
+  assert.equal(addProjectMemoryEntry('Deploy with make ship.', file, new Date(2026, 5, 1)).duplicate, true);
+  assert.equal(addProjectMemoryEntry('x'.repeat(320), file).added, true, 'a note at the limit is kept, undated');
+});
+
 test('Project ids cannot escape the memory folder', () => {
   assert.throws(() => resolveProjectMemoryPath('../x', '/tmp/MEMORY.md'));
 });
@@ -64,7 +72,7 @@ test('A finished task saves to its project even when the shared file is full, an
   t.after(() => store.close());
   const memPath = path.join(dir, 'memory', 'MEMORY.md');
   fs.mkdirSync(path.dirname(memPath), { recursive: true });
-  for (let i = 0; i < 24; i += 1) addPersonalMemoryEntry(`Shared ${i}: ${'s'.repeat(225)}`, memPath);
+  for (let i = 0; i < 23; i += 1) addPersonalMemoryEntry(`Shared ${i}: ${'s'.repeat(225)}`, memPath);
   const sharedBefore = fs.readFileSync(memPath, 'utf8');
 
   const project = (name: string, channelId: string) => {
@@ -97,7 +105,7 @@ test('A finished task saves to its project even when the shared file is full, an
           fallbackUsed: false,
           stepOutcome: {
             outcome: 'auto_approved', runId: `run-${contexts.length}`, summary: 'ok', reply: 'done',
-            memoryProposals: contexts.length === 1 ? [`Alpha builds with make. ${'x'.repeat(200)}`] : [],
+            memoryProposals: contexts.length === 1 ? [`Alpha builds with make. ${'x'.repeat(200)}`, '[global] Answer in Vietnamese.'] : [],
           },
         };
       },
@@ -121,7 +129,8 @@ test('A finished task saves to its project even when the shared file is full, an
   await run(alpha);
   await run(beta);
 
-  assert.equal(fs.readFileSync(memPath, 'utf8'), sharedBefore, 'shared notes untouched');
+  const sharedAfter = fs.readFileSync(memPath, 'utf8');
+  assert.equal(sharedAfter, `${sharedBefore}- Answer in Vietnamese.\n`, 'only the [global] note goes to the shared file');
   assert.equal(loadPersonalMemory(resolveProjectMemoryPath(alpha.id, memPath))?.entries.length, 1);
   assert.ok(contexts[1]!.includes('Alpha builds with make'), 'next task of the project sees the note');
   assert.ok(!contexts[2]!.includes('Alpha builds with make'), 'other projects do not');
@@ -135,8 +144,8 @@ test('A finished task saves to its project even when the shared file is full, an
   const view = await queue.handleSlashCommand({ ...event, options: { action: 'view' } } as never);
   assert.match(view.content!, /Memory của alpha[\s\S]*Alpha builds with make[\s\S]*dùng chung/);
   assert.equal(view.split, true, 'long memory is sent in parts, not cut');
-  assert.ok(view.content!.includes('Shared 23:'));
+  assert.ok(view.content!.includes('Shared 22:'));
   await queue.handleSlashCommand({ ...event, options: { action: 'remove', match: 'alpha builds' } } as never);
   assert.equal(loadPersonalMemory(resolveProjectMemoryPath(alpha.id, memPath))?.entries.length, 0);
-  assert.equal(fs.readFileSync(memPath, 'utf8'), sharedBefore);
+  assert.equal(fs.readFileSync(memPath, 'utf8'), sharedAfter);
 });

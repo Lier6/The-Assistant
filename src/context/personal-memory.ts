@@ -5,6 +5,7 @@ import path from 'node:path';
 import { containsSecretMaterial, redactSecrets } from '../policy/redact.ts';
 
 export const MAX_PERSONAL_MEMORY_CHARS = 6000;
+const MAX_ENTRY_CHARS = 320;
 const PROJECT_ARCHIVE_FILE = 'MEMORY.archive.md';
 export const MEMORY_NEAR_CAP_RATIO = 0.8;
 
@@ -138,8 +139,11 @@ function expandHome(raw: string, homeDir: string): string {
   return trimmed;
 }
 
+const SAVED_DATE_RE = / \(\d{4}-\d{2}-\d{2}\)$/;
+
 function normalizeForSimilarity(entry: string): string {
   return entry
+    .replace(SAVED_DATE_RE, '')
     .normalize('NFC')
     .toLowerCase()
     .replace(/\s+/g, ' ')
@@ -230,10 +234,10 @@ export function validatePersonalMemoryText(rawText: string): string {
   if (!cleaned) {
     throw new PersonalMemoryError('INVALID_INPUT', 'MEMORY.md entry cannot be empty.');
   }
-  if (cleaned.length > 320) {
+  if (cleaned.length > MAX_ENTRY_CHARS) {
     throw new PersonalMemoryError(
       'INVALID_INPUT',
-      `Single MEMORY.md entry is too long (${cleaned.length} chars; max 320).`,
+      `Single MEMORY.md entry is too long (${cleaned.length} chars; max ${MAX_ENTRY_CHARS}).`,
     );
   }
   if (containsSecretMaterial(cleaned) || EXTRA_SECRET_PATTERNS.some((re) => re.test(cleaned))) {
@@ -457,15 +461,20 @@ export function addPersonalMemoryEntry(
 export function addProjectMemoryEntry(
   rawText: string,
   projectMemoryPath: string,
+  now: Date = new Date(),
 ): AddPersonalMemoryEntryResult & { archivedCount: number } {
+  // Dated, so a reader can tell which of two conflicting notes is current.
+  const clean = validatePersonalMemoryText(rawText);
+  const dated = `${clean} (${now.toLocaleDateString('sv-SE')})`;
+  const text = SAVED_DATE_RE.test(clean) || dated.length > MAX_ENTRY_CHARS ? clean : dated;
   const isFull = (err: unknown) => err instanceof PersonalMemoryError && err.code === 'MEMORY_FULL';
   try {
-    return { ...addPersonalMemoryEntry(rawText, projectMemoryPath), archivedCount: 0 };
+    return { ...addPersonalMemoryEntry(text, projectMemoryPath), archivedCount: 0 };
   } catch (err) {
     if (!isFull(err)) throw err;
   }
   compactPersonalMemory(projectMemoryPath);
-  const entry = validatePersonalMemoryText(rawText);
+  const entry = validatePersonalMemoryText(text);
   const entries = loadPersonalMemory(projectMemoryPath)?.entries ?? [];
   let drop = 0;
   while (
@@ -478,7 +487,13 @@ export function addProjectMemoryEntry(
     fs.appendFileSync(archivePath, entries.slice(0, drop).map((e) => `- ${e}\n`).join(''), 'utf8');
     writeFileAtomic(projectMemoryPath, formatMemoryDocument(entries.slice(drop)));
   }
-  return { ...addPersonalMemoryEntry(rawText, projectMemoryPath), archivedCount: drop };
+  return { ...addPersonalMemoryEntry(text, projectMemoryPath), archivedCount: drop };
+}
+
+/** A worker marks a note that applies everywhere with a leading `[global]`; the rest belong to the project. */
+export function splitGlobalNote(raw: string): { text: string; global: boolean } {
+  const text = raw.replace(/^\s*\[global\]\s*/i, '');
+  return { text, global: text !== raw };
 }
 
 /** Up to this size a project's notes are sent whole; above it only the ones that fit the request. */
@@ -487,7 +502,10 @@ const ALWAYS_SENT_NEWEST_NOTES = 5;
 
 function noteWords(text: string): Set<string> {
   const plain = text.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/g, 'd');
-  return new Set(plain.match(/[a-z0-9]{2,}/g) ?? []);
+  const words = plain.match(/[a-z0-9]+/g) ?? [];
+  // Pairs matter in Vietnamese: "bộ" and "nhớ" are common, "bộ nhớ" is a topic.
+  const pairs = words.slice(1).map((word, i) => `${words[i]} ${word}`);
+  return new Set([...words.filter((w) => w.length > 1), ...pairs]);
 }
 
 /**
@@ -528,7 +546,7 @@ export function selectProjectNotes(projectMemoryPath: string, prompt: string): s
   picked.sort((a, b) => a.index - b.index);
   const files = [projectMemoryPath, ...(archived.length > 0 ? [archivePath] : [])].join(' and ');
   return [
-    `Showing ${picked.length} of ${notes.length} notes. If past decisions may matter here, search the rest (read-only): ${files}`,
+    `Showing ${picked.length} of ${notes.length} notes. If past decisions may matter here, read the rest (never edit): ${files}`,
     ...picked.map((n) => `- ${n.note}`),
   ].join('\n');
 }
