@@ -386,6 +386,34 @@ function withRateLimitRetry(fetchImpl: FetchLike): FetchLike {
   };
 }
 
+const EDIT_MESSAGE_MAX_ATTEMPTS = 3;
+const EDIT_MESSAGE_RETRY_BASE_MS = 250;
+
+/**
+ * Retries idempotent Discord message edits on transient network errors (such as dropped
+ * keep-alive sockets / "fetch failed") and 5xx responses, with bounded backoff.
+ */
+async function fetchIdempotentWithRetry(
+  fetchImpl: FetchLike,
+  url: string,
+  init: RequestInit,
+): Promise<Awaited<ReturnType<FetchLike>>> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      const res = await fetchImpl(url, init);
+      if (res.ok || res.status < 500 || attempt >= EDIT_MESSAGE_MAX_ATTEMPTS) {
+        return res;
+      }
+      await res.text().catch(() => '');
+    } catch (err) {
+      if (isAbortError(err) || attempt >= EDIT_MESSAGE_MAX_ATTEMPTS) {
+        throw err;
+      }
+    }
+    await sleepWithAbort(EDIT_MESSAGE_RETRY_BASE_MS * 2 ** (attempt - 1), init.signal ?? undefined);
+  }
+}
+
 export class DiscordGatewayClient implements HitlNotifier {
   private readonly config: DiscordConfig;
   private readonly onHitlDecision: DiscordGatewayClientOptions['onHitlDecision'];
@@ -921,7 +949,7 @@ export class DiscordGatewayClient implements HitlNotifier {
     const url = `${this.config.apiBaseUrl}/channels/${targetChannelId}/messages/${targetMessageId}`;
     const body = this.normalizeOutboundMessagePayload(payload);
     try {
-      const res = await this.fetchImpl(url, {
+      const res = await fetchIdempotentWithRetry(this.fetchImpl, url, {
         method: 'PATCH',
         headers: {
           Authorization: `Bot ${this.config.botToken}`,
@@ -1369,7 +1397,7 @@ export class DiscordGatewayClient implements HitlNotifier {
     }
     const url = `${this.config.apiBaseUrl}/webhooks/${appId}/${interactionToken}/messages/@original`;
     try {
-      const res = await this.fetchImpl(url, {
+      const res = await fetchIdempotentWithRetry(this.fetchImpl, url, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
