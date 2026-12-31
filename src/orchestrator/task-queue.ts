@@ -188,6 +188,24 @@ import {
   resolveRadarLang,
 } from './radar-localize.ts';
 import { SkillProposals, skillDiscoveryOptions } from './skill-proposals.ts';
+import {
+  LOOK_BACK_DAYS,
+  SELF_IMPROVE_EVERY_DAYS,
+  SELF_IMPROVE_SOURCE,
+  buildSelfImprovePrompt,
+  checkSelfChange,
+  collectSelfEvidence,
+  deployHint,
+  describeChanges,
+  findSelfRepo,
+  isSelfImproveDue,
+  listProblems,
+  loadSelfImproveState,
+  readTarget,
+  recordSelfChange,
+  saveSelfImproveState,
+  type Problem,
+} from './self-improve.ts';
 import { findProjectByWorkdir, projectMemoryScope, resolveCandidateOrigin, resolveTaskProject } from './project-origin.ts';
 
 function applyWorkflowPrompt(rawPrompt: string, workflow?: NaturalWorkflow): string {
@@ -2289,6 +2307,77 @@ export class SingleFlightTaskQueue {
     return formatSkillAudit(findings, shared.length + projects.reduce((n, p) => n + p.skills.length, 0));
   }
 
+  private enqueueSelfImprove(channelId: string, requestedBy: string, focus: string): TaskQueueRecord {
+    const repo = findSelfRepo(this.store, this.workdirPolicy);
+    if (!repo) throw new Error('Không tìm thấy repo code của bot trong các thư mục được phép.');
+    const task = this.enqueueFromCommand({
+      prompt: buildSelfImprovePrompt(focus),
+      workdir: repo,
+      mode: 'turbo',
+      isolation: 'worktree',
+      requestedTier: 'high',
+      splitStrategy: 'single',
+      source: SELF_IMPROVE_SOURCE,
+      requestedBy,
+      channelId,
+    });
+    saveSelfImproveState(this.store, { ...loadSelfImproveState(this.store), lastRunAt: new Date(this.nowFn()).toISOString() });
+    return task;
+  }
+
+  /** Starts the weekly run when the owner turned it on, there is something to fix and the bot is idle. */
+  async runDueSelfImprove(): Promise<boolean> {
+    if (this.activeTasks.size > 0 || this.store.getDaemonPaused() || this.store.listPendingHitl().length > 0) return false;
+    const { autoChannelId } = loadSelfImproveState(this.store);
+    const repo = autoChannelId ? findSelfRepo(this.store, this.workdirPolicy) : null;
+    if (!autoChannelId || !repo || !(await isSelfImproveDue(this.store, repo, this.nowFn()))) return false;
+    this.enqueueSelfImprove(autoChannelId, 'auto', '');
+    return true;
+  }
+
+  /** Tests a finished self-improvement and tells the owner whether it may go live. */
+  private async finishSelfImprove(
+    task: TaskQueueRecord,
+    worktreeId: string | undefined,
+    reply: string,
+    problems: readonly Problem[],
+    signal: AbortSignal,
+  ): Promise<void> {
+    const { target, text } = readTarget(reply, problems);
+    const wt = worktreeId ? this.store.getWorktree(worktreeId) : null;
+    if (!wt) throw new Error('Self-improvement ran without a worktree.');
+    const send = (message: string) => this.sendMarkdownToChannel(task.channelId, message, wt.worktreePath);
+    await send('🧪 Bot đang tự chạy lại toàn bộ test trên bản sửa…');
+    const check = await checkSelfChange(wt, { signal });
+    if (!check.changed) {
+      await send(`🛠️ Lần này bot không sửa gì trong code của mình.\n${text}`);
+      return;
+    }
+    const ready = check.blockers.length === 0;
+    recordSelfChange(this.store, {
+      at: new Date(this.nowFn()).toISOString(),
+      branch: wt.branchName,
+      sha: check.sha,
+      target: target?.signature ?? null,
+      before: target?.count ?? 0,
+      ready,
+      summary: truncate(text.split('\n').find((l) => l.trim())?.trim() ?? 'không có mô tả', 160),
+    });
+    this.onLog('info', 'self_improve_checked', `Self-improvement ${wt.branchName}: ready=${ready}, files=${check.files.length} (task ${task.id}).`);
+    const known = check.knownFailures.length > 0
+      ? ` (${check.knownFailures.length} test vốn đã hỏng ở bản hiện tại)`
+      : '';
+    const mention = task.requestedBy === 'auto' ? this.notifyUserIds.map((id) => `<@${id}> `).join('') : '';
+    await send([
+      ready
+        ? `${mention}🛠️ **Bot đã tự sửa code của mình**, test đều qua${known}.`
+        : `${mention}⚠️ **Bot đã thử tự sửa code nhưng bản này chưa được triển khai**: ${check.blockers.join('; ')}.`,
+      text,
+      `Nhánh \`${wt.branchName}\`, ${check.files.length} file: ${truncate(check.files.map((f) => `\`${f}\``).join(', '), 600)}`,
+      ready ? `Đồng ý thì chạy:\n${deployHint(wt.repoWorkdir, wt.branchName)}` : 'Xem kỹ diff rồi tự quyết định, hoặc bỏ nhánh này.',
+    ].filter(Boolean).join('\n\n'));
+  }
+
   private projectMemoryPath(project: Pick<ProjectRecord, 'id'>): string {
     return resolveProjectMemoryPath(project.id, this.contextOptions?.personalMemoryPath);
   }
@@ -2826,6 +2915,51 @@ export class SingleFlightTaskQueue {
       return {
         content: `🗜️ Đang nén ngữ cảnh thread này (task \`${task.id}\`, ${turns.length} lượt)...`,
       };
+    }
+
+    if (cmd === 'improve') {
+      const action = (event.options.action ?? 'run').trim().toLowerCase() || 'run';
+      try {
+        const repo = findSelfRepo(this.store, this.workdirPolicy);
+        if (!repo) throw new Error('Không tìm thấy repo code của bot trong các thư mục được phép.');
+        const state = loadSelfImproveState(this.store);
+        if (action === 'run') {
+          const task = this.enqueueSelfImprove(event.channelId, event.userId, (event.options.focus ?? '').trim());
+          return {
+            content: `🛠️ Bot bắt đầu tìm và sửa một điểm trong code của mình (task \`${task.id}\`). Kết quả nằm trên nhánh riêng, bạn duyệt rồi mới triển khai.`,
+          };
+        }
+        if (action === 'auto-on' || action === 'auto-off') {
+          const on = action === 'auto-on';
+          if (on) this.assertWorktreeIsolationReady('worktree');
+          saveSelfImproveState(this.store, { ...state, autoChannelId: on ? event.channelId : null });
+          return {
+            content: on
+              ? `✅ Khi rảnh và có lỗi lặp lại, bot tự sửa code tối đa một lần mỗi ${SELF_IMPROVE_EVERY_DAYS} ngày và báo ở kênh này. Bot không tự triển khai.`
+              : '✅ Đã tắt tự sửa code hằng tuần. Vẫn chạy tay được bằng `/improve`.',
+          };
+        }
+        if (action === 'status') {
+          const now = this.nowFn();
+          const problems = listProblems(this.store, now - LOOK_BACK_DAYS * 24 * 60 * 60_000).slice(0, 8);
+          const changes = await describeChanges(this.store, repo, now);
+          return {
+            split: true,
+            ephemeral: true,
+            content: redactSecrets([
+              `**Tự sửa code:** tự chạy hằng tuần đang ${state.autoChannelId ? `bật ở <#${state.autoChannelId}>` : 'tắt'}.`,
+              `**Lỗi trong ${LOOK_BACK_DAYS} ngày qua:**`,
+              ...(problems.length > 0 ? problems.map((p) => `- ${p.count} lần: ${p.signature}`) : ['- không có']),
+              '**Các lần đã sửa:**',
+              ...(changes.length > 0 ? changes.map((c) => `- ${c}`) : ['- chưa có']),
+            ].join('\n')),
+          };
+        }
+        return { content: `Invalid /improve action "${action}". Allowed: run, status, auto-on, auto-off.`, ephemeral: true };
+      } catch (err) {
+        const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+        return { content: `Không chạy được /improve: ${safeMsg}`, ephemeral: true };
+      }
     }
 
     if (cmd === 'learn') {
@@ -5582,6 +5716,9 @@ export class SingleFlightTaskQueue {
               return undefined;
             })
           : undefined;
+        const selfEvidence = task.source === SELF_IMPROVE_SOURCE
+          ? await collectSelfEvidence(this.store, task.workdir, this.nowFn())
+          : undefined;
         const usageRunStartedAtMs = this.nowFn();
         const usageSteps: StepUsageInfo[] = [];
         let result: Awaited<ReturnType<TaskExecutionEngine['executeTask']>> | undefined;
@@ -5619,6 +5756,7 @@ export class SingleFlightTaskQueue {
           },
           ...(effectiveConversationId ? { conversationId: effectiveConversationId } : {}),
           ...(contextBlock ? { contextBlock } : {}),
+          ...(selfEvidence ? { untrustedInputs: selfEvidence.inputs } : {}),
           ...(task.source === 'discord:learn' ? { deferLessonPersistence: true } : {}),
           conversational: isThreadChat,
           allowPlainTextChatFallback: isThreadChat,
@@ -6448,6 +6586,19 @@ export class SingleFlightTaskQueue {
             }).catch((err) => {
               const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
               this.onLog('warn', 'repo_followup_failed', `Review follow-up failed for ${task.id}: ${safeMsg}`);
+            });
+          }
+          if (selfEvidence) {
+            await this.finishSelfImprove(
+              task,
+              result.preparedWorktree?.worktreeId,
+              outcome.reply ?? outcome.summary ?? '',
+              selfEvidence.problems,
+              controller.signal,
+            ).catch(async (err) => {
+              const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+              this.onLog('warn', 'self_improve_check_failed', `Self-improvement ${task.id} not checked: ${safeMsg}`);
+              await this.sendMarkdownToChannel(task.channelId, `⚠️ Không kiểm tra được bản tự sửa (task \`${task.id}\`): ${safeMsg}`);
             });
           }
           await this.notifyResult(followup, task.threadId, `Task \`${task.id}\` **completed**: ${summary}`);

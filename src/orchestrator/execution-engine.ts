@@ -7,7 +7,7 @@ import {
 } from '../adapters/quota-classifier.ts';
 import { normalizeClaudeModel } from '../adapters/claude-code-cli-adapter.ts';
 import type { AdapterRegistry } from '../adapters/registry.ts';
-import { AdapterError, type WorkerAdapter, type WorkerUsage } from '../adapters/types.ts';
+import { AdapterError, type UntrustedTaskInput, type WorkerAdapter, type WorkerUsage } from '../adapters/types.ts';
 import { redactSecrets } from '../policy/redact.ts';
 import {
   isPathInsideRoot,
@@ -101,6 +101,8 @@ export interface ExecuteTaskInput {
   disableSlashCommands?: boolean;
   deferLessonPersistence?: boolean;
   contextBlock?: string;
+  /** Data for the worker to read, never instructions. */
+  untrustedInputs?: readonly UntrustedTaskInput[];
   conversational?: boolean;
   allowPlainTextChatFallback?: boolean;
   onProgress?: (detail: string) => void;
@@ -1331,7 +1333,9 @@ export class TaskExecutionEngine {
       return {
         runId: runId!,
         prompt: history ? `${stepPrompt}\n\n${threadHistoryNote(history)}` : stepPrompt,
-        ...(history ? { untrustedInputs: [history] } : {}),
+        ...(history || input.untrustedInputs
+          ? { untrustedInputs: [...(input.untrustedInputs ?? []), ...(history ? [history] : [])] }
+          : {}),
         cwd: effectiveCwd,
         ...(preparedWorktree ? { worktreeBranch: preparedWorktree.branch } : {}),
         ...(input.extraDirs && input.extraDirs.length > 0 ? { extraDirs: input.extraDirs } : {}),

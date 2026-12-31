@@ -3933,6 +3933,14 @@ export class AssistantStore {
     return rows.map(mapLog);
   }
 
+  /** Warnings and errors since `sinceIso`, newest first. */
+  listProblemLogs(sinceIso: string, limit = 20_000): EventLogRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM event_logs WHERE level IN ('warn', 'error') AND created_at >= ? ORDER BY id DESC LIMIT ?")
+      .all(sinceIso, limit) as unknown as EventLogRow[];
+    return rows.map(mapLog);
+  }
+
   recordProjectUsageDelta(
     projectId: string,
     bucket: string,

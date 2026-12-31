@@ -468,7 +468,7 @@ test('Model setup panel excludes Haiku, caps options <= 25, handles unbound stat
     assert.equal(testRes.ephemeral, true);
     assert.match(String(testRes.embeds?.[0]?.title ?? ''), /0 Token/);
 
-    assert.equal(SLASH_COMMAND_NAMES.length, 15);
+    assert.equal(SLASH_COMMAND_NAMES.length, 16);
     store.close();
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

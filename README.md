@@ -25,6 +25,7 @@ Node.js 24+ · 0 npm dependencies · Outbound-only Discord · MIT License · Com
 - **Lightweight and private:** Node.js 24 with **0 npm packages**, outbound-only connection to Discord (no open ports unless you opt in to the GitHub webhook), your own `agy` / `claude` / `codex` accounts, and mobile-friendly rules in `config/SOUL.example.md` (each command in its own message, under a `----------bước 1----------` line, plus a 1-line Context & Quota Guard).
 - **Per-project memory:** notes from finished tasks go to `projects/<project-id>/MEMORY.md` beside the shared `MEMORY.md` (6,000 characters each), so cleaning up a worktree never loses them. Each note carries the date it was saved, so the newer one wins; preferences that hold in every project still go to the shared file. When the file is full, the oldest notes move to `MEMORY.archive.md`. Each new session gets its project's notes and the lessons saved in the core; past 2,500 characters of notes, only rules, the newest notes and the relevant ones are sent (archived ones included), with the file paths so the CLI can read the rest. A note starting with `[rule]` is always sent, even when the request does not mention it (up to 1,200 characters, newest first). When a thread continues, its running session also gets notes it has not seen: ones another thread just saved, or ones that match the new message.
 - **Self-tuning memory:** the CLI reports which notes helped with a task, and the bot keeps that request with the note (`MEMORY.usage.json`), so the note is found again when a later request uses other words. After every 15 new notes, a tidy task merges notes that repeat or update each other and retires expired ones. The bot skips changes that add unknown numbers, touch rules, retire a note that has helped, or make a note harder to find for earlier requests. Originals always stay in `MEMORY.retired.md`; tidy right away with `/memory maintain action:tidy`, revert with `action:untidy`.
+- **Improves its own code (`/improve`):** the bot gathers its own warnings and errors of the last 14 days, picks one worth fixing (or what you name in `focus`), fixes it in a worktree of its own repository, then **runs the whole test suite itself**. A change is held back when tests fail, when it brings no new test, edits existing tests, or touches command approval, safety or deployment code. The bot never merges or deploys: it sends you the description and the branch to merge. With `action:auto-on` it does this by itself when idle, at most once every 7 days and only for problems seen 3 times or more; `action:status` lists current problems and how much each merged change reduced its own.
 
 ---
 
@@ -96,6 +97,7 @@ Removing a worktree with uncommitted files, ignored files (such as `.env`) or un
 | Command | What it does |
 | --- | --- |
 | `/learn [focus]` | pull helpful personal notes, habits, and technical lessons from the thread into an approval card before saving. |
+| `/improve [run\|status\|auto-on\|auto-off] [focus]` | the bot finds and fixes one problem in its own code on a separate branch; you review and release it. |
 | `/memory <view\|add\|edit\|find\|profile\|maintain>` | manage personal `MEMORY.md`, search past chats (`find`), edit `USER.md` (`profile`), or tidy **the Core** lessons (`maintain`). |
 | `/skills <list\|audit\|candidates\|propose\|review\|preview\|decide>` | review and approve reusable AI skill guides. `audit` lists duplicate or misplaced skills (read-only); `decide` takes `scope:project\|shared`. |
 | `/radar <profile\|enable\|disable\|status\|scan\|list\|reset\|cleanup>` | find useful open-source repositories per project, read-only ([see below](#radar-per-project)). |
@@ -158,6 +160,7 @@ Inside any project-bound channel or thread, you can type plain English or Vietna
 | Bring your own CLI | off | `THE_ASSISTANT_CLI_ADAPTERS=<JSON file>` |
 | Scheduled memory maintenance | off | `THE_ASSISTANT_MEMORY_MAINTENANCE_HOURS` (needs an up-to-date `the-core`); revert with `/memory maintain action:undo` |
 | Automatic tidy of project notes | **on**, after every 15 new notes | `THE_ASSISTANT_MEMORY_TIDY_NOTES=0..500` (`0` = off); revert with `/memory maintain action:untidy` |
+| Weekly self-improvement | off | `/improve action:auto-on` in the channel that should get the results; stop with `action:auto-off` |
 
 **Key behaviors at a glance:**
 

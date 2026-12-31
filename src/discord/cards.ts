@@ -2288,7 +2288,7 @@ export function buildHelpEmbed(topic?: string, brandLabel = 'the Assistant'): Re
       },
       {
         name: '🎓 Học & Bộ nhớ (2 lệnh)',
-        value: '`/learn` _(rút trích bài học có thẻ duyệt)_ • `/memory` _(view/add/edit/find/profile/maintain)_',
+        value: '`/learn` _(rút trích bài học có thẻ duyệt)_ • `/improve` _(bot tự sửa code của nó, bạn triển khai)_ • `/memory` _(view/add/edit/find/profile/maintain)_',
       },
       {
         name: '🛠️ Tiện ích & Giám sát (5 lệnh)',

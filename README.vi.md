@@ -25,6 +25,7 @@ Node.js 24+ · 0 npm dependencies · Chỉ kết nối ra ngoài tới Discord �
 - **Nhẹ và riêng tư:** Node.js 24 với **0 gói npm**, chỉ kết nối *ra ngoài* tới Discord (không mở port, trừ khi bạn tự bật webhook GitHub), dùng tài khoản `agy` / `claude` / `codex` của bạn, kèm rule Discord gọn cho điện thoại ở `config/SOUL.example.md` (mỗi lệnh một tin nhắn, có dòng `----------bước 1----------` phía trên, 1 dòng Context & Quota Guard).
 - **Memory theo project:** ghi chú rút ra từ task được lưu vào `projects/<project-id>/MEMORY.md` cạnh `MEMORY.md` dùng chung (mỗi file tối đa 6000 ký tự), nên không mất khi worktree bị dọn. Mỗi mục có ngày lưu để biết mục nào mới hơn; sở thích áp dụng cho mọi project vẫn vào file chung. Khi đầy, mục cũ nhất chuyển sang `MEMORY.archive.md`. Mỗi phiên mới nhận lại ghi chú của project và các bài học đã lưu trong core; khi ghi chú dài quá 2500 ký tự, bot chỉ gửi quy tắc, các mục mới nhất và mục liên quan (kể cả trong file lưu trữ), kèm đường dẫn để CLI tự đọc phần còn lại. Mục bắt đầu bằng `[rule]` là quy tắc: luôn được gửi (tối đa 1200 ký tự, ưu tiên mục mới) dù yêu cầu không nhắc tới. Khi chat tiếp trong một thread, phiên đang chạy nhận thêm những ghi chú nó chưa thấy: mục thread khác vừa lưu, hoặc mục khớp với tin nhắn mới.
 - **Memory tự tối ưu:** CLI báo ghi chú nào đã giúp task; bot nhớ yêu cầu đó cùng ghi chú (`MEMORY.usage.json`) nên lần sau hỏi bằng từ khác vẫn tìm ra. Cứ 15 ghi chú mới, một task dọn sẽ gộp các mục trùng hoặc cập nhật nhau và cất mục hết đúng. Bot bỏ thay đổi nào thêm số lạ, đụng tới quy tắc, cất mục đã từng giúp task, hoặc làm khó tìm lại ghi chú cho các yêu cầu cũ. Bản gốc luôn còn trong `MEMORY.retired.md`; dọn ngay bằng `/memory maintain action:tidy`, hoàn tác bằng `action:untidy`.
+- **Tự sửa code (`/improve`):** bot gom cảnh báo và lỗi của chính nó trong 14 ngày, chọn một lỗi đáng sửa (hoặc điều bạn nêu ở `focus`), sửa trong worktree riêng của repo bot rồi **tự chạy lại toàn bộ test**. Bản sửa bị giữ lại nếu test hỏng, không có test mới, sửa test cũ, hoặc đụng tới phần duyệt lệnh, an toàn, triển khai. Bot không tự merge hay triển khai: nó gửi mô tả và tên nhánh để bạn merge. `action:auto-on` cho bot tự làm khi rảnh, tối đa một lần mỗi 7 ngày và chỉ khi có lỗi lặp lại từ 3 lần; `action:status` xem lỗi đang có và mỗi bản đã merge giúp giảm lỗi bao nhiêu.
 
 ---
 
@@ -96,6 +97,7 @@ Xóa worktree còn file chưa commit, file bị ignore (như `.env`) hoặc comm
 | Lệnh | Tác dụng |
 | --- | --- |
 | `/learn [focus]` | rút trích ghi chú cá nhân, thói quen và bài học kỹ thuật từ thread thành thẻ bấm duyệt trước khi lưu. |
+| `/improve [run\|status\|auto-on\|auto-off] [focus]` | bot tìm và sửa một lỗi trong code của chính nó trên nhánh riêng; bạn duyệt và triển khai. |
 | `/memory <view\|add\|edit\|find\|profile\|maintain>` | quản lý `MEMORY.md`, tìm hội thoại cũ (`find`), hồ sơ `USER.md` (`profile`), và bảo trì bài học của **the Core** (`maintain`). |
 | `/skills <list\|audit\|candidates\|propose\|review\|preview\|decide>` | xem và duyệt các hướng dẫn kỹ năng (skill) tái sử dụng. `audit` liệt kê skill trùng hoặc nên chuyển về project (chỉ đọc); `decide` có `scope:project\|shared`. |
 | `/radar <profile\|enable\|disable\|status\|scan\|list\|reset\|cleanup>` | tìm repo mã nguồn mở hữu ích theo từng project, chỉ đọc ([xem dưới](#radar-theo-project)). |
@@ -158,6 +160,7 @@ Trong kênh hoặc thread đã gắn project, bạn có thể nhắn tiếng Vi�
 | CLI tự khai báo | tắt | `THE_ASSISTANT_CLI_ADAPTERS=<file JSON>` |
 | Dọn memory định kỳ | tắt | `THE_ASSISTANT_MEMORY_MAINTENANCE_HOURS` (cần triển khai core trước); hoàn tác bằng `/memory maintain action:undo` |
 | Tự gộp ghi chú của project | **bật**, sau mỗi 15 ghi chú mới | `THE_ASSISTANT_MEMORY_TIDY_NOTES=0..500` (`0` = tắt); hoàn tác bằng `/memory maintain action:untidy` |
+| Bot tự sửa code hằng tuần | tắt | `/improve action:auto-on` tại kênh muốn nhận kết quả; tắt bằng `action:auto-off` |
 
 **Các hành vi chính cần nắm:**
 
