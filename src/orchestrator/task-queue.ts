@@ -77,6 +77,7 @@ import {
   MAX_USER_PROFILE_CHARS,
   PersonalMemoryError,
   addPersonalMemoryEntry,
+  addProjectMemoryEntry,
   addUserProfileEntry,
   compactPersonalMemory,
   auditSkills,
@@ -91,6 +92,8 @@ import {
   patchPersonalMemoryEntry,
   patchUserProfileEntry,
   removePersonalMemoryEntry,
+  resolveProjectMemoryPath,
+  selectProjectNotes,
   removeUserProfileEntry,
   validateUserProfileText,
   type AiSkillImpactReview,
@@ -1631,7 +1634,10 @@ export class SingleFlightTaskQueue {
     });
     if (this.notifier?.sendMessageToChannel) {
       const payload: Record<string, unknown> = {};
-      if (res.content) payload.content = res.content;
+      const parts = res.split ? splitDiscordReply(res.content, 1900).map((m) => m.content) : [res.content];
+      for (const part of parts.slice(0, -1)) await this.notifier.sendMessageToChannel(event.channelId, part);
+      const last = parts.at(-1);
+      if (last) payload.content = last;
       if (res.embeds && res.embeds.length > 0) payload.embeds = res.embeds;
       if (res.components && res.components.length > 0) payload.components = res.components;
       if (Object.keys(payload).length > 0) {
@@ -2267,6 +2273,32 @@ export class SingleFlightTaskQueue {
     return formatSkillAudit(findings, shared.length + projects.reduce((n, p) => n + p.skills.length, 0));
   }
 
+  private projectMemoryPath(project: Pick<ProjectRecord, 'id'>): string {
+    return resolveProjectMemoryPath(project.id, this.contextOptions?.personalMemoryPath);
+  }
+
+  /** Lessons are saved in the core's own store, which the handoff for the task folder never reads. */
+  private async loadSavedLessons(task: TaskQueueRecord, projectScope: string | undefined): Promise<string | null> {
+    if (!this.coreAdapter) return null;
+    try {
+      const { memory } = await this.coreAdapter.fetchHandoff({
+        query: task.prompt.slice(0, 300),
+        scope: projectScope ?? 'global',
+        limit: 5,
+      });
+      const lines = (memory?.hits ?? []).flatMap((hit) => {
+        const { title, filePath } = hit as { title?: unknown; filePath?: unknown };
+        if (typeof title !== 'string' || !title.trim()) return [];
+        return [`- ${title.trim()}${typeof filePath === 'string' && filePath ? ` (${filePath})` : ''}`];
+      });
+      return lines.length > 0 ? ['Read the file for details when a lesson applies.', ...lines].join('\n') : null;
+    } catch (err) {
+      const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+      this.onLog('warn', 'saved_lessons_skipped', `Saved lessons skipped for ${task.id}: ${safeMsg}`);
+      return null;
+    }
+  }
+
   private async buildAssistantContext(input: {
     task: TaskQueueRecord;
     project: ProjectRecord | null;
@@ -2293,10 +2325,16 @@ export class SingleFlightTaskQueue {
         this.onLog('warn', 'assistant_core_handoff_skipped', `Core handoff skipped for ${input.task.id}: ${safeMsg}`);
       }
     }
+    const projectMemory = input.project
+      ? selectProjectNotes(this.projectMemoryPath(input.project), input.task.prompt)
+      : null;
+    const savedLessons = await this.loadSavedLessons(input.task, projectScope);
     const block = formatAssistantContextBlock({
       soul: soul?.content ?? null,
       userProfile: userProfile?.content ?? null,
       personalMemory: personalMemory?.content ?? null,
+      projectMemory,
+      savedLessons,
       skills,
       coreHandoffText,
       projectName: input.project?.name,
@@ -4171,8 +4209,30 @@ export class SingleFlightTaskQueue {
       const memoryPath = this.contextOptions?.personalMemoryPath;
 
       try {
+        const usesProject = ['view', 'patch', 'remove'].includes(action);
+        const { project } = usesProject ? await this.resolveProjectForChannelAsync(event.channelId) : { project: null };
+        const projectPath = project ? this.projectMemoryPath(project) : null;
+        // In a project channel, edits hit the project's own notes when they match, else the shared ones.
+        const editPath = projectPath
+          && loadPersonalMemory(projectPath)?.entries.some((e) => e.toLowerCase().includes(match.toLowerCase()))
+          ? projectPath
+          : memoryPath;
         if (action === 'view') {
           const snapshot = loadPersonalMemory(memoryPath);
+          const own = projectPath ? loadPersonalMemory(projectPath) : null;
+          if (project && own && own.entries.length > 0) {
+            const shared = snapshot?.entries.map((e) => `- ${e}`).join('\n') || '- (trống)';
+            return {
+              split: true,
+              content: redactSecrets([
+                `**Memory của ${project.name}** (${own.charCount}/${own.maxChars} chars)`,
+                ...own.entries.map((e) => `- ${e}`),
+                `**MEMORY.md dùng chung** (${snapshot?.charCount ?? 0}/${MAX_PERSONAL_MEMORY_CHARS} chars)`,
+                shared,
+              ].join('\n')),
+              ephemeral: true,
+            };
+          }
           if (!snapshot || snapshot.entries.length === 0) {
             return {
               content: `MEMORY.md is empty (0/${MAX_PERSONAL_MEMORY_CHARS} chars). Use \`/memory action:add text:<note>\` to save personal/operational notes.`,
@@ -4185,6 +4245,7 @@ export class SingleFlightTaskQueue {
             ? `\n⚠️ Sắp đầy trần (${health.usedPercent}%). Nên chạy \`/memory action:compact\` hoặc \`/memory action:audit\` để dọn.`
             : '';
           return {
+            split: true,
             content: redactSecrets(
               `**Personal MEMORY.md** (${snapshot.charCount}/${snapshot.maxChars} chars • ${health.usedPercent}%)\n${body}${warnLine}`,
             ),
@@ -4215,7 +4276,7 @@ export class SingleFlightTaskQueue {
           if (!match || !text.trim()) {
             return { content: 'Usage: `/memory action:patch match:<substring> text:<new note>`', ephemeral: true };
           }
-          const patched = patchPersonalMemoryEntry(match, text, memoryPath);
+          const patched = patchPersonalMemoryEntry(match, text, editPath);
           this.onLog('info', 'personal_memory_patched', `Patched MEMORY.md entry (${patched.charCount}/${patched.maxChars}) by ${event.userId}.`);
           return {
             content: redactSecrets(`Updated MEMORY.md (${patched.charCount}/${patched.maxChars} chars): \`${patched.entry}\``),
@@ -4225,7 +4286,7 @@ export class SingleFlightTaskQueue {
           if (!match) {
             return { content: 'Usage: `/memory action:remove match:<substring>`', ephemeral: true };
           }
-          const removed = removePersonalMemoryEntry(match, memoryPath);
+          const removed = removePersonalMemoryEntry(match, editPath);
           this.onLog('info', 'personal_memory_removed', `Removed MEMORY.md entry (${removed.charCount}/${removed.maxChars}) by ${event.userId}.`);
           return {
             content: redactSecrets(`Removed from MEMORY.md (${removed.charCount}/${removed.maxChars} chars): \`${removed.removedEntry}\``),
@@ -5800,9 +5861,21 @@ export class SingleFlightTaskQueue {
                 `Skipped ${outcome.memoryProposals.length} memoryProposal(s) from Radar/research task ${task.id} (source=${task.source}); research insights belong in lessonProposals.`,
               );
             } else {
+              const memoryProject = resolveTaskProject(this.store, task);
               for (const candidate of outcome.memoryProposals) {
                 const memPath = this.contextOptions?.personalMemoryPath;
                 try {
+                  if (memoryProject) {
+                    const saved = addProjectMemoryEntry(candidate, this.projectMemoryPath(memoryProject));
+                    if (saved.added) {
+                      this.onLog(
+                        'info',
+                        'project_memory_recorded',
+                        `Recorded memory for project ${memoryProject.name} (${saved.charCount}/${saved.maxChars}, archived=${saved.archivedCount}) from task ${task.id}.`,
+                      );
+                    }
+                    continue;
+                  }
                   const added = addPersonalMemoryEntry(candidate, memPath);
                   if (added.added) {
                     this.onLog(
@@ -6858,9 +6931,12 @@ export class SingleFlightTaskQueue {
       let savedLessons = 0;
 
       if (saveMem) {
+        const memoryProject = bundle.projectId ? this.store.getProject(bundle.projectId) : null;
         for (const item of bundle.memoryItems) {
           try {
-            const added = addPersonalMemoryEntry(item, this.contextOptions?.personalMemoryPath);
+            const added = memoryProject
+              ? addProjectMemoryEntry(item, this.projectMemoryPath(memoryProject))
+              : addPersonalMemoryEntry(item, this.contextOptions?.personalMemoryPath);
             if (added.added) savedMem += 1;
           } catch (err) {
             notes.push(`MEMORY.md lỗi: ${redactSecrets(err instanceof Error ? err.message : String(err))}`);

@@ -89,8 +89,8 @@ test('MEMORY.md health, normalized dedupe, compact, and auto-compact retry on ME
 
     // Near-cap + auto-compact retry inside SingleFlightTaskQueue.
     const fillerLines: string[] = ['# MEMORY'];
-    for (let i = 0; i < 9; i += 1) {
-      fillerLines.push(`- Filler note ${i}: ${'a'.repeat(210)}`);
+    for (let i = 0; i < 25; i += 1) {
+      fillerLines.push(`- Filler note ${i}: ${'a'.repeat(216)}`);
     }
     fillerLines.push('- Keep deploy steps concise and verified on host.');
     fillerLines.push('- keep deploy steps concise and verified on host!');
@@ -229,7 +229,7 @@ test('/memory slash commands support view warning, compact, audit, archive, supe
   const nowMs = Date.parse('2026-12-27T00:00:00.000Z');
   try {
     const lines = ['# MEMORY'];
-    for (let i = 0; i < 9; i += 1) {
+    for (let i = 0; i < 25; i += 1) {
       lines.push(`- Long operational note ${i}: ${'x'.repeat(205)}`);
     }
     lines.push('- Keep backups concise.');

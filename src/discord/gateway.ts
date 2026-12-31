@@ -9,6 +9,7 @@ import {
   parsePanelCustomId,
   parseProposalCustomId,
   parseTaskStopCustomId,
+  splitDiscordMarkdown,
   truncate,
   type DiscordMessagePayload,
   type HandoffCardInput,
@@ -111,6 +112,8 @@ export interface SlashCommandEvent {
 
 export interface SlashCommandResponse {
   content: string;
+  /** Send long content as several messages instead of cutting it. */
+  split?: boolean;
   ephemeral?: boolean;
   embeds?: Record<string, unknown>[];
   components?: Array<Record<string, unknown> | { type: 1; components: unknown[] }>;
@@ -2207,7 +2210,11 @@ export class DiscordGatewayClient implements HitlNotifier {
 
     try {
       const response = await this.onSlashCommand(event);
-      await this.sendFollowupMessage(interactionToken, response.content, {
+      const parts = response.split ? splitDiscordMarkdown(response.content, 1900) : [response.content];
+      for (const part of parts.slice(0, -1)) {
+        await this.sendFollowupMessage(interactionToken, part, { applicationId, ephemeral: response.ephemeral });
+      }
+      await this.sendFollowupMessage(interactionToken, parts.at(-1) ?? response.content, {
         applicationId,
         ephemeral: response.ephemeral,
         embeds: response.embeds,

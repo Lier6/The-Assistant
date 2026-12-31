@@ -606,10 +606,10 @@ test('Prompt: skills only use the room other sections leave, project skills firs
 
   const block = formatAssistantContextBlock({
     projectName: 'webshop', mode: 'turbo', tier: 'high',
-    soul: 's'.repeat(3500), userProfile: 'u'.repeat(1400), personalMemory: 'm'.repeat(2250),
+    soul: 's'.repeat(3500), userProfile: 'u'.repeat(1400), personalMemory: 'm'.repeat(6050),
     skills, coreHandoffText: `${'h'.repeat(1788)}END_OF_CORE`,
   });
-  assert.ok(block.length <= 9600, `${block.length}`);
+  assert.ok(block.length <= 13_400, `${block.length}`);
   assert.ok(block.endsWith('END_OF_CORE'), 'core lessons are not cut');
   assert.ok(block.includes('### Available Skills Hub'), 'the skill list is still there');
   assert.ok(block.includes('- own-skill'), 'with at least the project skill');

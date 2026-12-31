@@ -20,6 +20,7 @@ import {
 } from '../src/discord/index.ts';
 import { TheAssistantOrchestrator } from '../src/orchestrator/orchestrator.ts';
 import { TaskExecutionEngine } from '../src/orchestrator/execution-engine.ts';
+import { resolveProjectMemoryPath } from '../src/context/index.ts';
 import { SingleFlightTaskQueue } from '../src/orchestrator/task-queue.ts';
 import { buildThreadHistory } from '../src/orchestrator/thread-history.ts';
 import { PolicyGate } from '../src/policy/policy-gate.ts';
@@ -673,7 +674,7 @@ test('/compact saves checkpoint & resets session, buildThreadHistory injects che
       interactionToken: 'tl2',
     });
     assert.equal(approveRes.accepted, true);
-    assert.ok(fs.readFileSync(memoryPath, 'utf8').includes('table tiếng Việt'));
+    assert.ok(fs.readFileSync(resolveProjectMemoryPath(store.listProjects()[0]!.id, memoryPath), 'utf8').includes('table tiếng Việt'));
     assert.equal(recordedLessons.length, 1);
 
     // 3. /run workflow:grill stays plan mode, /run workflow:goal uses bound project mode
