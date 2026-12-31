@@ -153,6 +153,7 @@ import {
 } from './nl-intent.ts';
 import { AdapterError } from '../adapters/types.ts';
 import { MAX_QUOTA_RESUMES, planQuotaResume } from './quota-resume.ts';
+import type { Checkpoints, Snapshot } from '../review/checkpoints.ts';
 import type { createRepoFollowup } from '../review/worktree-followup.ts';
 import { buildTaskLock, locksConflict, overlaps, type TaskLock } from './task-locks.ts';
 import {
@@ -329,6 +330,8 @@ export interface SingleFlightTaskQueueOptions {
   }) => Promise<void>;
   /** Reviews edits a task made outside its worktree, in any repository of the workspace. */
   repoFollowup?: ReturnType<typeof createRepoFollowup>;
+  /** Undo for tasks that edit a folder in place. */
+  checkpoints?: Pick<Checkpoints, 'snapshot' | 'finish'>;
   /** Discord user IDs to mention when waiting for approvals or input. */
   notifyUserIds?: readonly string[];
   onLog?: (level: 'info' | 'warn' | 'error', eventType: string, message: string) => void;
@@ -463,6 +466,7 @@ export class SingleFlightTaskQueue {
   private kickPending = false;
   private readonly turboRequiresWorktree: boolean | 'auto';
   private readonly repoFollowup?: SingleFlightTaskQueueOptions['repoFollowup'];
+  private readonly checkpoints?: SingleFlightTaskQueueOptions['checkpoints'];
   private readonly onWorktreeResult?: SingleFlightTaskQueueOptions['onWorktreeResult'];
   private readonly notifyUserIds: readonly string[];
   private readonly preExecMessages = new Map<string, { channelId: string; messageId: string }>();
@@ -514,6 +518,7 @@ export class SingleFlightTaskQueue {
     this.memoryTidyNotes = Math.max(0, options.memoryTidyNotes ?? 0);
     this.quotaResumeMaxWaitMs = Math.max(0, options.quotaResumeMaxWaitMs ?? 0);
     this.repoFollowup = options.repoFollowup;
+    this.checkpoints = options.checkpoints;
     this.onWorktreeResult = options.onWorktreeResult;
     this.driveRemote = options.driveRemote;
     this.rcloneRunner = options.rcloneRunner;
@@ -754,6 +759,21 @@ export class SingleFlightTaskQueue {
         this.kick();
       }
     });
+  }
+
+  private checkpointFailed(taskId: string, err: unknown): undefined {
+    const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 300);
+    this.onLog('warn', 'checkpoint_failed', `Task ${taskId} cannot be undone: ${safeMsg}`);
+    return undefined;
+  }
+
+  private async offerUndo(before: Snapshot, taskId: string, channelId: string): Promise<void> {
+    try {
+      const card = await this.checkpoints!.finish(before, taskId);
+      if (card) await this.notifier?.sendMessageToChannel?.(channelId, card);
+    } catch (err) {
+      this.checkpointFailed(taskId, err);
+    }
   }
 
   /** Run `fn` (merge/PR) only while no task holds this worktree's thread or main checkout. */
@@ -3385,18 +3405,19 @@ export class SingleFlightTaskQueue {
           const statsThread = rawTarget === 'current' && event.channelId
             ? resolvedThread ?? this.store.getThread(event.channelId)
             : null;
-          const stats = this.store.getTaskStats({
+          const statsScope = {
             ...(statsThread ? { threadId: statsThread.threadId } : channelProj ? { workdir: channelProj.workdir } : {}),
             period: rawPeriod as ProjectUsagePeriod,
             nowMs: this.nowFn(),
-          });
+          };
+          const stats = this.store.getTaskStats(statsScope);
           const label = statsThread ? (statsThread.title || 'Current Thread') : (channelProj?.name ?? 'All Projects');
           if (stats.finished === 0) {
             return { content: `No finished tasks for **${redactSecrets(label)}** (${rawPeriod}).`, ephemeral: true };
           }
           return {
             content: '',
-            embeds: [buildTaskStatsEmbed(`Task Outcomes (${label} • ${rawPeriod})`, stats)],
+            embeds: [buildTaskStatsEmbed(`Task Outcomes (${label} • ${rawPeriod})`, stats, this.store.getCheckStats(statsScope))],
             ephemeral: true,
           };
         }
@@ -5716,6 +5737,10 @@ export class SingleFlightTaskQueue {
               return undefined;
             })
           : undefined;
+        // A worktree is its own undo; this is for edits made straight in the folder.
+        const checkpoint = effectiveAllowEditsForTask && effectiveIsolationForTask !== 'worktree' && targetChannelId
+          ? await this.checkpoints?.snapshot(effectiveWorkdir).catch((err) => this.checkpointFailed(task.id, err))
+          : undefined;
         const selfEvidence = task.source === SELF_IMPROVE_SOURCE
           ? await collectSelfEvidence(this.store, task.workdir, this.nowFn())
           : undefined;
@@ -5794,6 +5819,8 @@ export class SingleFlightTaskQueue {
           },
         });
         } finally {
+          // Also after a failure or a stop: a half-finished edit is what one most wants to undo.
+          if (checkpoint) await this.offerUndo(checkpoint, task.id, targetChannelId!);
           const isAgyWorker = (name?: string): boolean => name === 'agy-cli' || name === 'agy';
           // A run can mix CLIs (failover, phased split), so look at every step, not the last one.
           const lastAgyStep = usageSteps.filter((step) => isAgyWorker(step.worker)).at(-1);

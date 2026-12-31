@@ -1,5 +1,5 @@
 import { redactSecrets } from '../policy/redact.ts';
-import type { ClaudeProjectUsageRow, ClaudeUsageSummaryRow, ProjectUsageAnalytics, TaskStats, ThreadUsageAnalytics } from '../store/sqlite-store.ts';
+import type { CheckStats, ClaudeProjectUsageRow, ClaudeUsageSummaryRow, ProjectUsageAnalytics, TaskStats, ThreadUsageAnalytics } from '../store/sqlite-store.ts';
 import {
   SKILL_RECOMMENDATION_BUTTON_LABELS_VI,
   type AiSkillImpactReview,
@@ -41,8 +41,8 @@ export const HITL_CUSTOM_ID_PREFIX = 'hitl';
 export const PROPOSAL_CUSTOM_ID_PREFIX = 'proposal';
 export const TASK_STOP_CUSTOM_ID_PREFIX = 'task:stop:';
 export const PANEL_CUSTOM_ID_PREFIX = 'panel';
-export type PanelScope = 'model' | 'status' | 'project' | 'learn' | 'decompose' | 'feedback' | 'radar' | 'worktree';
-const VALID_PANEL_SCOPES = new Set<PanelScope>(['model', 'status', 'project', 'learn', 'decompose', 'feedback', 'radar', 'worktree']);
+export type PanelScope = 'model' | 'status' | 'project' | 'learn' | 'decompose' | 'feedback' | 'radar' | 'worktree' | 'checkpoint';
+const VALID_PANEL_SCOPES = new Set<PanelScope>(['model', 'status', 'project', 'learn', 'decompose', 'feedback', 'radar', 'worktree', 'checkpoint']);
 export const DISCORD_CUSTOM_ID_MAX_LEN = 100;
 export const DISCORD_EMBED_FOOTER_MAX_LEN = 2048;
 export const DISCORD_MESSAGE_CONTENT_MAX_LEN = 2000;
@@ -2300,7 +2300,7 @@ export function buildHelpEmbed(topic?: string, brandLabel = 'the Assistant'): Re
   };
 }
 
-export function buildTaskStatsEmbed(title: string, stats: TaskStats): Record<string, unknown> {
+export function buildTaskStatsEmbed(title: string, stats: TaskStats, checks: readonly CheckStats[] = []): Record<string, unknown> {
   const pct = (part: number, total: number): string => (total > 0 ? `${Math.round((part / total) * 100)}%` : '–');
   const time = (ms: number): string => {
     const sec = Math.round(ms / 1000);
@@ -2335,6 +2335,18 @@ export function buildTaskStatsEmbed(title: string, stats: TaskStats): Record<str
           1024,
         ),
       },
+      ...(checks.length > 0
+        ? [{
+            name: 'Test và CI theo model',
+            value: truncate(
+              checks.slice(0, 8)
+                .map((c) => `\`${redactSecrets(c.model)}\` (${c.source === 'ci' ? 'CI' : 'test trước khi merge/PR'}): xanh ngay lần đầu `
+                  + `${c.firstPass}/${c.branches} nhánh (${pct(c.firstPass, c.branches)}) • ${(c.failedCommits / c.branches).toFixed(1)} lần đỏ/nhánh`)
+                .join('\n'),
+              1024,
+            ),
+          }]
+        : []),
     ],
     footer: { text: '"Xong" là AI chạy hết lượt, chưa chắc đã đúng. Một việc = một thread.' },
   };

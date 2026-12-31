@@ -11,6 +11,7 @@ import { parsePanelCustomId } from '../src/discord/cards.ts';
 import { loadFeatureConfig } from '../src/orchestrator/features.ts';
 import { SingleFlightTaskQueue } from '../src/orchestrator/task-queue.ts';
 import { loadWorkdirPolicy } from '../src/policy/workdir.ts';
+import type { CiClient } from '../src/review/ci-triage.ts';
 import { GithubFeedbackRouter, parseGithubFeedback } from '../src/review/github-feedback.ts';
 import { ReviewServer } from '../src/review/review-server.ts';
 import { createPullRequest } from '../src/review/worktree-diff.ts';
@@ -35,7 +36,7 @@ const ci = (id: number, extra: Record<string, unknown> = {}) => ({
   },
 });
 
-function setup(autorun = false) {
+function setup(autorun = false, ciClient: Partial<CiClient> = {}, log = '') {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ca-gh-'));
   const store = new AssistantStore({ dbPath: ':memory:' });
   const queue = new SingleFlightTaskQueue({
@@ -52,6 +53,7 @@ function setup(autorun = false) {
     worktreePath: path.join(root, 'wt'), branchName: 'cloud/x', baseSha: 'abc',
   });
   const sent: Array<[string, any]> = [];
+  const notes: string[] = [];
   const requests = new EditRequests({
     store, autorun, mentionUserIds: ['123456789012345678'],
     enqueue: (w, prompt, by) => enqueueWorktreeEdit(store, queue, w, prompt, by),
@@ -65,7 +67,9 @@ function setup(autorun = false) {
   const router = new GithubFeedbackRouter({
     store, windowMs: 30, submit: (w, request) => requests.submit(w, request),
     onLog: (level, _type, message) => assert.notEqual(level, 'warn', message),
-    fetchLog: async (repo, id) => `log of ${repo} ${id}`,
+    fetchLog: async (repo, id) => log || `log of ${repo} ${id}`,
+    ci: { latestConclusion: async () => 'success', rerunFailed: async () => false, ...ciClient },
+    notify: async (_wt, text) => void notes.push(text),
   });
   const edits = () => store.listTasks(50).filter((t) => ['github-webhook', 'review-web', 'u9'].includes(t.requestedBy));
   const close = async () => {
@@ -73,7 +77,12 @@ function setup(autorun = false) {
     store.close();
     fs.rmSync(root, { recursive: true, force: true });
   };
-  return { store, wt, router, requests, press, sent, edits, close };
+  const waitFor = async (done: () => boolean) => {
+    const deadline = Date.now() + 5000;
+    while (!done() && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.ok(done(), 'timed out');
+  };
+  return { store, wt, router, requests, press, sent, notes, edits, waitFor, close };
 }
 
 test('only failed CI and comments from people with push rights on this repo count', () => {
@@ -267,5 +276,55 @@ test('memory undo reports what came back and refuses a core that is too old', as
     assert.match((await undo(adapter({ ok: true, undone: false }))).content!, /Chưa có/);
   } finally {
     store.close();
+  }
+});
+
+test('a broken runner is rerun once and only then becomes a card', async () => {
+  const rerun: number[] = [];
+  const t = setup(true, { rerunFailed: async (run) => (rerun.push(run.runId), true) }, 'Error: read ECONNRESET');
+  try {
+    t.router.handle('proj', 'workflow_run', ci(1));
+    await t.waitFor(() => t.notes.length === 1);
+    assert.deepEqual([rerun, t.sent.length], [[1], 0]);
+    t.router.handle('proj', 'workflow_run', ci(1, { run_attempt: 2 }));
+    await t.waitFor(() => t.sent.length === 1);
+    assert.deepEqual([rerun, t.edits().length], [[1], 1]);
+  } finally {
+    await t.close();
+  }
+});
+
+test('a base branch that is red too waits for a click and is not held against the model', async () => {
+  const t = setup(true, { latestConclusion: async (run) => (run.baseBranch === 'dev' ? 'failure' : null) });
+  try {
+    t.router.handle('proj', 'workflow_run', ci(1, { pull_requests: [{ base: { ref: 'dev' } }] }));
+    await t.waitFor(() => t.sent.length === 1);
+    assert.match(JSON.stringify(t.sent[0]![1]), /`dev` cũng đang đỏ/);
+    assert.equal(t.edits().length, 0);
+    assert.deepEqual(t.store.getCheckStats(), []);
+  } finally {
+    await t.close();
+  }
+});
+
+test('after three fixes that stay red the next one waits; a green run starts the count again', async () => {
+  const t = setup(true);
+  const fail = async (n: number) => {
+    const before = t.sent.length;
+    t.router.handle('proj', 'workflow_run', ci(n, { head_sha: `sha${n}`, workflow_id: 7 }));
+    await t.waitFor(() => t.sent.length > before);
+    return JSON.stringify(t.sent.at(-1)![1]);
+  };
+  try {
+    for (const n of [1, 2, 3]) assert.doesNotMatch(await fail(n), /CI vẫn đỏ/);
+    assert.match(await fail(4), /Đã sửa 3 lần mà CI vẫn đỏ/);
+    assert.equal(t.edits().length, 3);
+    assert.equal(t.router.handle('proj', 'workflow_run', ci(5, { head_sha: 'sha5', workflow_id: 7, conclusion: 'success' })), 'Recorded.');
+    assert.doesNotMatch(await fail(6), /CI vẫn đỏ/);
+    assert.deepEqual(t.store.getCheckStats({ threadId: 't1' }), [{ model: 'unknown', source: 'ci', branches: 1, firstPass: 0, failedCommits: 5 }]);
+    assert.deepEqual(t.store.getCheckStats({ threadId: 'other' }), []);
+    assert.deepEqual(t.store.getCheckStats({ period: '24h', nowMs: Date.now() + 3 * 86_400_000 }), []);
+  } finally {
+    await t.close();
   }
 });

@@ -107,7 +107,7 @@ Xóa worktree còn file chưa commit, file bị ignore (như `.env`) hoặc comm
 | Lệnh | Tác dụng |
 | --- | --- |
 | `/status` | xem tác vụ đang chạy, hàng chờ, thẻ HITL đang mở, cooldown và cấu hình dự án (kèm nút Tạm dừng / Tiếp tục). |
-| `/usage [scope:limit\|project\|tasks] [period:all\|7d\|24h] [target:current\|all]` | xem thanh quota AI còn lại, đếm ngược reset và tỷ trọng dùng theo từng dự án; `scope:tasks` xem tỉ lệ xong, số lượt sửa và thời gian (usage Claude được tách riêng với quota `agy`). |
+| `/usage [scope:limit\|project\|tasks] [period:all\|7d\|24h] [target:current\|all]` | xem thanh quota AI còn lại, đếm ngược reset và tỷ trọng dùng theo từng dự án; `scope:tasks` xem tỉ lệ test/CI xanh ngay lần đầu theo model, tỉ lệ xong, số lượt sửa và thời gian (usage Claude được tách riêng với quota `agy`). |
 | `/fleet [node]` | xem sức khỏe các máy cá nhân qua Tailscale (tùy chọn, chỉ đọc). |
 
 <details>
@@ -146,6 +146,8 @@ Trong kênh hoặc thread đã gắn project, bạn có thể nhắn tiếng Vi�
 | --- | --- | --- |
 | Trang review diff, comment theo dòng | tắt | `THE_ASSISTANT_REVIEW_PORT` (kèm `_HOST`, `_URL`) |
 | Nút Merge / Tạo PR trên trang review | tắt | `THE_ASSISTANT_REVIEW_ALLOW_PUBLISH=true` |
+| Chạy test của repo trước khi Merge / Tạo PR | **bật**, tối đa 10 phút | `THE_ASSISTANT_PUBLISH_CHECK_MINUTES=0..60` (`0` = không chạy test, vẫn soát secret) |
+| Nút **Hoàn tác** khi task sửa thẳng thư mục gốc | **bật** | tắt: `THE_ASSISTANT_CHECKPOINTS=false` |
 | Model review lại diff (chỉ đọc; ưu tiên Claude, tự chuyển sang CLI khác đang bật khi hết quota/giới hạn) | tắt | `THE_ASSISTANT_AUTO_REVIEW=true` |
 | Nhận issue/PR từ GitHub (chỉ phân tích) | tắt | `THE_ASSISTANT_GITHUB_SECRET`, `_GITHUB_REPOS`, `_GITHUB_LABEL` |
 | Đưa lỗi CI và comment PR về thread để agent sửa | tắt | `THE_ASSISTANT_GITHUB_FOLLOWUP=true` (cần webhook ở dòng trên) |
@@ -167,6 +169,13 @@ Trong kênh hoặc thread đã gắn project, bạn có thể nhắn tiếng Vi�
 - **Worktree & song song:** cùng thread/thư mục chạy tuần tự; riêng `harness:all` (`discord:fanout`) và subtask `workflow:decompose` (`discord:subtask`) dùng worktree riêng chạy song song tối đa `THE_ASSISTANT_MAX_CONCURRENT_TASKS`. Khi đủ `THE_ASSISTANT_WORKTREE_MAX_ACTIVE` worktree (mặc định 8), bot tự dọn cái cũ nhất đã merge, không còn file riêng và không dùng quá 1 giờ; worktree còn code chưa lưu hoặc chưa merge luôn được giữ. Bot tự nhận mọi worktree trong thư mục này, kể cả cái tạo ngoài bot: hiện trong `/worktree list`, không tính vào giới hạn. Mỗi giờ bot dọn những cái đã merge, không còn file riêng và không dùng quá `THE_ASSISTANT_WORKTREE_TTL_HOURS` (mặc định 72 giờ). Nếu muốn bỏ qua thêm thư mục build/cache bị ignore khi đánh giá "còn file riêng" (mặc định luôn bỏ `node_modules` và `THE_ASSISTANT_WORKTREE_LINK`), đặt `THE_ASSISTANT_WORKTREE_DISPOSABLE_IGNORED=dist,coverage`. File `.env*` luôn được giữ, kể cả nằm trong thư mục đã khai (ngoại lệ: bên trong `node_modules`); đường dẫn dùng chung chỉ được bỏ qua khi vẫn còn là symlink. Nếu yêu cầu rõ `worktree` trên thư mục không phải repo git nhưng chứa nhiều repo con, task vẫn chạy và agent được dặn tự tạo worktree cho từng repo trước khi sửa (chỉ là chỉ dẫn, không cưỡng chế). Thư mục không có repo con nào thì vẫn báo lỗi. Thẻ task có dòng **Worktree**: `✅ <nhánh>` khi được cô lập, `⚠️` kèm lý do khi không có worktree riêng, `➖` khi chỉ đọc.
 - **Hết quota tự chạy lại:** khi mọi model hết lượt, task quay lại hàng chờ và tự chạy sau khi quota reset (tối đa 3 lần, giữ sau khi restart bot; bấm Stop để hủy). Task `turbo` đã bắt đầu chạy thì không tự chạy lại, tránh lặp thay đổi.
 - **Review mọi nơi & thông báo:** task sửa ở checkout chính, thư mục cha không phải git hay repo khác trong workspace đều có link diff (chỉ xem) và auto-review. Bot `@mention` User ID khi chờ duyệt (HITL, pre-exec, `decompose`, hoặc `grill`) và tự đóng nút duyệt cũ khi hết giờ/hủy.
+- **Kiểm tra trước khi Merge / Tạo PR:** bot commit rồi chạy lệnh test lấy từ `.github/workflows` của repo, thiếu thì lấy `lint`, `typecheck`, `test`, `build` trong `package.json`, `pytest` hoặc `make test`. Bỏ qua lệnh cài gói, cần secret, deploy, hoặc máy thiếu công cụ. Lệnh chạy không có secret của bot, file sinh ra được dọn.
+  - **Có secret trong bất kỳ commit nào của nhánh:** chặn hẳn. Giá trị giả thì ghi `gitleaks:allow` cùng dòng.
+  - **Test hỏng:** dừng lại, gửi thẻ **Chạy sửa** vào thread; bạn vẫn có thể bấm tiếp tục.
+  - **Test/CI bị nới lỏng** (bỏ qua, xoá test, sửa workflow, đổi ngưỡng coverage, tắt lint cả file): dừng khi Merge, chỉ nhắc khi tạo PR. Bot cũng nhắc ngay sau mỗi task, khi bật auto-review hoặc trang review.
+  - Chỉ áp dụng cho nút trên trang review; `git push` hay `git merge` gõ tay không đi qua bước này.
+- **Phân loại lỗi CI:** lỗi máy chạy CI hoặc mạng thì cho chạy lại đúng một lần; nhánh gốc cũng đỏ, hoặc đã sửa 3 lần vẫn đỏ, thì thẻ ghi rõ và luôn chờ bạn bấm, kể cả khi bật `FEEDBACK_AUTORUN`.
+- **Hoàn tác:** task sửa thẳng một thư mục (không qua worktree, không cần git) có thẻ **Hoàn tác** / **Làm lại**. File bạn sửa sau lượt đó được giữ nguyên và liệt kê ra. Không gồm file bị `.gitignore`, file nhạy cảm, file trên 50 MB và repo git nằm bên trong; thư mục trên 20.000 file hoặc 500 MB thì không có mốc. Giữ 20 lượt gần nhất mỗi thư mục, lưu trong thư mục dữ liệu của bot.
 - **Vòng auto-review có điểm dừng:** chỉ FAIL khi có lỗi [Chặn] (dùng bình thường mà ra sai, crash, mất dữ liệu, lộ bí mật, hoặc làm hỏng thứ đang chạy), lỗi có thật nhưng hiếm gặp ghi [Hiếm], còn lại là [Góp ý]; hai loại này vẫn PASS. Mỗi lỗi ghi kèm "Đáng sửa: có/không" và lý do ngắn. Từ lần 2, reviewer nhận kết quả lần trước và chỉ phần vừa sửa. FAIL 2 lần liên tiếp thì bot hỏi bạn: sửa tiếp, nhận bản hiện tại, hay đổi cách làm.
 - **Lỗi CI & comment PR:** phản hồi được gom thành một thẻ trong thread cũ kèm nút **Chạy sửa** / **Bỏ qua**; comment từ trang review cũng dùng thẻ này. Agent được dặn không tự push.
 
@@ -183,7 +192,7 @@ Trong kênh hoặc thread đã gắn project, bạn có thể nhắn tiếng Vi�
 <details>
 <summary><b>Bật webhook GitHub (lỗi CI, comment PR, issue)</b></summary>
 
-1. Cài [`gh`](https://cli.github.com) và đăng nhập bằng đúng tài khoản chạy bot. Fine-grained token chỉ cần **Pull requests: Read and write**, **Contents: Read**, **Actions: Read** trên các repo cần dùng; agent chạy cùng tài khoản cũng dùng được token này.
+1. Cài [`gh`](https://cli.github.com) và đăng nhập bằng đúng tài khoản chạy bot. Fine-grained token chỉ cần **Pull requests: Read and write**, **Contents: Read**, **Actions: Read and write** (chỉ **Read** thì bot không tự chạy lại CI được) trên các repo cần dùng; agent chạy cùng tài khoản cũng dùng được token này.
 2. Đưa **chỉ** đường dẫn `/github` ra Internet, ví dụ với Tailscale Funnel (trang review vẫn riêng tư): `sudo tailscale funnel --bg --https=443 --set-path=/github http://<REVIEW_HOST>:<REVIEW_PORT>/github`. Tắt: `sudo tailscale funnel --https=443 --set-path=/github off`.
 3. Tạo secret bằng `openssl rand -hex 32`, đặt `THE_ASSISTANT_GITHUB_SECRET`, `THE_ASSISTANT_GITHUB_REPOS=owner/repo=TênProject`, `THE_ASSISTANT_GITHUB_FOLLOWUP=true` rồi restart bot.
 4. Trên GitHub, vào **Settings → Webhooks → Add webhook**: URL `https://<máy>.<tailnet>.ts.net/github`, content type `application/json`, cùng secret, và chọn 5 event nêu ở trên (thêm `Issues` nếu dùng nhãn để giao issue). Yêu cầu sai chữ ký bị từ chối.

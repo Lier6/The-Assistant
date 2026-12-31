@@ -13,6 +13,8 @@ export interface EditRequest {
   lines: string[];
   /** Recorded on the task when it runs without a click. */
   requestedBy: string;
+  /** Wait for a click even when requests normally run at once. */
+  hold?: boolean;
 }
 
 interface EditRequestRecord extends EditRequest {
@@ -82,7 +84,7 @@ export class EditRequests {
       branchName: wt.branchName,
       status: 'pending',
     };
-    if (this.deps.autorun) {
+    if (this.deps.autorun && !request.hold) {
       const task = this.deps.enqueue(wt, request.prompt, request.requestedBy);
       if (!task) return null;
       rec.status = 'queued';

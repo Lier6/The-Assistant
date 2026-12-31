@@ -8,7 +8,8 @@ import { redactSecrets } from '../policy/redact.ts';
 import type { WorktreeRecord } from '../store/sqlite-store.ts';
 import { vscodeUri } from './editor-link.ts';
 import type { RepoChange } from './repo-changes.ts';
-import { createPullRequest, mergeWorktree, readWorktreeDiff } from './worktree-diff.ts';
+import { PublishGate, type GateReport, type PublishOutcome } from './quality-gate.ts';
+import { readWorktreeDiff } from './worktree-diff.ts';
 
 export interface ReviewComment {
   file: string;
@@ -34,7 +35,11 @@ export interface ReviewServerOptions {
   /** `local` or an SSH host for the "Open in VS Code" link. */
   vscodeHost?: string;
   /** Runs Merge/PR exclusively; throws while a task is using the same thread or checkout. */
-  withPublishLock?: (wt: WorktreeRecord, publish: () => Promise<string>) => Promise<string>;
+  withPublishLock?: (wt: WorktreeRecord, publish: () => Promise<PublishOutcome>) => Promise<PublishOutcome>;
+  /** Time for the repository's own tests before Merge or PR; 0 runs none and only looks at the diff. */
+  publishCheckMs?: number;
+  /** The checks ran for this commit, whether or not it was published. */
+  onChecked?: (wt: WorktreeRecord, report: GateReport) => void | Promise<void>;
   getWorktree: (id: string) => WorktreeRecord | null;
   listSiblings: (wt: WorktreeRecord) => WorktreeRecord[];
   onComments: (wt: WorktreeRecord, comments: ReviewComment[]) => string | Promise<string>;
@@ -98,12 +103,13 @@ document.querySelectorAll('pre.l').forEach((el) => el.addEventListener('click', 
   document.getElementById('count').textContent = notes.length;
 }));
 async function post(action, body) {
-  out.textContent = '...';
+  out.textContent = action === 'comment' ? '...' : 'Đang chạy test, có thể mất vài phút...';
   const res = await fetch(location.pathname + '/' + action, {
     method: 'POST', headers: { 'content-type': 'application/json', 'x-review': '1' }, body: JSON.stringify(body),
   });
   const data = await res.json();
   out.textContent = data.message;
+  if (data.canForce && confirm(data.message + '\\n\\nVẫn tiếp tục?')) return post(action, { force: true });
   return res.ok;
 }
 document.getElementById('send').onclick = async () => {
@@ -122,11 +128,13 @@ export class ReviewServer {
   private readonly key = crypto.randomBytes(32);
   /** Read-only pages for changes outside a worktree; like the links, they last until a restart. */
   private readonly changes = new Map<string, RepoChange>();
+  private readonly gate: PublishGate;
   private server: http.Server | null = null;
   private port = 0;
 
   constructor(options: ReviewServerOptions) {
     this.options = options;
+    this.gate = new PublishGate(options.publishCheckMs ?? 0);
   }
 
   async start(): Promise<void> {
@@ -216,7 +224,7 @@ export class ReviewServer {
       this.send(res, 405, { message: 'Not allowed.' });
       return;
     }
-    const body = JSON.parse((await this.readBody(req)).toString('utf8') || '{}') as { comments?: unknown };
+    const body = JSON.parse((await this.readBody(req)).toString('utf8') || '{}') as { comments?: unknown; force?: unknown };
     if (action === 'comment') {
       const comments = (Array.isArray(body.comments) ? body.comments : [])
         .slice(0, 50)
@@ -234,8 +242,18 @@ export class ReviewServer {
       this.send(res, 403, { message: 'Publishing is disabled (THE_ASSISTANT_REVIEW_ALLOW_PUBLISH).' });
       return;
     }
-    const publish = () => (action === 'merge' ? mergeWorktree(wt) : createPullRequest(wt));
-    const message = this.options.withPublishLock ? await this.options.withPublishLock(wt, publish) : await publish();
+    const publish = () => this.gate.publish(wt, action as 'merge' | 'pr', body.force === true);
+    const outcome = this.options.withPublishLock ? await this.options.withPublishLock(wt, publish) : await publish();
+    const { message } = outcome;
+    if (outcome.report) {
+      await Promise.resolve(this.options.onChecked?.(wt, outcome.report)).catch((err) =>
+        this.options.onLog?.('warn', 'review_checked_failed', redactSecrets(String(err))));
+    }
+    if (!outcome.done) {
+      this.options.onLog?.('info', `review_${action}_held`, `${action} for worktree ${wt.id} stopped by its checks`);
+      this.send(res, 409, { message, canForce: outcome.canForce === true });
+      return;
+    }
     const prNumber = action === 'pr' ? Number(/\/pull\/(\d+)/.exec(message)?.[1]) : 0;
     if (prNumber) this.options.onPullRequest?.(wt, prNumber);
     this.options.onLog?.('info', `review_${action}`, `${action} for worktree ${wt.id}`);
@@ -273,7 +291,7 @@ ${renderDiffRows(diff) || '<p>Không có thay đổi.</p>'}`;
     res.end(`<!doctype html><html lang="vi"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title>
 <style nonce="${nonce}">body{font:14px system-ui;margin:0 8px 90px;background:#111;color:#ddd}pre{margin:0;white-space:pre-wrap;word-break:break-all;padding:1px 4px}
-.a{background:#12331c}.d{background:#3b1618}.c{outline:2px solid #e3b341}.h{color:#8ab4f8}a{color:#8ab4f8}footer{position:fixed;bottom:0;left:0;right:0;background:#222;padding:8px}button{padding:10px}</style>
+.a{background:#12331c}.d{background:#3b1618}.c{outline:2px solid #e3b341}.h{color:#8ab4f8}a{color:#8ab4f8}#out{white-space:pre-wrap;max-height:40vh;overflow:auto}footer{position:fixed;bottom:0;left:0;right:0;background:#222;padding:8px}button{padding:10px}</style>
 <h2>${escapeHtml(title)}</h2>
 ${body}
 ${script ? `<script nonce="${nonce}">${script}</script>` : ''}</html>`);

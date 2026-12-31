@@ -17,7 +17,10 @@ export interface FeatureConfig {
   autoReview: boolean;
   /** `local` or an SSH host; adds "Open in VS Code" links. */
   vscodeHost?: string;
-  review?: { host: string; port: number; baseUrl?: string; allowPublish: boolean };
+  /** `publishCheckMs`: time for the repository's own tests before Merge or PR (0 = do not run them). */
+  review?: { host: string; port: number; baseUrl?: string; allowPublish: boolean; publishCheckMs: number };
+  /** Snapshots a folder before a task edits it in place, so the turn can be undone. */
+  checkpoints: boolean;
   /** `followup`: failed CI and PR comments come back to the thread as an edit task. */
   github?: { secret: string; repos: Map<string, string>; label: string; followup: boolean };
   /** Run review page and GitHub feedback at once instead of asking in the thread first. */
@@ -98,6 +101,7 @@ export function loadFeatureConfig(env: Env): FeatureConfig {
             port,
             ...(env.THE_ASSISTANT_REVIEW_URL?.trim() ? { baseUrl: env.THE_ASSISTANT_REVIEW_URL.trim() } : {}),
             allowPublish: boolEnv(env, 'THE_ASSISTANT_REVIEW_ALLOW_PUBLISH'),
+            publishCheckMs: intEnv(env, 'THE_ASSISTANT_PUBLISH_CHECK_MINUTES', 10, 0, 60) * 60_000,
             ...(vscodeHost ? { vscodeHost } : {}),
           },
         }
@@ -113,6 +117,7 @@ export function loadFeatureConfig(env: Env): FeatureConfig {
         }
       : {}),
     feedbackAutorun: boolEnv(env, 'THE_ASSISTANT_FEEDBACK_AUTORUN'),
+    checkpoints: !['false', '0', 'no', 'off'].includes(env.THE_ASSISTANT_CHECKPOINTS?.trim().toLowerCase() ?? ''),
     cliSpecs: specFile ? loadGenericCliSpecs(path.resolve(specFile)) : [],
     memoryTidyNotes: intEnv(env, 'THE_ASSISTANT_MEMORY_TIDY_NOTES', 15, 0, 500),
     memoryMaintenanceHours: intEnv(env, 'THE_ASSISTANT_MEMORY_MAINTENANCE_HOURS', 0, 0, 720),
