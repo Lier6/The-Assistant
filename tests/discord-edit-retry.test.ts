@@ -9,6 +9,7 @@ const MESSAGE = '999888777666555444';
 function gatewayWith(
   fetchImpl: FetchLike,
   logs: Array<{ level: string; eventType: string; message: string }> = [],
+  editTimeoutMs?: number,
 ): DiscordGatewayClient {
   return new DiscordGatewayClient({
     config: loadDiscordConfig({
@@ -23,6 +24,7 @@ function gatewayWith(
       logs.push({ level, eventType, message });
     },
     fetchImpl,
+    editTimeoutMs,
   });
 }
 
@@ -128,4 +130,87 @@ test('editOriginalInteractionMessage retries transient network errors and succee
   assert.equal(ok, true);
   assert.equal(calls, 2);
   assert.equal(logs.filter((l) => l.eventType === 'discord_edit_original_failed').length, 0);
+});
+
+test('editChannelMessage stops after 3 persistent 5xx responses and logs the HTTP status once', async () => {
+  const logs: Array<{ level: string; eventType: string; message: string }> = [];
+  let calls = 0;
+  const gateway = gatewayWith(async () => {
+    calls += 1;
+    return { ok: false, status: 503, json: async () => ({}), text: async () => 'Service Unavailable' };
+  }, logs);
+
+  assert.equal(await gateway.editChannelMessage(CHANNEL, MESSAGE, 'Unavailable'), false);
+  assert.equal(calls, 3);
+  const editLogs = logs.filter((l) => l.eventType === 'discord_edit_message_failed');
+  assert.equal(editLogs.length, 1);
+  assert.match(editLogs[0]!.message, /HTTP 503/);
+});
+
+test('a newer edit of a message is sent after the older one finishes retrying', async () => {
+  const sent: string[] = [];
+  const gateway = gatewayWith(async (_url, init) => {
+    sent.push((JSON.parse(String(init?.body)) as { content: string }).content);
+    if (sent.length === 1) {
+      throw new TypeError('fetch failed');
+    }
+    return okResponse;
+  });
+
+  const older = gateway.editChannelMessage(CHANNEL, MESSAGE, 'waiting');
+  const newer = gateway.editChannelMessage(CHANNEL, MESSAGE, 'rejected');
+  assert.deepEqual(await Promise.all([older, newer]), [true, true]);
+  assert.deepEqual(sent, ['waiting', 'waiting', 'rejected']);
+});
+
+test('a failed edit does not block the next edit of the same message', async () => {
+  let calls = 0;
+  const gateway = gatewayWith(async () => {
+    calls += 1;
+    if (calls === 1) {
+      return { ok: false, status: 400, json: async () => ({}), text: async () => 'Bad Request' };
+    }
+    return okResponse;
+  });
+
+  const results = await Promise.all([
+    gateway.editChannelMessage(CHANNEL, MESSAGE, 'bad'),
+    gateway.editChannelMessage(CHANNEL, MESSAGE, 'good'),
+  ]);
+  assert.deepEqual(results, [false, true]);
+});
+
+test('edits of different messages do not wait for each other', async () => {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const gateway = gatewayWith(async (url) => {
+    if (String(url).endsWith(MESSAGE)) await held;
+    return okResponse;
+  });
+
+  const slow = gateway.editChannelMessage(CHANNEL, MESSAGE, 'slow');
+  assert.equal(await gateway.editChannelMessage(CHANNEL, '999888777666555445', 'fast'), true);
+  release();
+  assert.equal(await slow, true);
+});
+
+test('a hung edit request times out and is retried', async () => {
+  let calls = 0;
+  const gateway = gatewayWith((_url, init) => {
+    calls += 1;
+    if (calls > 1) return Promise.resolve(okResponse);
+    return new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(init.signal!.reason), { once: true });
+    });
+  }, [], 20);
+  // AbortSignal.timeout does not keep the event loop alive; a real socket would.
+  const keepAlive = setTimeout(() => {}, 5_000);
+  try {
+    assert.equal(await gateway.editChannelMessage(CHANNEL, MESSAGE, 'hung'), true);
+    assert.equal(calls, 2);
+  } finally {
+    clearTimeout(keepAlive);
+  }
 });
