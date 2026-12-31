@@ -233,6 +233,8 @@ export interface DiscordGatewayClientOptions {
   reconnectJitterRatio?: number;
   randomFn?: () => number;
   channelCacheTtlMs?: number;
+  /** Time limit for one attempt of a message edit. */
+  editTimeoutMs?: number;
 }
 
 interface GatewayPayload {
@@ -276,6 +278,7 @@ const FATAL_GATEWAY_CLOSE_HINTS: Readonly<Record<number, string>> = {
 const DEFAULT_CHANNEL_CACHE_TTL_MS = 5 * 60_000;
 const CHANNEL_CACHE_MAX_SIZE = 500;
 const DISCORD_THREAD_NAME_MAX_LEN = 100;
+const DEFAULT_EDIT_TIMEOUT_MS = 10_000;
 
 function isAbortError(err: unknown): boolean {
   return err instanceof Error && err.name === 'AbortError';
@@ -386,6 +389,34 @@ function withRateLimitRetry(fetchImpl: FetchLike): FetchLike {
   };
 }
 
+const EDIT_MESSAGE_MAX_ATTEMPTS = 3;
+const EDIT_MESSAGE_RETRY_BASE_MS = 250;
+
+/**
+ * Retries idempotent Discord message edits on transient network errors (such as dropped
+ * keep-alive sockets / "fetch failed") and 5xx responses, with bounded backoff.
+ */
+async function fetchIdempotentWithRetry(
+  fetchImpl: FetchLike,
+  url: string,
+  init: RequestInit,
+): Promise<Awaited<ReturnType<FetchLike>>> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      const res = await fetchImpl(url, init);
+      if (res.ok || res.status < 500 || attempt >= EDIT_MESSAGE_MAX_ATTEMPTS) {
+        return res;
+      }
+      await res.text().catch(() => '');
+    } catch (err) {
+      if (isAbortError(err) || attempt >= EDIT_MESSAGE_MAX_ATTEMPTS) {
+        throw err;
+      }
+    }
+    await sleepWithAbort(EDIT_MESSAGE_RETRY_BASE_MS * 2 ** (attempt - 1), init.signal ?? undefined);
+  }
+}
+
 export class DiscordGatewayClient implements HitlNotifier {
   private readonly config: DiscordConfig;
   private readonly onHitlDecision: DiscordGatewayClientOptions['onHitlDecision'];
@@ -404,6 +435,10 @@ export class DiscordGatewayClient implements HitlNotifier {
   private readonly fetchImpl: FetchLike;
   /** Without the 429 retry, for callers that run their own. */
   private readonly rawFetch: FetchLike;
+  /** For message edits: every request has its own time limit; 429 waits are outside it. */
+  private readonly editFetch: FetchLike;
+  /** Last queued edit of each message, so that an older retry cannot overwrite a newer edit. */
+  private readonly editQueues = new Map<string, Promise<unknown>>();
   private readonly intents: number;
   private readonly reconnectDelayMs: number;
   private readonly maxReconnectDelayMs: number;
@@ -454,6 +489,9 @@ export class DiscordGatewayClient implements HitlNotifier {
       ?? ((url: string) => new WebSocket(url) as unknown as WebSocketLike);
     this.rawFetch = options.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
     this.fetchImpl = withRateLimitRetry(this.rawFetch);
+    const editTimeoutMs = options.editTimeoutMs ?? DEFAULT_EDIT_TIMEOUT_MS;
+    this.editFetch = withRateLimitRetry((input, init) =>
+      this.rawFetch(input, { ...init, signal: AbortSignal.timeout(editTimeoutMs) }));
     this.intents = options.intents ?? options.config.gatewayIntents ?? DEFAULT_DISCORD_GATEWAY_INTENTS;
     const rawDelay = options.reconnectDelayMs;
     this.reconnectDelayMs = typeof rawDelay === 'number' && Number.isFinite(rawDelay) && rawDelay >= 0
@@ -908,6 +946,18 @@ export class DiscordGatewayClient implements HitlNotifier {
     };
   }
 
+  /** Runs edits of one message in call order, each after the previous one has finished retrying. */
+  private async inEditOrder<T>(url: string, edit: () => Promise<T>): Promise<T> {
+    const current = (this.editQueues.get(url) ?? Promise.resolve()).then(edit);
+    const tail = current.catch(() => {});
+    this.editQueues.set(url, tail);
+    try {
+      return await current;
+    } finally {
+      if (this.editQueues.get(url) === tail) this.editQueues.delete(url);
+    }
+  }
+
   async editChannelMessage(
     channelId: string,
     messageId: string,
@@ -921,14 +971,14 @@ export class DiscordGatewayClient implements HitlNotifier {
     const url = `${this.config.apiBaseUrl}/channels/${targetChannelId}/messages/${targetMessageId}`;
     const body = this.normalizeOutboundMessagePayload(payload);
     try {
-      const res = await this.fetchImpl(url, {
+      const res = await this.inEditOrder(url, () => fetchIdempotentWithRetry(this.editFetch, url, {
         method: 'PATCH',
         headers: {
           Authorization: `Bot ${this.config.botToken}`,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify(body),
-      });
+      }));
       if (!res.ok) {
         const errText = redactSecrets((await res.text()).slice(0, 200));
         this.onLog('error', 'discord_edit_message_failed', `HTTP ${res.status}: ${errText}`);
@@ -1369,11 +1419,11 @@ export class DiscordGatewayClient implements HitlNotifier {
     }
     const url = `${this.config.apiBaseUrl}/webhooks/${appId}/${interactionToken}/messages/@original`;
     try {
-      const res = await this.fetchImpl(url, {
+      const res = await this.inEditOrder(url, () => fetchIdempotentWithRetry(this.editFetch, url, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
-      });
+      }));
       if (!res.ok) {
         const errText = redactSecrets((await res.text()).slice(0, 200));
         this.onLog('error', 'discord_edit_original_failed', `HTTP ${res.status}: ${errText}`);
