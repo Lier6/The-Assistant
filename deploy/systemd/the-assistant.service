@@ -22,8 +22,8 @@ Environment=AGY_CLI_DISABLE_AUTO_UPDATE=true
 ExecStart=/usr/bin/node /opt/the-assistant/bin/the-assistant.ts start
 Restart=always
 RestartSec=5
-# 78 = configuration only the operator can fix (bad Discord token/intents).
-RestartPreventExitStatus=78
+# 2 = invalid env settings, 78 = bad Discord token/intents: only the operator can fix these.
+RestartPreventExitStatus=2 78
 StandardOutput=journal
 StandardError=journal
 

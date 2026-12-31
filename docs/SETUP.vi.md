@@ -171,7 +171,7 @@ sudo -u the-assistant -H env AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true agy
 sudo systemctl restart the-assistant
 ```
 
-**Mode và lỗi cấu hình:** `THE_ASSISTANT_DEFAULT_MODE=plan|accept-edits|turbo` đặt mode cho project mới bind (mặc định `plan`). Token sai hoặc thiếu intent thì service dừng với mã `78`, không tự restart; xem `journalctl -u the-assistant`.
+**Mode và lỗi cấu hình:** `THE_ASSISTANT_DEFAULT_MODE=plan|accept-edits|turbo` đặt mode cho project mới bind (mặc định `plan`). Token sai hoặc thiếu intent thì service dừng với mã `78`, biến env sai thì mã `2`; cả hai không tự restart; xem `journalctl -u the-assistant`.
 
 **Dùng Claude:** cài `claude` ngoài `/home`, đặt `CLAUDE_CLI_ENABLED=true` và `CLAUDE_CONFIG_DIR=/var/lib/the-assistant/.claude` trong `/etc/the-assistant/the-assistant.env`, đổi `"disabled": false` cho các nhóm `claude-*` trong `/opt/the-core/config/routing.local.json`, đăng nhập bằng lệnh dưới rồi restart.
 

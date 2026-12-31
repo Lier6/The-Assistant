@@ -419,12 +419,14 @@ if [[ ${#ENABLED_CLIS[@]} -eq 0 ]]; then
   exit 0
 fi
 
-# Exit status 78 means the config is wrong, not the code: keep the new install and say how to fix it.
+# Exit status 2 or 78 means the config is wrong, not the code: keep the new install and say how to fix it.
 check_config_exit() {
-  [[ "$(systemctl show "${SERVICE}" -p ExecMainStatus --value)" == "78" ]] || return 0
+  local status
+  status="$(systemctl show "${SERVICE}" -p ExecMainStatus --value)"
+  [[ "${status}" == "2" || "${status}" == "78" ]] || return 0
   ARMED=0
   journalctl -u "${SERVICE}" -n 20 --no-pager >&2 || true
-  die "Discord rejected the configuration. Check DISCORD_BOT_TOKEN in ${ENV_FILE} and enable Message Content Intent, then: sudo systemctl restart ${SERVICE}"
+  die "Invalid configuration (exit ${status}); see the log above. Fix ${ENV_FILE} (for exit 78 check DISCORD_BOT_TOKEN and enable Message Content Intent), then: sudo systemctl restart ${SERVICE}"
 }
 
 systemctl reset-failed "${SERVICE}" 2>/dev/null || true
