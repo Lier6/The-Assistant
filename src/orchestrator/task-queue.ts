@@ -1633,7 +1633,10 @@ export class SingleFlightTaskQueue {
     });
     if (this.notifier?.sendMessageToChannel) {
       const payload: Record<string, unknown> = {};
-      if (res.content) payload.content = res.content;
+      const parts = res.split ? splitDiscordReply(res.content, 1900).map((m) => m.content) : [res.content];
+      for (const part of parts.slice(0, -1)) await this.notifier.sendMessageToChannel(event.channelId, part);
+      const last = parts.at(-1);
+      if (last) payload.content = last;
       if (res.embeds && res.embeds.length > 0) payload.embeds = res.embeds;
       if (res.components && res.components.length > 0) payload.components = res.components;
       if (Object.keys(payload).length > 0) {
@@ -4217,12 +4220,13 @@ export class SingleFlightTaskQueue {
           if (project && own && own.entries.length > 0) {
             const shared = snapshot?.entries.map((e) => `- ${e}`).join('\n') || '- (trống)';
             return {
-              content: truncate(redactSecrets([
+              split: true,
+              content: redactSecrets([
                 `**Memory của ${project.name}** (${own.charCount}/${own.maxChars} chars)`,
                 ...own.entries.map((e) => `- ${e}`),
                 `**MEMORY.md dùng chung** (${snapshot?.charCount ?? 0}/${MAX_PERSONAL_MEMORY_CHARS} chars)`,
                 shared,
-              ].join('\n')), 1900),
+              ].join('\n')),
               ephemeral: true,
             };
           }
@@ -4238,6 +4242,7 @@ export class SingleFlightTaskQueue {
             ? `\n⚠️ Sắp đầy trần (${health.usedPercent}%). Nên chạy \`/memory action:compact\` hoặc \`/memory action:audit\` để dọn.`
             : '';
           return {
+            split: true,
             content: redactSecrets(
               `**Personal MEMORY.md** (${snapshot.charCount}/${snapshot.maxChars} chars • ${health.usedPercent}%)\n${body}${warnLine}`,
             ),

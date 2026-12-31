@@ -22,7 +22,7 @@ function tmpDir(t: { after: (fn: () => void) => void }): string {
 
 test('A full project memory archives its oldest notes instead of refusing new ones', (t) => {
   const file = resolveProjectMemoryPath('proj_a', path.join(tmpDir(t), 'MEMORY.md'));
-  const notes = Array.from({ length: 30 }, (_, i) => `Note number ${i}: ${String(i).repeat(100)}`);
+  const notes = Array.from({ length: 70 }, (_, i) => `Note number ${i}: ${String(i).repeat(100)}`);
   for (const note of notes) assert.equal(addProjectMemoryEntry(note, file).added, true);
 
   const kept = loadPersonalMemory(file)!;
@@ -43,7 +43,7 @@ test('A finished task saves to its project even when the shared file is full, an
   t.after(() => store.close());
   const memPath = path.join(dir, 'memory', 'MEMORY.md');
   fs.mkdirSync(path.dirname(memPath), { recursive: true });
-  for (let i = 0; i < 9; i += 1) addPersonalMemoryEntry(`Shared ${i}: ${String(i).repeat(225)}`, memPath);
+  for (let i = 0; i < 24; i += 1) addPersonalMemoryEntry(`Shared ${i}: ${'s'.repeat(225)}`, memPath);
   const sharedBefore = fs.readFileSync(memPath, 'utf8');
 
   const project = (name: string, channelId: string) => {
@@ -113,6 +113,8 @@ test('A finished task saves to its project even when the shared file is full, an
   };
   const view = await queue.handleSlashCommand({ ...event, options: { action: 'view' } } as never);
   assert.match(view.content!, /Memory của alpha[\s\S]*Alpha builds with make[\s\S]*dùng chung/);
+  assert.equal(view.split, true, 'long memory is sent in parts, not cut');
+  assert.ok(view.content!.includes('Shared 23:'));
   await queue.handleSlashCommand({ ...event, options: { action: 'remove', match: 'alpha builds' } } as never);
   assert.equal(loadPersonalMemory(resolveProjectMemoryPath(alpha.id, memPath))?.entries.length, 0);
   assert.equal(fs.readFileSync(memPath, 'utf8'), sharedBefore);

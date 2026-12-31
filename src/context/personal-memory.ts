@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { containsSecretMaterial, redactSecrets } from '../policy/redact.ts';
 
-export const MAX_PERSONAL_MEMORY_CHARS = 2200;
+export const MAX_PERSONAL_MEMORY_CHARS = 6000;
 export const MEMORY_NEAR_CAP_RATIO = 0.8;
 
 const PERSONAL_MEMORY_HEADER = '# MEMORY';

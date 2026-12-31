@@ -20,7 +20,7 @@ function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-test('Personal MEMORY.md supports CRUD, dedupe, 2200-char cap, and blocks secrets/injection', () => {
+test('Personal MEMORY.md supports CRUD, dedupe, size cap, and blocks secrets/injection', () => {
   const tmp = makeTempDir('ta-memory-');
   const memoryPath = path.join(tmp, 'MEMORY.md');
   try {
@@ -63,7 +63,7 @@ test('Personal MEMORY.md supports CRUD, dedupe, 2200-char cap, and blocks secret
     assert.equal(loadPersonalMemory(memoryPath)?.entries.length, 0);
 
     // Fill to MAX_PERSONAL_MEMORY_CHARS and verify fail-closed MEMORY_FULL
-    for (let i = 0; i < 12; i += 1) {
+    for (let i = 0; i < 40; i += 1) {
       const filler = `Note ${i}: ${'x'.repeat(210)}`;
       try {
         addPersonalMemoryEntry(filler, memoryPath);
@@ -72,7 +72,7 @@ test('Personal MEMORY.md supports CRUD, dedupe, 2200-char cap, and blocks secret
         return;
       }
     }
-    assert.fail('Expected MEMORY_FULL error before 12 large entries');
+    assert.fail('Expected MEMORY_FULL error before 40 large entries');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
