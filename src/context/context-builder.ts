@@ -37,6 +37,10 @@ export interface FormatAssistantContextInput {
   soul?: string | null;
   userProfile?: string | null;
   personalMemory?: string | null;
+  /** Notes that belong to the task's project only. */
+  projectMemory?: string | null;
+  /** Lessons earlier tasks saved, already formatted. */
+  savedLessons?: string | null;
   skills: readonly DynamicSkillEntry[];
   coreHandoffText?: string | null;
   projectName?: string;
@@ -50,6 +54,7 @@ const SENSITIVE_NAME_RE = /(^|[\\/])(\.env(\..+)?|id_rsa|id_ed25519|id_ecdsa|cre
 const MAX_SOUL_CHARS = 3500;
 const MAX_USER_PROFILE_SECTION_CHARS = 1400;
 const MAX_PERSONAL_MEMORY_SECTION_CHARS = 2250;
+const MAX_SAVED_LESSONS_SECTION_CHARS = 1500;
 const MAX_SKILL_FILE_BYTES = 128 * 1024;
 export const MAX_SKILLS_IN_PROMPT = 40;
 export const MAX_SKILLS_SECTION_CHARS = 2800;
@@ -442,7 +447,7 @@ export function formatSkillsSection(
 }
 
 export function formatAssistantContextBlock(input: FormatAssistantContextInput): string {
-  const maxTotal = input.maxTotalChars ?? DEFAULT_MAX_CONTEXT_CHARS;
+  let maxTotal = input.maxTotalChars ?? DEFAULT_MAX_CONTEXT_CHARS;
   const sections: string[] = [];
 
   if (input.projectName || input.mode || input.tier) {
@@ -472,6 +477,17 @@ export function formatAssistantContextBlock(input: FormatAssistantContextInput):
       : safeMemory;
     sections.push('### Personal Memory (MEMORY.md)', clippedMemory);
   }
+
+  // Project sections bring their own room, so they never push out skills or core context.
+  const addProjectSection = (title: string, raw: string | null | undefined, max: number): void => {
+    const safe = redactSecrets(raw?.trim() ?? '');
+    if (!safe) return;
+    const body = safe.length > max ? `${safe.slice(0, max - 3)}...` : safe;
+    sections.push(title, body);
+    if (input.maxTotalChars === undefined) maxTotal += title.length + body.length + 4;
+  };
+  addProjectSection('### Project Memory (this project only)', input.projectMemory, MAX_PERSONAL_MEMORY_SECTION_CHARS);
+  addProjectSection('### Lessons saved by earlier tasks', input.savedLessons, MAX_SAVED_LESSONS_SECTION_CHARS);
 
   // Skills are listed here but sized last, so they only use what the other sections leave free.
   const skillsIndex = sections.length;

@@ -1,0 +1,119 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import type { CoreCliAdapter } from '../src/adapters/core-cli-adapter.ts';
+import {
+  MAX_PERSONAL_MEMORY_CHARS,
+  addPersonalMemoryEntry,
+  addProjectMemoryEntry,
+  loadPersonalMemory,
+  resolveProjectMemoryPath,
+} from '../src/context/index.ts';
+import { SingleFlightTaskQueue } from '../src/orchestrator/task-queue.ts';
+import { AssistantStore } from '../src/store/sqlite-store.ts';
+
+function tmpDir(t: { after: (fn: () => void) => void }): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'project-memory-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test('A full project memory archives its oldest notes instead of refusing new ones', (t) => {
+  const file = resolveProjectMemoryPath('proj_a', path.join(tmpDir(t), 'MEMORY.md'));
+  const notes = Array.from({ length: 30 }, (_, i) => `Note number ${i}: ${String(i).repeat(100)}`);
+  for (const note of notes) assert.equal(addProjectMemoryEntry(note, file).added, true);
+
+  const kept = loadPersonalMemory(file)!;
+  assert.ok(kept.charCount <= MAX_PERSONAL_MEMORY_CHARS);
+  assert.equal(kept.entries.at(-1), notes.at(-1));
+  const archived = fs.readFileSync(path.join(path.dirname(file), 'MEMORY.archive.md'), 'utf8')
+    .trim().split('\n').map((l) => l.replace(/^- /, ''));
+  assert.deepEqual([...archived, ...kept.entries], notes, 'every note is still on disk, in order');
+});
+
+test('Project ids cannot escape the memory folder', () => {
+  assert.throws(() => resolveProjectMemoryPath('../x', '/tmp/MEMORY.md'));
+});
+
+test('A finished task saves to its project even when the shared file is full, and the next task reads it', async (t) => {
+  const dir = tmpDir(t);
+  const store = new AssistantStore({ dbPath: path.join(dir, 'a.sqlite') });
+  t.after(() => store.close());
+  const memPath = path.join(dir, 'memory', 'MEMORY.md');
+  fs.mkdirSync(path.dirname(memPath), { recursive: true });
+  for (let i = 0; i < 9; i += 1) addPersonalMemoryEntry(`Shared ${i}: ${String(i).repeat(225)}`, memPath);
+  const sharedBefore = fs.readFileSync(memPath, 'utf8');
+
+  const project = (name: string, channelId: string) => {
+    const workdir = path.join(dir, name);
+    fs.mkdirSync(workdir);
+    return store.upsertProject({ name, discordChannelId: channelId, workdir });
+  };
+  const alpha = project('alpha', '600000000000000001');
+  const beta = project('beta', '600000000000000002');
+
+  const contexts: string[] = [];
+  const handoffs: Array<{ rootDir?: string; scope?: string }> = [];
+  const queue = new SingleFlightTaskQueue({
+    store,
+    workdirPolicy: { defaultRoot: dir, allowedRoots: [dir] },
+    contextOptions: { personalMemoryPath: memPath },
+    coreAdapter: {
+      async fetchHandoff(req: { rootDir?: string; scope?: string }) {
+        handoffs.push(req);
+        const hits = req.rootDir ? [] : [{ title: 'Lesson kept in core', filePath: '/core/data/memory/kept.md' }];
+        return { ok: true, compactText: 'handoff', memory: { hits } };
+      },
+    } as unknown as CoreCliAdapter,
+    engine: {
+      async executeTask(input: unknown) {
+        contexts.push(JSON.stringify(input));
+        return {
+          dryRun: false, runId: `run-${contexts.length}`, workdir: dir, workerName: 'mock', mode: 'plan', isolation: 'none',
+          routeDecision: { source: 'default', driver: 'agy', groupId: 'g', effectiveTier: 'medium' },
+          fallbackUsed: false,
+          stepOutcome: {
+            outcome: 'auto_approved', runId: `run-${contexts.length}`, summary: 'ok', reply: 'done',
+            memoryProposals: contexts.length === 1 ? [`Alpha builds with make. ${'x'.repeat(200)}`] : [],
+          },
+        };
+      },
+    } as never,
+  });
+  t.after(() => queue.stop());
+  queue.start();
+  const run = async (p: typeof alpha) => {
+    const task = store.enqueueTask({
+      prompt: 'build it', workdir: p.workdir, mode: 'plan', isolationMode: 'none', harness: 'auto',
+      source: 'discord', requestedBy: 'discord:u1', channelId: p.discordChannelId,
+    });
+    queue.kick();
+    const deadline = Date.now() + 5_000;
+    while (store.getTask(task.id)?.status !== 'completed') {
+      assert.ok(Date.now() < deadline, `status: ${store.getTask(task.id)?.status}`);
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  };
+  await run(alpha);
+  await run(alpha);
+  await run(beta);
+
+  assert.equal(fs.readFileSync(memPath, 'utf8'), sharedBefore, 'shared notes untouched');
+  assert.equal(loadPersonalMemory(resolveProjectMemoryPath(alpha.id, memPath))?.entries.length, 1);
+  assert.ok(contexts[1]!.includes('Alpha builds with make'), 'next task of the project sees the note');
+  assert.ok(!contexts[2]!.includes('Alpha builds with make'), 'other projects do not');
+  assert.ok(contexts[1]!.includes('Lesson kept in core (/core/data/memory/kept.md)'));
+  assert.ok(handoffs.some((h) => !h.rootDir && h.scope === 'project:alpha'), 'lessons come from the core store');
+
+  const event = {
+    guildId: '400000000000000001', channelId: alpha.discordChannelId, userId: 'u1',
+    interactionId: 'i', interactionToken: 't', applicationId: 'a', commandName: 'memory' as const,
+  };
+  const view = await queue.handleSlashCommand({ ...event, options: { action: 'view' } } as never);
+  assert.match(view.content!, /Memory của alpha[\s\S]*Alpha builds with make[\s\S]*dùng chung/);
+  await queue.handleSlashCommand({ ...event, options: { action: 'remove', match: 'alpha builds' } } as never);
+  assert.equal(loadPersonalMemory(resolveProjectMemoryPath(alpha.id, memPath))?.entries.length, 0);
+  assert.equal(fs.readFileSync(memPath, 'utf8'), sharedBefore);
+});

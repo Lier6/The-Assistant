@@ -23,6 +23,7 @@ Node.js 24+ · 0 npm dependencies · Chỉ kết nối ra ngoài tới Discord �
 - **Càng dùng càng hiểu việc:** ghi chú cá nhân tách riêng với bài học từng dự án, và skill mới luôn phải chờ bạn duyệt.
 - **Skill theo project:** task chỉ nạp skill chung và skill của đúng project đó, prompt gọn hơn ([chi tiết](#skill-chung-và-skill-theo-project)).
 - **Nhẹ và riêng tư:** Node.js 24 với **0 gói npm**, chỉ kết nối *ra ngoài* tới Discord (không mở port, trừ khi bạn tự bật webhook GitHub), dùng tài khoản `agy` / `claude` / `codex` của bạn, kèm rule Discord gọn cho điện thoại ở `config/SOUL.example.md` (mỗi lệnh một tin nhắn, có dòng `----------bước 1----------` phía trên, 1 dòng Context & Quota Guard).
+- **Memory theo project:** ghi chú rút ra từ task được lưu vào `projects/<project-id>/MEMORY.md` cạnh `MEMORY.md` dùng chung, nên không mất khi worktree bị dọn. Khi đầy, mục cũ nhất chuyển sang `MEMORY.archive.md`. Mỗi task mới nhận lại ghi chú của project và các bài học đã lưu trong core.
 
 ---
 
