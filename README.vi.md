@@ -170,6 +170,7 @@ Trong kênh hoặc thread đã gắn project, bạn có thể nhắn tiếng Vi�
 - **Hết quota tự chạy lại:** khi mọi model hết lượt, task quay lại hàng chờ và tự chạy sau khi quota reset (tối đa 3 lần, giữ sau khi restart bot; bấm Stop để hủy). Task `turbo` đã bắt đầu chạy thì không tự chạy lại, tránh lặp thay đổi.
 - **Review mọi nơi & thông báo:** task sửa ở checkout chính, thư mục cha không phải git hay repo khác trong workspace đều có link diff (chỉ xem) và auto-review. Bot `@mention` User ID khi chờ duyệt (HITL, pre-exec, `decompose`, hoặc `grill`) và tự đóng nút duyệt cũ khi hết giờ/hủy.
 - **Vòng auto-review có điểm dừng:** chỉ FAIL khi có lỗi [Chặn] (dùng bình thường mà ra sai, crash, mất dữ liệu, lộ bí mật, hoặc làm hỏng thứ đang chạy), lỗi có thật nhưng hiếm gặp ghi [Hiếm], còn lại là [Góp ý]; hai loại này vẫn PASS. Mỗi lỗi ghi kèm "Đáng sửa: có/không" và lý do ngắn. Từ lần 2, reviewer nhận kết quả lần trước và chỉ phần vừa sửa. FAIL 2 lần liên tiếp thì bot hỏi bạn: sửa tiếp, nhận bản hiện tại, hay đổi cách làm.
+  - Kết luận lấy từ trường JSON `verdict`, thiếu thì đọc trong nội dung; ghi PASS mà còn lỗi [Chặn] thì tính là FAIL, không rõ thì bot báo bạn. Mỗi lần review ghi một dòng log: `journalctl -u the-assistant | grep auto_review_`.
 - **Lỗi CI & comment PR:** phản hồi được gom thành một thẻ trong thread cũ kèm nút **Chạy sửa** / **Bỏ qua**; comment từ trang review cũng dùng thẻ này. Agent được dặn không tự push.
 
 <details>
