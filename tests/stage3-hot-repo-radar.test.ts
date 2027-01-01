@@ -307,7 +307,7 @@ test('Stage 3 Radar: /radar scan/list/status, Forum creation + 403 fallback, HIT
   fs.mkdirSync(workdir, { recursive: true });
   const dbPath = path.join(tmpDir, 'daemon.sqlite');
   const logDir = path.join(tmpDir, 'logs');
-  const forumPosts: Array<{ forumId: string; name: string }> = [];
+  const forumPosts: Array<{ forumId: string; name: string; body: Record<string, unknown> }> = [];
   const channelMessages: Array<{ channelId: string; body: Record<string, unknown> }> = [];
   let createdForumCount = 0;
 
@@ -345,7 +345,7 @@ test('Stage 3 Radar: /radar scan/list/status, Forum creation + 403 fallback, HIT
     if (method === 'POST' && url.includes('/threads')) {
       const m = url.match(/\/channels\/(\d+)\/threads/);
       const fid = m?.[1] ?? 'unknown';
-      forumPosts.push({ forumId: fid, name: String(body.name ?? '') });
+      forumPosts.push({ forumId: fid, name: String(body.name ?? ''), body });
       return {
         ok: true,
         status: 200,
@@ -380,7 +380,13 @@ test('Stage 3 Radar: /radar scan/list/status, Forum creation + 403 fallback, HIT
   };
 
   const items = [
-    makeSampleRadarItem({ repoFullName: 'acme/repo-task', suggestedSkillSlug: 'radar-acme-repo-task' }),
+    makeSampleRadarItem({
+      repoFullName: 'acme/repo-task',
+      suggestedSkillSlug: 'radar-acme-repo-task',
+      createdAt: '2026-12-01T00:00:00Z',
+      ownerType: 'Organization',
+      fastStars: true,
+    }),
     makeSampleRadarItem({ repoFullName: 'acme/repo-skill', suggestedSkillSlug: 'radar-acme-repo-skill' }),
     makeSampleRadarItem({ repoFullName: 'acme/repo-reject', suggestedSkillSlug: 'radar-acme-repo-reject' }),
   ];
@@ -438,6 +444,7 @@ test('Stage 3 Radar: /radar scan/list/status, Forum creation + 403 fallback, HIT
     assert.equal(runtime.store.getRadarForumChannelId(), '800000000000000001');
     assert.equal(runtime.store.isTrackedChannelOrThread('800000000000000001'), true);
     assert.equal(forumPosts.length, 3);
+    assert.match(JSON.stringify(forumPosts[0].body), /Chủ repo: \*\*Tổ chức\*\*.*Tạo ngày: \*\*2026-12-01\*\*.*sao tăng rất nhanh/);
 
     // Second scan dedupes all 3 repos.
     const dupReply = await runtime.taskQueue.handleSlashCommand({
@@ -1221,7 +1228,13 @@ test('Radar v2: Dual-Sandbox 4-stage pipeline (Sandbox clone -> Select project -
     const propC = runtime.store.createProposal({
       kind: 'hot_repo',
       title: 'acme/repo-skill-fw',
-      payload: makeSampleRadarItem({ repoFullName: 'acme/repo-skill-fw', suggestedSkillSlug: 'radar-acme-v2' }),
+      payload: makeSampleRadarItem({
+        repoFullName: 'acme/repo-skill-fw',
+        suggestedSkillSlug: 'radar-acme-v2',
+        createdAt: '2026-12-10T00:00:00Z',
+        ownerType: 'Organization',
+        fastStars: true,
+      }),
       source: 'hot-repo-radar',
       reason: 'test',
     });
@@ -1266,6 +1279,9 @@ test('Radar v2: Dual-Sandbox 4-stage pipeline (Sandbox clone -> Select project -
       assert.equal(components.length, 3);
       assert.ok(components.every((btn) => !btn.disabled));
     }
+    const patchedC = patchedMessages.find((m) => m.url.endsWith('/messages/msg_init_c'));
+    assert.ok(patchedC);
+    assert.match(JSON.stringify(patchedC.body), /Chủ repo: \*\*Tổ chức\*\*.*Tạo ngày: \*\*2026-12-10\*\*.*sao tăng rất nhanh/);
 
     // /radar action:cleanup works cleanly
     const cleanupReply = await runtime.taskQueue.handleSlashCommand({

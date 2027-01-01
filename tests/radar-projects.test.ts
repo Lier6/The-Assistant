@@ -78,7 +78,7 @@ function writeProject(dir: string, pkgName: string): void {
     '## Storage',
     'SQLite database with FTS5. SQLite everywhere.',
     '## Bot',
-    'A Discord bot; Discord slash commands. secretcustomer data.',
+    'A Discord bot in Node.js; Discord slash commands. secretcustomer data.',
   ].join('\n'));
 }
 
@@ -412,7 +412,11 @@ test('per-project radar: approval, opt-in, private config, own forum, dedupe, si
     assert.doesNotMatch(JSON.stringify(scans[0].config), /languages/);
     assert.equal(scans[0].config.rankBy, 'relevance');
     assert.ok((scans[0].config.avoidTerms as string[]).includes('awesome'));
-    assert.ok((scans[0].config.profiles as Array<{ keywords: string[] }>).every((p) => Array.isArray(p.keywords)));
+    const approvedKeywords = loadProjectRadarState(store, alpha.id).approved!.keywords;
+    assert.ok(approvedKeywords.length > 0);
+    for (const p of scans[0].config.profiles as Array<{ keywords: string[] }>) {
+      assert.deepEqual(p.keywords, approvedKeywords);
+    }
     // The summary is translated in one read-only call; the lone reply that is not JSON keeps the original.
     assert.equal(translations.length, 1);
     assert.match(translations[0], /into Vietnamese \(vi\)/);
