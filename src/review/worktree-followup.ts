@@ -12,6 +12,7 @@ import type { EditRequests } from './edit-requests.ts';
 import type { GithubTaskRequest, ReviewComment } from './review-server.ts';
 import { findRepos, readRepoChange, snapshotRepos, type RepoChange, type RepoSnapshot } from './repo-changes.ts';
 import { readTreeDiff, readWorktreeDiff, snapshotTree } from './worktree-diff.ts';
+import { readVerdict } from './verdict.ts';
 
 export interface ReviewTargetHint {
   model?: string;
@@ -133,6 +134,8 @@ function reviewPrompt(round: { previous: boolean; onlyNew: boolean }): string {
     'then at most 3 others: "[Hiếm]" for a real problem that only rare input or circumstances reach, saying when it happens,',
     'and "[Góp ý]" for the rest. End every finding with "→ Đáng sửa: có" or "→ Đáng sửa: không" and a reason of a few words,',
     'weighing how often it happens and how bad it is against the code the fix adds. A finding not worth fixing cannot block.',
+    'Use "[Chặn]" only for findings that still hold, not for fixed ones.',
+    'Also set the top-level JSON field "verdict" to "PASS" or "FAIL", the same as in "reply".',
   ].join('\n');
 }
 
@@ -269,7 +272,12 @@ async function reviewDiffs(
   },
 ): Promise<void> {
   const diffs = input.diffs.filter((d) => d.diff.trim());
-  if (diffs.length === 0) return;
+  // Every review leaves one auto_review_* line, so a round that went wrong can be traced in the log.
+  const about = `run=${input.runId} subject=${input.subject ?? 'none'}`;
+  if (diffs.length === 0) {
+    deps.onLog?.('info', 'auto_review_skipped', `${about} reason=nothing_new`);
+    return;
+  }
   const limit = reviewCharLimit(diffs.map((d) => d.diff.length));
   const cut = diffs.filter((d) => d.diff.length > limit).map((d) => d.source);
 
@@ -332,6 +340,11 @@ async function reviewDiffs(
 
   if (!result) {
     const reason = redactSecrets(lastErr instanceof Error ? lastErr.message : String(lastErr)).slice(0, 500);
+    deps.onLog?.(
+      'warn',
+      'auto_review_failed',
+      `${about} cli=${lastCandidateKey} outOfQuota=${failedQuotaDrivers.join(',') || 'none'} reason=${reason}`,
+    );
     if (failedQuotaDrivers.length > 1 && failedQuotaDrivers.length === candidates.length) {
       await deps.send(
         input.channelId,
@@ -349,17 +362,33 @@ async function reviewDiffs(
   }
 
   const review = redactSecrets((result.handoff.reply || result.handoff.summary).trim()).slice(0, MAX_REVIEW_REPLY_CHARS);
-  const verdict = /VERDICT:\W*(PASS|FAIL)/i.exec(review)?.[1]?.toUpperCase();
-  const failures = verdict === 'FAIL' ? (previous?.failures ?? 0) + 1 : 0;
+  const { verdict, source, blocking, overruled } = readVerdict(result.handoff, review);
+  // An unclear review neither counts as a failure nor clears the earlier ones.
+  const failures = verdict === 'PASS' ? 0 : (previous?.failures ?? 0) + (verdict === 'FAIL' ? 1 : 0);
   if (input.subject && verdict) {
     // A diff that was cut has unread parts, so the next review must get all of it again.
     deps.store.saveReviewState(input.subject, { failures, review, reviewedTree: cut.length === 0 ? input.tree ?? null : null });
+  } else if (input.subject && !previous) {
+    // Keep what it said; the diff does not count as reviewed. Earlier findings are never replaced by an unclear review.
+    deps.store.saveReviewState(input.subject, { failures, review, reviewedTree: null });
   }
-  const stop = failures >= MAX_FAILURES ? `\n${stopNote(failures)}` : '';
+  deps.onLog?.(
+    verdict && !overruled ? 'info' : 'warn',
+    verdict ? 'auto_review_done' : 'auto_review_unclear',
+    `${about} cli=${result.adapter} verdict=${verdict ?? 'none'} source=${source} blocking=${blocking} failures=${failures}` +
+      ` previous=${previous ? 'yes' : 'no'} diffChars=${diffs.reduce((sum, d) => sum + d.diff.length, 0)} cut=${cut.length}` +
+      ` ms=${result.durationMs}${overruled ? ' overruled=PASS' : ''}` +
+      (verdict ? '' : ` reply=${JSON.stringify(review.slice(0, 300))}`),
+  );
+  const stop = verdict === 'FAIL' && failures >= MAX_FAILURES ? `\n${stopNote(failures)}` : '';
   const via = failedQuotaDrivers.length > 0
     ? ` *(${result.adapter} — tự chuyển sau khi ${failedQuotaDrivers.join(', ')} hết quota)*`
     : ` *(${result.adapter})*`;
-  const note = cut.length > 0 ? `\n⚠️ Diff dài, mới soát phần đầu của: ${cut.join(', ')}.` : '';
+  const note = [
+    ...(cut.length > 0 ? [`\n⚠️ Diff dài, mới soát phần đầu của: ${cut.join(', ')}.`] : []),
+    ...(overruled ? ['\n⚠️ Reviewer ghi PASS nhưng vẫn nêu lỗi [Chặn], nên tính là FAIL.'] : []),
+    ...(verdict ? [] : ['\n⚠️ Reviewer không ghi rõ PASS hay FAIL, nên lần này không được tính. Bạn đọc nội dung bên dưới để quyết định.']),
+  ].join('');
   // Before sending: a Discord error must not hide the findings from the next turn.
   deps.store.appendTaskReview(input.runId, `Auto-review (${result.adapter}):${note}${stop}\n${review}`);
   const text = `🧐 **Auto-review**${via}${note}\n${review}${stop}`;

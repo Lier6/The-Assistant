@@ -108,6 +108,7 @@ const HANDOFF_TOP_KEYS = new Set([
   'targetBranch',
   'verifyStatus',
   'verifySummary',
+  'verdict',
   'done',
   'nextStep',
 ]);

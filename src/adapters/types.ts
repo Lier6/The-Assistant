@@ -94,6 +94,8 @@ export interface WorkerHandoff {
   targetBranch?: string;
   verifyStatus: 'PASS' | 'FAIL' | 'SKIPPED' | 'UNKNOWN';
   verifySummary?: string;
+  /** Outcome of an auto-review; other tasks do not set it. */
+  verdict?: 'PASS' | 'FAIL';
   done?: boolean;
   nextStep?: string;
   raw?: unknown;
@@ -608,6 +610,7 @@ export function normalizeHandoffObject(obj: unknown, defaultSource: string): Wor
   const memoryProposals = asMemoryProposals(rec.memoryProposals, rec.memoryUpdates, rec.personalNotes);
   const usedNotes = asProposalStrings([rec.usedNotes]);
   const reply = typeof rec.reply === 'string' && rec.reply.trim() ? rec.reply.trim() : undefined;
+  const verdict = typeof rec.verdict === 'string' ? rec.verdict.trim().toUpperCase() : '';
 
   return {
     schemaVersion: typeof rec.schemaVersion === 'number' && Number.isInteger(rec.schemaVersion)
@@ -629,6 +632,7 @@ export function normalizeHandoffObject(obj: unknown, defaultSource: string): Wor
       : {}),
     verifyStatus,
     ...(typeof rec.verifySummary === 'string' ? { verifySummary: rec.verifySummary } : {}),
+    ...(verdict === 'PASS' || verdict === 'FAIL' ? { verdict } : {}),
     ...(typeof rec.done === 'boolean' ? { done: rec.done } : {}),
     ...(typeof rec.nextStep === 'string' ? { nextStep: rec.nextStep } : {}),
     raw: obj,
