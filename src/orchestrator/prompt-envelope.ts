@@ -34,6 +34,10 @@ const MEMORY_NOTE_GUIDE = [
   'Start with "[global] " only when the user said a preference holds in every project.',
 ].join(' ');
 
+/** Read by the next session on the thread, which may be another CLI. */
+const CONTINUITY_GUIDE =
+  'optional "verifySummary" (<= 200 chars: what was checked and the result, naming what failed), optional "nextStep" (<= 200 chars: what is still to be done or what the user must do; omit when nothing is left)';
+
 /**
  * Wraps worker prompts with a clear trust boundary separating system/task
  * instructions from untrusted external files/logs to mitigate prompt injection.
@@ -59,8 +63,8 @@ export function wrapWorkerPrompt(input: WorkerPromptEnvelopeInput): string {
         ];
 
   const outputRule = input.conversational
-    ? `- Return a single valid WorkerHandoff JSON object with: "summary" (concise 1-line summary), "reply" (full helpful Markdown answer in the user's language, e.g. Vietnamese, with bullet points/code blocks/tables as appropriate; NEVER emit \`file:///\` Markdown links on Discord — format file references as inline code like \`path/to/file.ts#L10-L20\`), "status" ("ok"|"error"|"blocked"), "verifyStatus" ("PASS"|"FAIL"|"SKIPPED"|"UNKNOWN" — use "SKIPPED" for Q&A/lookups with no tests, "FAIL" only when a build/test actually fails), "touchedFiles", "commands", "actions", optional "memoryProposals" (${MEMORY_NOTE_GUIDE} NEVER secrets, code bugs, repository research notes, architecture summaries, licenses, or third-party patterns), optional "usedNotes" (opening words, copied exactly, of up to 3 Project Memory notes that changed what you did; omit when none did), and optional "lessonProposals" / "lessons" (max 2 reusable verified code/engineering lessons, repo research insights, or architectural patterns for the-core with title/content/tags/verified).`
-    : `- Return a single valid WorkerHandoff JSON object containing at minimum non-empty "summary", "status" ("ok"|"error"|"blocked"), "verifyStatus" ("PASS"|"FAIL"|"SKIPPED"|"UNKNOWN"), "touchedFiles", "commands", "actions", optional "memoryProposals" (${MEMORY_NOTE_GUIDE} NEVER repo research notes, architecture summaries, licenses, or third-party patterns), optional "usedNotes" (opening words, copied exactly, of up to 3 Project Memory notes that changed what you did; omit when none did), and optional "lessonProposals" / "lessons" (max 2 reusable verified code/engineering lessons or research insights for the-core with title/content/tags/verified). Invalid JSON fails closed.`;
+    ? `- Return a single valid WorkerHandoff JSON object with: "summary" (concise 1-line summary), "reply" (full helpful Markdown answer in the user's language, e.g. Vietnamese, with bullet points/code blocks/tables as appropriate; NEVER emit \`file:///\` Markdown links on Discord — format file references as inline code like \`path/to/file.ts#L10-L20\`), "status" ("ok"|"error"|"blocked"), "verifyStatus" ("PASS"|"FAIL"|"SKIPPED"|"UNKNOWN" — use "SKIPPED" for Q&A/lookups with no tests, "FAIL" only when a build/test actually fails), "touchedFiles", "commands", "actions", ${CONTINUITY_GUIDE}, optional "memoryProposals" (${MEMORY_NOTE_GUIDE} NEVER secrets, code bugs, repository research notes, architecture summaries, licenses, or third-party patterns), optional "usedNotes" (opening words, copied exactly, of up to 3 Project Memory notes that changed what you did; omit when none did), and optional "lessonProposals" / "lessons" (max 2 reusable verified code/engineering lessons, repo research insights, or architectural patterns for the-core with title/content/tags/verified).`
+    : `- Return a single valid WorkerHandoff JSON object containing at minimum non-empty "summary", "status" ("ok"|"error"|"blocked"), "verifyStatus" ("PASS"|"FAIL"|"SKIPPED"|"UNKNOWN"), "touchedFiles", "commands", "actions", ${CONTINUITY_GUIDE}, optional "memoryProposals" (${MEMORY_NOTE_GUIDE} NEVER repo research notes, architecture summaries, licenses, or third-party patterns), optional "usedNotes" (opening words, copied exactly, of up to 3 Project Memory notes that changed what you did; omit when none did), and optional "lessonProposals" / "lessons" (max 2 reusable verified code/engineering lessons or research insights for the-core with title/content/tags/verified). Invalid JSON fails closed.`;
 
   const worktreeRules = input.worktreeBranch?.trim()
     ? [
