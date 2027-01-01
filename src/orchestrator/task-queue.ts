@@ -63,6 +63,7 @@ import {
   buildTaskStatsEmbed,
   buildUsageQuotaEmbed,
   sanitizeDiscordMarkdownLinks,
+  buildReplyMessagePayload,
   splitDiscordReply,
   truncate,
   type DiscordEmbedField,
@@ -1831,11 +1832,12 @@ export class SingleFlightTaskQueue {
       applicationId: '',
     });
     if (this.notifier?.sendMessageToChannel) {
-      const payload: Record<string, unknown> = {};
-      const parts = res.split ? splitDiscordReply(res.content, 1900).map((m) => m.content) : [res.content];
+      const parts = res.split
+        ? splitDiscordReply(res.content, 1900).map(buildReplyMessagePayload)
+        : [res.content];
       for (const part of parts.slice(0, -1)) await this.notifier.sendMessageToChannel(event.channelId, part);
       const last = parts.at(-1);
-      if (last) payload.content = last;
+      const payload: Record<string, unknown> = typeof last === 'string' ? (last ? { content: last } : {}) : { ...last };
       if (res.embeds && res.embeds.length > 0) payload.embeds = res.embeds;
       if (res.components && res.components.length > 0) payload.components = res.components;
       if (Object.keys(payload).length > 0) {
@@ -2719,11 +2721,7 @@ export class SingleFlightTaskQueue {
     const sanitizedText = sanitizeDiscordMarkdownLinks(stripFileMarkers(rawText));
     const chunks = splitDiscordReply(sanitizedText, 1900);
     for (let i = 0; i < chunks.length; i += 1) {
-      const { content, copyOnly } = chunks[i]!;
-      // Suppress link previews and pings on raw commands (no code fence to shield them).
-      const chunk = copyOnly
-        ? { content, flags: 4, allowed_mentions: { parse: [] } }
-        : content;
+      const chunk = buildReplyMessagePayload(chunks[i]!);
       const filesForChunk = i === chunks.length - 1 && outboundImages.length > 0
         ? outboundImages
         : undefined;

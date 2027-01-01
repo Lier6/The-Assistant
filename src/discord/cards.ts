@@ -455,36 +455,33 @@ export function splitDiscordMarkdown(rawText: string, maxLen = 1900): string[] {
 }
 
 export interface DiscordReplyMessage {
+  /** For a command: the raw command without fences. */
   content: string;
-  /** Raw command without fences, so mobile "Copy Text" yields exactly the command. */
+  /** A command. `buildReplyMessagePayload` frames it and adds the copy button. */
   copyOnly: boolean;
+  /** Card title. Set on the card of a step; its `content` may then be empty. */
+  step?: string;
 }
 
 const COMMAND_FENCE_LANGS = new Set(['bash', 'sh', 'shell', 'zsh', 'powershell', 'ps1', 'cmd', 'bat']);
 
+type ReplyBlock = { kind: 'line' | 'code' | 'command'; text: string };
+
 /**
- * Like splitDiscordMarkdown, but moves each command block into its own message.
- * Discord mobile can only copy a whole message, not a single code block.
+ * Like splitDiscordMarkdown, but moves each command block into its own message, and each step of a
+ * how-to into its own card. Discord mobile can only copy a whole message, not a single code block.
  * Commands are shell-labelled fences, or unlabelled fences holding one line.
  * Commands too long for one message stay fenced in the surrounding text.
  */
 export function splitDiscordReply(rawText: string, maxLen = 1900): DiscordReplyMessage[] {
   const limit = Math.max(100, Math.min(DISCORD_MESSAGE_CONTENT_MAX_LEN, Math.floor(maxLen)));
   const lines = redactSecrets(rawText.replace(/\r\n/g, '\n')).split('\n');
-  const messages: DiscordReplyMessage[] = [];
-  let prose: string[] = [];
-
-  const flushProse = (): void => {
-    for (const content of splitDiscordMarkdown(prose.join('\n'), limit)) {
-      messages.push({ content, copyOnly: false });
-    }
-    prose = [];
-  };
+  const blocks: ReplyBlock[] = [];
 
   for (let i = 0; i < lines.length; i += 1) {
     const open = lines[i]!.match(/^([ \t]*)(`{3,})[ \t]*([^`]*)$/);
     if (!open) {
-      prose.push(lines[i]!);
+      blocks.push({ kind: 'line', text: lines[i]! });
       continue;
     }
     const [, indent, ticks, info] = open;
@@ -504,49 +501,159 @@ export function splitDiscordReply(rawText: string, maxLen = 1900): DiscordReplyM
       command.length > 0 &&
       command.length <= limit &&
       (COMMAND_FENCE_LANGS.has(lang) || (lang === '' && !command.includes('\n')));
-    if (isCommand) {
-      flushProse();
-      messages.push({ content: command, copyOnly: true });
-    } else {
-      prose.push(...lines.slice(i, end + 1));
-    }
+    if (isCommand) blocks.push({ kind: 'command', text: command });
+    else blocks.push({ kind: 'code', text: lines.slice(i, end + 1).join('\n') });
     i = end;
   }
-  flushProse();
-  return numberSteps(messages);
+
+  const steps = findSteps(blocks);
+  const messages: DiscordReplyMessage[] = [];
+  let prose: string[] = [];
+  let step: string | undefined;
+  const flush = (): void => {
+    const chunks = splitDiscordMarkdown(prose.join('\n'), limit);
+    prose = [];
+    if (step !== undefined) {
+      messages.push({ content: chunks.shift() ?? '', copyOnly: false, step });
+      step = undefined;
+    }
+    for (const content of chunks) messages.push({ content, copyOnly: false });
+  };
+  blocks.forEach((block, i) => {
+    const opened = steps.get(i);
+    if (opened) {
+      flush();
+      step = opened.title;
+      if (opened.rest) prose.push(opened.rest);
+      // The marker line is now the card title. Only an unmarked first step starts at its command.
+      if (block.kind !== 'command') return;
+    }
+    if (block.kind === 'command') {
+      flush();
+      messages.push({ content: block.text, copyOnly: true });
+    } else {
+      prose.push(block.text);
+    }
+  });
+  flush();
+  return messages;
 }
 
 const BARE_SEPARATOR_RE = /^-{5,}$/;
-const STEP_SEPARATOR_RE = /^-{3,}\s*(?:bước|step)\s*\d+(?:\/\d+)?\s*-{3,}$/i;
-const STEP_LABEL_RE = /(?:bước|step)\s*\d/i;
+/** "----------bước 1----------", "--- bước kiểm tra ---", "### Bước 1: title", "**Bước 1:** title". */
+const STEP_MARKER_RES = [
+  /^-{3,}\s*(?:bước|step)(?:\s+(\d+)(?:\/\d+)?)?[\s:.]*(.*?)\s*-{3,}$/i,
+  /^#{1,6}\s+\**(?:bước|step)\s+(\d+)(?:\/\d+)?(?![\w.]*\d)[\s:.)—–-]*(.*)$/i,
+  /^\*\*(?:bước|step)\s+(\d+)(?:\/\d+)?(?![\w.]*\d)[\s:.)—–-]*(.*)$/i,
+];
+/** "1. **Title** rest" at the left margin. */
+const NUMBERED_TITLE_RE = /^(\d+)\.\s+\*\*(.+)$/;
+const STEP_TITLE_MAX_LEN = 200;
 
 /**
- * Puts "----------bước 1----------" before every command of a sequence. Agents mark a sequence with
- * dashed lines, but often leave out the number or the line before the first command. Commands without
- * any such line are alternatives or examples and stay as written.
+ * Maps the block that opens each step to its card title, and to text on that line that belongs in the
+ * card body. Agents mark steps in different ways and often leave out the number, or the line before
+ * the first command, so steps are numbered here. Empty when the reply has no command, or has
+ * commands that are only alternatives or examples.
  */
-function numberSteps(messages: DiscordReplyMessage[]): DiscordReplyMessage[] {
-  const commands = messages.flatMap((m, i) => (m.copyOnly ? [i] : []));
-  if (commands.length < 2) return messages;
+function findSteps(blocks: readonly ReplyBlock[]): Map<number, { title: string; rest: string }> {
+  const steps = new Map<number, { title: string; rest: string }>();
+  const commands = blocks.flatMap((b, i) => (b.kind === 'command' ? [i] : []));
+  if (commands.length === 0) return steps;
   const [first, last] = [commands[0]!, commands.at(-1)!];
-  // A bare line outside the sequence is an ordinary rule.
-  const isSeparator = (line: string, i: number): boolean =>
-    STEP_SEPARATOR_RE.test(line.trim()) || (i > first && i < last && BARE_SEPARATOR_RE.test(line.trim()));
-  let found = false;
-  const prose = messages.map((message, i) => {
-    if (message.copyOnly) return message.content;
-    const lines = message.content.split('\n');
-    const kept = lines.filter((line) => !isSeparator(line, i));
-    if (kept.length < lines.length) found = true;
-    return kept.join('\n').trim();
+
+  const found = new Map<number, RegExpMatchArray>();
+  blocks.forEach((block, i) => {
+    if (block.kind !== 'line') return;
+    const line = block.text.trim();
+    const match = STEP_MARKER_RES.map((re) => line.match(re)).find(Boolean);
+    if (match) found.set(i, match);
   });
-  // Steps the agent numbered in its own words are not numbered twice.
-  if (!found || messages.some((m, i) => !m.copyOnly && STEP_LABEL_RE.test(prose[i]!))) return messages;
-  let step = 0;
-  return messages.flatMap((message, i) => {
-    if (message.copyOnly) return [{ content: `----------bước ${(step += 1)}----------`, copyOnly: false }, message];
-    return prose[i] ? [{ content: prose[i], copyOnly: false }] : [];
+  // With numbered markers, a numbered list is just a list inside a step.
+  if (![...found.values()].some((match) => match[1])) {
+    for (const [i, match] of findNumberedTitles(blocks, last)) found.set(i, match);
+  }
+  // A bare line between two commands parts them, unless a marker before the next command already does.
+  blocks.forEach((block, i) => {
+    if (block.kind !== 'line' || i < first || i > last || !BARE_SEPARATOR_RE.test(block.text.trim())) return;
+    const next = commands.find((at) => at > i)!;
+    if (![...found.keys()].some((at) => at > i && at < next)) found.set(i, ['', '', ''] as RegExpMatchArray);
+    else block.text = '';
   });
+  if (found.size === 0) return steps;
+
+  const markers = [...found].sort(([a], [b]) => a - b);
+  if (markers[0]![0] > first) markers.unshift([first, ['', '', ''] as RegExpMatchArray]);
+  let current = 0;
+  for (const [at, match] of markers) {
+    current = Math.max(current + 1, Number(match[1] || 0));
+    const { title, rest } = splitStepTitle(match[2] ?? '');
+    steps.set(at, { title: title ? `Bước ${current}: ${title}` : `Bước ${current}`, rest });
+  }
+  return steps;
+}
+
+/** "Title** rest" keeps the bold part as the title; "** text" and plain text are all title. */
+function splitStepTitle(text: string): { title: string; rest: string } {
+  const [bold, ...after] = text.split('**');
+  const hasBold = bold!.trim() !== '' && after.length > 0;
+  const title = (hasBold ? bold! : text.replace(/\*\*/g, '')).trim().replace(/[\s:]+$/, '');
+  const rest = hasBold ? after.join('**').trim().replace(/^:\s*/, '') : '';
+  return title.length > STEP_TITLE_MAX_LEN
+    ? { title: '', rest: `${title} ${rest}`.trim() }
+    : { title, rest };
+}
+
+/** A list counting 1, 2, ... with bold titles is a how-to only if one of its items holds a command. */
+function findNumberedTitles(
+  blocks: readonly ReplyBlock[],
+  lastCommand: number,
+): Map<number, RegExpMatchArray> {
+  const items = new Map<number, RegExpMatchArray>();
+  blocks.forEach((block, i) => {
+    const match = block.kind === 'line' ? block.text.match(NUMBERED_TITLE_RE) : null;
+    if (match) items.set(i, match);
+  });
+  const starts = [...items.keys()];
+  const counts = starts.length >= 2 && starts.every((at, i) => Number(items.get(at)![1]) === i + 1);
+  return counts && lastCommand > starts[0]! ? items : new Map();
+}
+
+const STEP_CARD_COLOR = 0x5865f2;
+export const COPY_COMMAND_CUSTOM_ID = 'reply:copy';
+
+/** What to send to Discord for one part of a reply: text, a step card, or a framed command. */
+export function buildReplyMessagePayload(message: DiscordReplyMessage): string | Record<string, unknown> {
+  if (message.step !== undefined) {
+    return {
+      embeds: [{
+        title: message.step,
+        ...(message.content ? { description: message.content } : {}),
+        color: STEP_CARD_COLOR,
+      }],
+      allowed_mentions: { parse: [] },
+    };
+  }
+  if (!message.copyOnly) return message.content;
+  const framed = `\`\`\`bash\n${message.content}\n\`\`\``;
+  // A frame cannot hold its own fence. Without one, suppress link previews (4).
+  if (message.content.includes('```') || framed.length > DISCORD_MESSAGE_CONTENT_MAX_LEN) {
+    return { content: message.content, flags: 4, allowed_mentions: { parse: [] } };
+  }
+  return {
+    content: framed,
+    allowed_mentions: { parse: [] },
+    components: [{
+      type: 1,
+      components: [{ type: 2, style: 2, label: '📋 Copy', custom_id: COPY_COMMAND_CUSTOM_ID }],
+    }],
+  };
+}
+
+/** The raw command inside a framed message, for the copy button. */
+export function unframeCommand(content: unknown): string | null {
+  const match = typeof content === 'string' ? content.match(/^```bash\n([\s\S]+)\n```$/) : null;
+  return match ? match[1]! : null;
 }
 
 export function buildHitlCustomId(action: HitlButtonAction, hitlId: string): string {
