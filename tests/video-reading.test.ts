@@ -304,6 +304,13 @@ test('speech: the model follows the language of each piece, and an interrupted r
   const asr = broken && again.calls.filter((c) => c.tool === 'asr');
   assert.equal(asr.length, 1);
 
+  // Samples that disagree: the piece is read again in parts of two minutes.
+  let sample = 0;
+  const mixed = fakeTools({ duration: 400, spoken: 60, language: (piece) => (piece === 1 ? ['vi', 'ru', 'vi'][sample++]! : piece === 2 ? 'vi' : 'ru') });
+  const both = await readVideo({ kind: 'file', name: 'c.mp4', filePath: '/in/c.mp4' }, { tools: TOOLS, outDir: tempDir(t), runner: mixed.runner });
+  assert.match(fs.readFileSync(both.transcript!.filePath, 'utf8'), /^\[0:00\] .*\n\[2:00\] .*\n\[4:00\] .*\n\[6:00\] .*\n$/);
+  assert.match(both.transcript!.source, /vi, ru$/);
+
   const silent = fakeTools({ spoken: 0 });
   const quiet = await readVideo({ kind: 'file', name: 'b.mp4', filePath: '/in/b.mp4' }, { tools: TOOLS, outDir: tempDir(t), runner: silent.runner });
   assert.equal(silent.calls.some((c) => c.tool === 'asr'), false);

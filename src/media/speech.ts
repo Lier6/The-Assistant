@@ -7,6 +7,8 @@ import path from 'node:path';
 import { parseRecognizedSpeech, type SpokenSegment } from './captions.ts';
 
 const PIECE_SECONDS = 600;
+/** A piece whose samples disagree on the language is read again in parts of this length. */
+const PART_SECONDS = 120;
 const SAMPLE_SECONDS = 20;
 /** Less speech than this in a piece is noise. */
 const MIN_SPEECH_SECONDS = 1;
@@ -35,7 +37,7 @@ export type ToolRun = (
 ) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
 
 interface Piece {
-  language: string | null;
+  languages: string[];
   segments: SpokenSegment[];
 }
 
@@ -108,6 +110,10 @@ export async function transcribe(input: {
   const env = { LD_LIBRARY_PATH: tools.libDir };
   const vadModel = `--silero-vad-model=${path.join(tools.modelsDir, 'silero_vad.onnx')}`;
   const languageModel = modelArgsForDetector(path.join(tools.modelsDir, 'language'));
+  const argsFor = (language: string) => {
+    const model = speechModelFor(language);
+    return modelArgs(path.join(tools.modelsDir, model), model);
+  };
   const must = async (...args: Parameters<ToolRun>) => {
     const res = await run(...args);
     if (res.exitCode !== 0) throw new Error(res.stderr.slice(-1000) || `${path.basename(args[0])} failed`);
@@ -120,20 +126,21 @@ export async function transcribe(input: {
   const missing = new Set<string>();
   let previous: string | null = null;
 
-  const readPiece = async (index: number): Promise<Piece> => {
+  /** Times in the result count from the start of the video. */
+  const readPiece = async (from: number, length: number): Promise<Piece> => {
     const wav = path.join(outDir, 'piece.wav');
     const speech = path.join(outDir, 'piece-speech.wav');
     const sample = path.join(outDir, 'piece-sample.wav');
     try {
       await must(input.ffmpeg, [
         '-nostdin', '-v', 'error', '-y', '-threads', '2', ...input.ffmpegGuard,
-        '-ss', String(index * PIECE_SECONDS), '-t', String(PIECE_SECONDS), '-i', input.filePath,
+        '-ss', String(from), '-t', String(length), '-i', input.filePath,
         '-map', '0:a:0', '-af', LEVEL, '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', wav,
       ], 180_000);
       fs.rmSync(speech, { force: true });
       await must(tools.vad, [vadModel, wav, speech], 120_000, env);
       const spoken = fs.existsSync(speech) ? fs.statSync(speech).size / WAV_BYTES_PER_SECOND : 0;
-      if (spoken < MIN_SPEECH_SECONDS) return { language: null, segments: [] };
+      if (spoken < MIN_SPEECH_SECONDS) return { languages: [], segments: [] };
 
       const starts = spoken <= SAMPLE_SECONDS * 2 ? [0] : [0.15, 0.5, 0.8].map((part) => part * (spoken - SAMPLE_SECONDS));
       const votes: string[] = [];
@@ -145,17 +152,27 @@ export async function transcribe(input: {
         const code = /^\s*([a-z]{2,3})\s*$/m.exec(`${res.stdout}\n${res.stderr}`)?.[1];
         if (code) votes.push(code);
       }
-      const language = voteLanguage(votes, previous);
-      if (!language) return { language: null, segments: [] };
-      const model = speechModelFor(language);
-      const args = modelArgs(path.join(tools.modelsDir, model), model);
-      if (!args) return { language, segments: [] };
-      // The widest model runs at about half the speed of speech; the others are many times faster.
-      const res = await must(tools.recognizer, [THREADS, vadModel, ...args, wav], PIECE_SECONDS * 3000, env);
-      return { language, segments: parseRecognizedSpeech(res.stdout) };
+      const mixed = length > PART_SECONDS && new Set(votes).size > 1;
+      if (!mixed) {
+        const language = voteLanguage(votes, previous);
+        if (!language) return { languages: [], segments: [] };
+        previous = language;
+        const args = argsFor(language);
+        if (!args) return { languages: [language], segments: [] };
+        // The widest model runs at about half the speed of speech; the others are many times faster.
+        const res = await must(tools.recognizer, [THREADS, vadModel, ...args, wav], PIECE_SECONDS * 3000, env);
+        return { languages: [language], segments: parseRecognizedSpeech(res.stdout).map((s) => ({ ...s, start: s.start + from })) };
+      }
     } finally {
       for (const file of [wav, speech, sample]) fs.rmSync(file, { force: true });
     }
+    const whole: Piece = { languages: [], segments: [] };
+    for (let start = from; start < Math.min(from + length, input.durationSec); start += PART_SECONDS) {
+      const part = await readPiece(start, PART_SECONDS);
+      whole.languages.push(...part.languages);
+      whole.segments.push(...part.segments);
+    }
+    return whole;
   };
 
   for (let i = 0; i < total; i += 1) {
@@ -164,16 +181,15 @@ export async function transcribe(input: {
     try {
       piece = JSON.parse(fs.readFileSync(saved, 'utf8')) as Piece;
     } catch {
-      piece = await readPiece(i);
+      piece = await readPiece(i * PIECE_SECONDS, PIECE_SECONDS);
       fs.writeFileSync(`${saved}.new`, JSON.stringify(piece), { mode: 0o600 });
       fs.renameSync(`${saved}.new`, saved);
     }
-    if (piece.language) {
-      previous = piece.language;
-      const installed = modelArgs(path.join(tools.modelsDir, speechModelFor(piece.language)), speechModelFor(piece.language));
-      (installed ? languages : missing).add(piece.language);
+    for (const language of piece.languages) {
+      previous = language;
+      (argsFor(language) ? languages : missing).add(language);
     }
-    segments.push(...piece.segments.map((s) => ({ ...s, start: s.start + i * PIECE_SECONDS })));
+    segments.push(...piece.segments);
     input.onPiece?.(i + 1, total);
   }
   for (let i = 0; i < total; i += 1) fs.rmSync(path.join(outDir, `speech-${String(i + 1).padStart(3, '0')}.json`), { force: true });
