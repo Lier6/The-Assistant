@@ -407,6 +407,8 @@ test('messages with a video: one notice edited in place, later messages wait, fa
     skipBinaryExistsCheck: true,
   });
   const sent: string[] = [];
+  const sentTo: string[] = [];
+  const threads: string[] = [];
   const edits: string[] = [];
   let release = () => {};
   let gate = new Promise<void>((resolve) => { release = resolve; });
@@ -432,8 +434,16 @@ test('messages with a video: one notice edited in place, later messages wait, fa
     })) as never,
     notifier: {
       async sendMessageToChannel(channelId, payload) {
-        if (typeof payload === 'string') sent.push(payload);
+        if (typeof payload === 'string') {
+          sent.push(payload);
+          sentTo.push(channelId);
+        }
         return { channelId, messageId: `m${sent.length}` };
+      },
+      async createThreadFromMessage(channelId, messageId, name) {
+        assert.ok(!threads.includes(messageId), 'Discord refuses a second thread on a message');
+        threads.push(messageId);
+        return { threadId: messageId, parentId: channelId, name };
       },
       async editChannelMessage(_channelId, _messageId, payload) {
         if (typeof payload === 'string') edits.push(payload);
@@ -448,8 +458,8 @@ test('messages with a video: one notice edited in place, later messages wait, fa
     name: 'p', discordChannelId: 'ch', workdir, defaultMode: 'plan', defaultTier: 'medium', busyInputMode: 'queue',
   });
   store.upsertThread({ threadId: 'th', projectId: project.id, title: 't', status: 'active' });
-  const message = (messageId: string, content: string, filename?: string) => queue.handleMessageCreate({
-    messageId, channelId: 'th', authorId: 'u1', content,
+  const message = (messageId: string, content: string, filename?: string, channelId = 'th') => queue.handleMessageCreate({
+    messageId, channelId, authorId: 'u1', content,
     ...(filename ? { attachments: [{ id: 'a', filename, contentType: 'video/mp4', url: `https://cdn.discordapp.com/${filename}` }] } : {}),
   });
 
@@ -511,4 +521,30 @@ test('messages with a video: one notice edited in place, later messages wait, fa
   assert.deepEqual(waiting.listWaiting(), []);
   assert.equal(prompts.length, 5);
   assert.ok(sent.some((m) => m.includes('khởi động lại nhiều lần')));
+
+  // In a project channel the thread comes first and holds the notices; a restart uses it again.
+  gate = new Promise<void>((resolve) => { release = resolve; });
+  sent.length = 0;
+  sentTo.length = 0;
+  const root = message('7', 'So với radar', 'skill.mp4', 'ch');
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.deepEqual([threads, sent, sentTo], [['7'], ['🎬 Đang đọc 1 video…'], ['7']]);
+  // Another message in the project channel does not wait, a follow-up in the thread does.
+  await message('8', 'Việc khác', undefined, 'ch');
+  const followUp = message('9', 'Hỏi thêm', undefined, '7');
+  await queue.waitForIdle();
+  assert.equal(prompts.length, 6);
+  await queue.stop();
+  // The old process is gone: only its saved message is left.
+  void root;
+  void followUp;
+  queue = new SingleFlightTaskQueue(queueOptions);
+  queue.start();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  release();
+  for (let i = 0; i < 60 && !prompts.some((m) => m.includes('So với radar')); i += 1) await new Promise((resolve) => setTimeout(resolve, 50));
+  await queue.waitForIdle();
+  assert.deepEqual(threads, ['7', '8']);
+  assert.ok(sentTo.every((id) => id !== 'ch'));
+  assert.equal(store.getThread('7')!.title, 'So với radar');
 });

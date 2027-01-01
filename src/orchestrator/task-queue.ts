@@ -1234,25 +1234,27 @@ export class SingleFlightTaskQueue {
     this.kick();
   }
 
+  /** `replyChannelId`: where progress and problems are reported, when that is not the message's channel. */
   private async prepareMessageWithAttachments(
     event: DiscordMessageCreateEvent,
+    replyChannelId = event.channelId,
   ): Promise<{ promptContent: string; displayTitle: string; batchDir?: string } | null> {
-    for (let wait = this.videoWaits.get(event.channelId); wait; wait = this.videoWaits.get(event.channelId)) {
+    for (let wait = this.videoWaits.get(replyChannelId); wait; wait = this.videoWaits.get(replyChannelId)) {
       await wait;
       // The message that was waited for resumes first and queues its task before this one.
       await new Promise((resolve) => setImmediate(resolve));
     }
     const links = this.videoTools ? findVideoLinks(event.content) : [];
-    if (!this.hasVideo(event)) return this.prepareMessageContent(event, links);
+    if (!this.hasVideo(event)) return this.prepareMessageContent(event, links, replyChannelId);
     let release = (): void => {};
     const released = new Promise<void>((resolve) => { release = resolve; });
-    this.videoWaits.set(event.channelId, released);
+    this.videoWaits.set(replyChannelId, released);
     const letOthersPass = (): void => {
-      if (this.videoWaits.get(event.channelId) === released) this.videoWaits.delete(event.channelId);
+      if (this.videoWaits.get(replyChannelId) === released) this.videoWaits.delete(replyChannelId);
       release();
     };
     try {
-      return await this.prepareMessageContent(event, links, letOthersPass);
+      return await this.prepareMessageContent(event, links, replyChannelId, letOthersPass);
     } finally {
       letOthersPass();
     }
@@ -1273,13 +1275,14 @@ export class SingleFlightTaskQueue {
   private async readVideos(
     event: DiscordMessageCreateEvent,
     sources: readonly VideoSource[],
+    replyChannelId: string,
     letOthersPass: () => void,
   ): Promise<{ readings: VideoReading[]; readIds: Set<number>; failed: Array<{ filename: string; reason: string }>; told: boolean }> {
     const readings: VideoReading[] = [];
     const readIds = new Set<number>();
     const failed: Array<{ filename: string; reason: string }> = [];
     let shown = `🎬 Đang đọc ${sources.length} video…`;
-    const notice = await this.notifier?.sendMessageToChannel?.(event.channelId, shown).catch(() => undefined);
+    const notice = await this.notifier?.sendMessageToChannel?.(replyChannelId, shown).catch(() => undefined);
     const show = async (text: string): Promise<boolean> => {
       if (!notice || text === shown) return false;
       shown = text;
@@ -1329,6 +1332,7 @@ export class SingleFlightTaskQueue {
   private async prepareMessageContent(
     event: DiscordMessageCreateEvent,
     links: readonly string[],
+    replyChannelId: string,
     letOthersPass: () => void = () => {},
   ): Promise<{ promptContent: string; displayTitle: string; batchDir?: string } | null> {
     const content = event.content.trim();
@@ -1375,7 +1379,7 @@ export class SingleFlightTaskQueue {
     let videoBlock = '';
     const untold = [...res.skipped];
     if (sources.length > 0) {
-      const { readings, readIds, failed, told } = await this.readVideos(event, sources, letOthersPass);
+      const { readings, readIds, failed, told } = await this.readVideos(event, sources, replyChannelId, letOthersPass);
       videoBlock = formatVideoPromptBlock(readings, this.videoTools!);
       res.skipped.push(...failed);
       if (!told) untold.push(...failed);
@@ -1392,7 +1396,7 @@ export class SingleFlightTaskQueue {
       if (untold.length > 0 && this.notifier?.sendMessageToChannel) {
         const details = untold.map((s) => `\`${s.filename}\` (${s.reason})`).join(', ');
         await this.notifier
-          .sendMessageToChannel(event.channelId, `⚠️ Không thể đọc file đính kèm: ${details}`.slice(0, 1900))
+          .sendMessageToChannel(replyChannelId, `⚠️ Không thể đọc file đính kèm: ${details}`.slice(0, 1900))
           .catch(() => {});
       }
       return null;
@@ -1923,7 +1927,7 @@ export class SingleFlightTaskQueue {
       if (tries >= MAX_VIDEO_RESUMES) {
         this.videoLibrary.dropWaiting(event.messageId);
         this.onLog('error', 'video_resume_given_up', `Message ${event.messageId}: the bot restarted ${tries + 1} times while reading its video.`);
-        void this.notifier?.sendMessageToChannel?.(event.channelId, '⚠️ Bot bị khởi động lại nhiều lần khi đọc video này nên đã dừng. Bạn gửi lại để thử lần nữa.').catch(() => undefined);
+        void this.notifier?.sendMessageToChannel?.(this.store.getThread(event.messageId)?.threadId ?? event.channelId, '⚠️ Bot bị khởi động lại nhiều lần khi đọc video này nên đã dừng. Bạn gửi lại để thử lần nữa.').catch(() => undefined);
         continue;
       }
       this.onLog('info', 'video_read_resumed', `Reading the video of message ${event.messageId} again after a restart.`);
@@ -1973,27 +1977,36 @@ export class SingleFlightTaskQueue {
         ? { ...event, content: intent.cleanedPrompt }
         : event;
       const safeWorkdir = resolveContainedWorkdir(boundProject.workdir, this.workdirPolicy);
-      const prepared = await this.prepareMessageWithAttachments(effectiveEvent);
+      const { createThreadFromMessage } = this.notifier;
+      const openThread = async (title: string): Promise<{ threadId: string; name: string }> => {
+        const thread = await createThreadFromMessage.call(this.notifier, event.channelId, event.messageId, title);
+        this.store.upsertThread({
+          threadId: thread.threadId,
+          projectId: boundProject.id,
+          title: thread.name,
+          status: 'active',
+        });
+        return thread;
+      };
+      // Reading a video takes a while, so its thread comes first and shows the progress. After a
+      // restart the thread is there already: Discord gives it the id of its message.
+      let early: { threadId: string; name: string } | undefined;
+      if (this.hasVideo(effectiveEvent)) {
+        const known = this.store.getThread(event.messageId);
+        early = known
+          ? { threadId: known.threadId, name: known.title }
+          : await openThread(deriveTaskTitle(effectiveEvent.content.trim() || `Xem video: ${event.attachments?.[0]?.filename ?? 'video'}`));
+      }
+      const prepared = await this.prepareMessageWithAttachments(effectiveEvent, early?.threadId);
       if (!prepared) return;
 
       const finalPrompt = applyWorkflowPrompt(prepared.promptContent, overrides?.workflow);
       const overrideFields = this.buildTaskOverrideFields(overrides);
 
-      let created: { threadId: string; parentId: string; name: string };
+      let created: { threadId: string; name: string };
       let task: ReturnType<AssistantStore['enqueueTask']>;
       try {
-        created = await this.notifier.createThreadFromMessage(
-          event.channelId,
-          event.messageId,
-          prepared.displayTitle,
-        );
-
-        this.store.upsertThread({
-          threadId: created.threadId,
-          projectId: boundProject.id,
-          title: created.name,
-          status: 'active',
-        });
+        created = early ?? await openThread(prepared.displayTitle);
 
         task = this.store.enqueueTask({
           prompt: finalPrompt,
