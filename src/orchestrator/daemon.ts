@@ -416,6 +416,7 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
           memoryTidyNotes: features.memoryTidyNotes,
           quotaResumeMaxWaitMs: features.quotaResumeMaxHours * 3_600_000,
           ...(features.driveRemote ? { driveRemote: features.driveRemote } : {}),
+          ...(features.videoTools ? { videoTools: features.videoTools } : {}),
         }
       : {}),
     ...(worktreeFollowup ? { onWorktreeResult: worktreeFollowup } : {}),

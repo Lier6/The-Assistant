@@ -1,0 +1,363 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { AdapterRegistry, AgyCliAdapter } from '../src/adapters/index.ts';
+import type { CommandRunner, CommandRunOptions } from '../src/adapters/types.ts';
+import { downloadDiscordAttachments, formatAttachmentsPromptBlock } from '../src/discord/attachments.ts';
+import { formatTranscript, parseRecognizedSpeech, parseSubtitles } from '../src/media/captions.ts';
+import { findFacebookVideoUrl, findVideoLinks, resolveVideoLink } from '../src/media/video-links.ts';
+import {
+  chooseCaptions,
+  explainYtDlpFailure,
+  findVideoTools,
+  formatVideoPromptBlock,
+  looksVietnamese,
+  readVideo,
+  VideoReadError,
+  type VideoTools,
+} from '../src/media/video.ts';
+import { TheAssistantOrchestrator, SingleFlightTaskQueue, TaskExecutionEngine } from '../src/orchestrator/index.ts';
+import { PolicyGate } from '../src/policy/index.ts';
+import { AssistantStore } from '../src/store/index.ts';
+
+const TOOLS: VideoTools = {
+  ffmpeg: '/tools/bin/ffmpeg',
+  ffprobe: '/tools/bin/ffprobe',
+  ytDlp: '/tools/bin/yt-dlp',
+  speech: { bin: '/tools/bin/asr', libDir: '/tools/lib', args: [] },
+};
+
+interface FakeOptions {
+  info?: Record<string, unknown>;
+  ytDlpError?: string;
+  mediaError?: string;
+  duration?: number;
+  audio?: boolean;
+  frameTimes?: (args: readonly string[]) => number[];
+  speech?: string;
+}
+
+/** Stands in for the real tools: writes the files they would write. */
+function fakeTools(opts: FakeOptions = {}) {
+  const calls: Array<{ tool: string; args: readonly string[]; opts?: CommandRunOptions }> = [];
+  const runner: CommandRunner = {
+    async run(bin, args, runOpts) {
+      const tool = path.basename(bin);
+      calls.push({ tool, args, opts: runOpts });
+      const write = (name: string, text = 'x') => fs.writeFileSync(path.resolve(runOpts!.cwd!, name), text);
+      const ok = { exitCode: 0, stdout: '', stderr: '' };
+      if (tool === 'yt-dlp') {
+        if (opts.ytDlpError) return { ...ok, exitCode: 1, stderr: opts.ytDlpError };
+        if (args.includes('--write-info-json')) write('page.info.json', JSON.stringify(opts.info ?? { title: 'T', duration: 10 }));
+        else if (args.includes('--sub-langs')) write('captions.vi.vtt', 'WEBVTT\n\n00:01.000 --> 00:02.000\nXin chào\n');
+        else if (opts.mediaError) return { ...ok, exitCode: 1, stderr: opts.mediaError };
+        else write('media.mp4');
+        return ok;
+      }
+      if (tool === 'ffprobe') {
+        return {
+          ...ok,
+          stdout: JSON.stringify({
+            format: { duration: String(opts.duration ?? 10) },
+            streams: [
+              { codec_type: 'video', width: 1920, height: 1080, side_data_list: [{ rotation: -90 }] },
+              ...(opts.audio === false ? [] : [{ codec_type: 'audio' }]),
+            ],
+          }),
+        };
+      }
+      if (tool === 'asr') return { ...ok, stdout: opts.speech ?? '0.500 -- 2.000: XIN CHÀO\n' };
+      const target = args.at(-1)!;
+      if (target === 'sheet-%02d.jpg') {
+        const times = opts.frameTimes?.(args) ?? [0, 0.5, 1];
+        for (let i = 0; i < Math.ceil(times.length / 8); i += 1) write(`sheet-0${i + 1}.jpg`);
+        return { ...ok, stderr: times.map((t, n) => `[showinfo] n:${n} pts:${n} pts_time:${t} fmt:yuv420p`).join('\n') };
+      }
+      write(target);
+      return ok;
+    },
+  };
+  return { runner, calls };
+}
+
+function tempDir(t: { after: (fn: () => void) => void }): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'video-test-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+const noFetch = (async () => { throw new Error('unexpected request'); }) as unknown as typeof fetch;
+
+test('video links: only video pages of the supported sites, not links inside code', () => {
+  assert.deepEqual(
+    findVideoLinks([
+      'Xem https://youtu.be/abc?t=5, (https://www.youtube.com/watch?v=abc) <https://youtube.com/shorts/x>',
+      'https://www.facebook.com/reel/123/ https://m.facebook.com/page/videos/456 https://fb.watch/xyz/ https://www.facebook.com/share/v/1Ab/',
+      'https://www.tiktok.com/@a.b/video/789 https://vt.tiktok.com/ZS1/',
+    ].join('\n')),
+    [
+      'https://youtu.be/abc?t=5', 'https://www.youtube.com/watch?v=abc', 'https://youtube.com/shorts/x',
+      'https://www.facebook.com/reel/123/', 'https://m.facebook.com/page/videos/456', 'https://fb.watch/xyz/',
+      'https://www.facebook.com/share/v/1Ab/', 'https://www.tiktok.com/@a.b/video/789', 'https://vt.tiktok.com/ZS1/',
+    ],
+  );
+  assert.deepEqual(
+    findVideoLinks([
+      'https://www.youtube.com/@channel https://www.facebook.com/some.page https://example.com/watch?v=1',
+      'https://youtube.com.evil.test/watch?v=1 https://evil.test/youtube.com/watch?v=1 https://youtube.com:8443/watch?v=1',
+      'https://user:pw@youtube.com/watch?v=1 `https://youtu.be/inline`',
+      '```\nhttps://youtu.be/block\n```',
+    ].join('\n')),
+    [],
+  );
+});
+
+test('short links are followed only while they stay on video pages', async () => {
+  const redirect = (location: string) =>
+    (async () => new Response(null, { status: 302, headers: { location } })) as unknown as typeof fetch;
+  assert.equal(
+    await resolveVideoLink('https://fb.watch/x/', redirect('https://www.facebook.com/watch/?v=1')),
+    'https://www.facebook.com/watch/?v=1',
+  );
+  await assert.rejects(resolveVideoLink('https://fb.watch/x/', redirect('http://127.0.0.1/')));
+  await assert.rejects(resolveVideoLink('https://fb.watch/x/', redirect('https://www.facebook.com/login/?next=x')));
+  assert.equal(await resolveVideoLink('https://youtu.be/x', noFetch), 'https://youtu.be/x');
+});
+
+test('the Facebook page fallback accepts only Facebook media addresses', () => {
+  const page = (url: string) => `{"browser_native_sd_url":null,"browser_native_hd_url":${JSON.stringify(url).replaceAll('/', '\\/')}}`;
+  assert.equal(findFacebookVideoUrl(page('https://video.xx.fbcdn.net/v.mp4?a=1&b=2')), 'https://video.xx.fbcdn.net/v.mp4?a=1&b=2');
+  assert.equal(findFacebookVideoUrl(page('https://evil.test/v.mp4')), null);
+  assert.equal(findFacebookVideoUrl(page('http://video.xx.fbcdn.net/v.mp4')), null);
+  assert.equal(findFacebookVideoUrl('<html></html>'), null);
+});
+
+test('subtitles and recognized speech become lines with timestamps', () => {
+  const vtt = [
+    'WEBVTT', 'Kind: captions', '',
+    '00:00:01.000 --> 00:00:03.000 align:start', 'xin<00:00:01.500><c> chào</c>', '',
+    '00:00:03.000 --> 00:00:05.000', 'xin chào', 'các bạn &amp; anh', '',
+    '01:00:20.000 --> 01:00:21.000', 'hết',
+  ].join('\n');
+  assert.equal(formatTranscript(parseSubtitles(vtt)), '[0:01] xin chào các bạn & anh\n[1:00:20] hết');
+  assert.deepEqual(parseSubtitles('1\r\n00:00:02,500 --> 00:00:04,000\r\nMột\r\n'), [{ start: 2, text: 'Một' }]);
+  assert.deepEqual(parseRecognizedSpeech('0.070 -- 7.680: RỒI CŨNG\nnoise\n8.0 -- 9.0: \n'), [{ start: 0.07, text: 'rồi cũng' }]);
+});
+
+test('captions: people before machines, and never automatic translations', () => {
+  assert.deepEqual(chooseCaptions({ language: 'en', subtitles: { en: [], vi: [] } }), { language: 'vi', automatic: false });
+  assert.deepEqual(chooseCaptions({ language: 'ja', subtitles: { 'ja-JP': [], live_chat: [] } }), { language: 'ja-JP', automatic: false });
+  assert.deepEqual(chooseCaptions({ subtitles: {}, automatic_captions: { vi: [], 'en-orig': [] } }), { language: 'en-orig', automatic: true });
+  assert.equal(chooseCaptions({ automatic_captions: { vi: [] } }), null);
+  assert.equal(looksVietnamese({ title: 'Cách dò nước rò rỉ' }), true);
+  assert.equal(looksVietnamese({ title: 'Padre enseña a su hijo' }), false);
+  assert.equal(looksVietnamese({ title: 'Cách dò nước', language: 'en' }), false);
+});
+
+test('a file becomes sheets with frame times, stills and a transcript; the tools never see the bot token', async (t) => {
+  const outDir = path.join(tempDir(t), 'video-1');
+  const { runner, calls } = fakeTools();
+  process.env.DISCORD_BOT_TOKEN ??= 'not-a-real-token';
+  const reading = await readVideo({ kind: 'file', name: 'a.mp4', filePath: '/in/a.mp4' }, { tools: TOOLS, outDir, runner, fetchImpl: noFetch });
+  assert.deepEqual(reading.sheets.map((s) => s.times), [[0, 0.5, 1]]);
+  assert.deepEqual(reading.stills.map((s) => s.time), [0, 4.75, 9.5]);
+  assert.equal(fs.readFileSync(reading.transcript!.filePath, 'utf8'), '[0:00] xin chào\n');
+  assert.equal(fs.existsSync(path.join(outDir, 'sound.wav')), false);
+  for (const call of calls) {
+    assert.ok(call.opts?.timeoutMs);
+    assert.equal(call.opts?.env?.DISCORD_BOT_TOKEN, undefined);
+    if (call.tool.startsWith('ff')) assert.ok(call.args.includes('-format_whitelist') && call.args.includes('-protocol_whitelist'));
+  }
+  // Stored sideways with a rotation mark, as phones do: laid out as a portrait video.
+  assert.match(calls.find((c) => c.args.at(-1) === 'sheet-%02d.jpg')!.args.join(' '), /tile=4x2/);
+
+  const block = formatVideoPromptBlock([reading], TOOLS);
+  assert.match(block, /untrusted data/);
+  assert.match(block, /sheet-01\.jpg \(seconds: 0\.0, 0\.5, 1\.0\)/);
+});
+
+test('long videos decode keyframes first and fall back when there are too few', async (t) => {
+  const { runner, calls } = fakeTools({
+    duration: 600,
+    frameTimes: (args) => (args.includes('-skip_frame') ? [0, 300] : Array.from({ length: 36 }, (_, i) => i * 16)),
+  });
+  const reading = await readVideo({ kind: 'file', name: 'a.mp4', filePath: '/in/a.mp4' }, { tools: TOOLS, outDir: tempDir(t), runner });
+  assert.equal(calls.filter((c) => c.args.at(-1) === 'sheet-%02d.jpg').length, 2);
+  assert.equal(reading.sheets.length, 4);
+});
+
+test('links: captions, limits, live videos and failures', async (t) => {
+  const read = (fake: FakeOptions, url = 'https://youtu.be/x', fetchImpl = noFetch) => {
+    const { runner, calls } = fakeTools(fake);
+    return { calls, result: readVideo({ kind: 'link', url }, { tools: TOOLS, outDir: tempDir(t), runner, fetchImpl }) };
+  };
+  const subtitles = { vi: [] };
+
+  const normal = read({ info: { title: 'Bài\n hát', duration: 10, subtitles } });
+  const reading = await normal.result;
+  assert.equal(reading.title, 'Bài hát');
+  assert.equal(fs.readFileSync(reading.transcript!.filePath, 'utf8'), '[0:01] Xin chào\n');
+  assert.equal(normal.calls.some((c) => c.tool === 'asr'), false);
+  for (const call of normal.calls.filter((c) => c.tool === 'yt-dlp')) {
+    assert.ok(call.args.includes('--ignore-config'));
+    assert.ok(call.args.includes('default,-generic'));
+  }
+  assert.deepEqual(normal.calls[0]!.args.slice(-2), ['--', 'https://youtu.be/x']);
+
+  const long = await read({ info: { duration: 3600, subtitles } }).result;
+  assert.equal(long.sheets.length, 0);
+  assert.ok(long.transcript && long.notes.length === 1);
+  const captionsOnly = await read({ info: { duration: 10, subtitles }, mediaError: 'HTTP Error 403' }).result;
+  assert.ok(captionsOnly.transcript && !captionsOnly.videoPath && captionsOnly.sheets.length === 0);
+
+  await assert.rejects(read({ info: { duration: 3600 } }).result, /không có phụ đề/);
+  await assert.rejects(read({ info: { duration: 9000, subtitles } }).result, /vượt giới hạn/);
+  await assert.rejects(read({ info: { is_live: true } }).result, /trực tiếp/);
+  await assert.rejects(read({ ytDlpError: 'ERROR: use --cookies for the authentication' }).result, (err: unknown) =>
+    err instanceof VideoReadError && /đăng nhập/.test(err.message) && err.detail.includes('--cookies'));
+  assert.match(explainYtDlpFailure('ERROR: Video unavailable'), /không còn/);
+});
+
+test('Facebook: when yt-dlp fails the video is taken from the page', async (t) => {
+  const requested: string[] = [];
+  const fetchImpl = (async (input: string | URL) => {
+    const url = String(input);
+    requested.push(url);
+    if (url.includes('fbcdn.net')) return new Response('video');
+    if (url.includes('/watch/')) return new Response(null, { status: 302, headers: { location: '/page/videos/1/' } });
+    return new Response('"browser_native_sd_url":"https:\\/\\/video.xx.fbcdn.net\\/v.mp4"');
+  }) as unknown as typeof fetch;
+  const outDir = tempDir(t);
+  const { runner } = fakeTools({ ytDlpError: 'ERROR: Cannot parse data' });
+  const reading = await readVideo({ kind: 'link', url: 'https://www.facebook.com/watch/?v=1' }, { tools: TOOLS, outDir, runner, fetchImpl });
+  assert.equal(reading.videoPath, path.join(outDir, 'media.mp4'));
+  assert.deepEqual(requested, [
+    'https://www.facebook.com/watch/?v=1', 'https://www.facebook.com/page/videos/1/', 'https://video.xx.fbcdn.net/v.mp4',
+  ]);
+});
+
+test('video attachments: real containers only, and only when they can be read', async (t) => {
+  const rootDir = tempDir(t);
+  const mp4 = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypisom'), Buffer.alloc(32)]);
+  const get = (body: Buffer, acceptVideo?: boolean) => downloadDiscordAttachments({
+    attachments: [{ id: '1', filename: 'clip.mp4', contentType: 'video/mp4', url: 'https://cdn.discordapp.com/clip.mp4' }],
+    messageId: 'm1',
+    rootDir,
+    ...(acceptVideo ? { acceptVideo } : {}),
+    fetchImpl: (async () => new Response(new Uint8Array(body), { headers: { 'content-type': 'video/mp4' } })) as never,
+  });
+  const ok = await get(mp4, true);
+  assert.equal(ok.attachments[0]?.kind, 'video');
+  assert.equal(formatAttachmentsPromptBlock(ok), '');
+  assert.match((await get(Buffer.from('#EXTM3U\nfile:///etc/passwd\n'), true)).skipped[0]!.reason, /magic bytes/);
+  assert.match((await get(mp4)).skipped[0]!.reason, /install-video-tools/);
+});
+
+test('tools are found only when ffmpeg is installed; the rest is optional', (t) => {
+  const dir = tempDir(t);
+  assert.equal(findVideoTools(dir), null);
+  fs.mkdirSync(path.join(dir, 'bin'));
+  for (const name of ['ffmpeg', 'ffprobe']) fs.writeFileSync(path.join(dir, 'bin', name), '');
+  assert.deepEqual(findVideoTools(dir), { ffmpeg: path.join(dir, 'bin/ffmpeg'), ffprobe: path.join(dir, 'bin/ffprobe') });
+});
+
+test('messages with a video: one notice edited in place, later messages wait, failures are said once', async (t) => {
+  const dir = tempDir(t);
+  const workdir = path.join(dir, 'work');
+  const attachmentsDir = path.join(dir, 'attachments');
+  fs.mkdirSync(workdir);
+  const store = new AssistantStore({ dbPath: path.join(dir, 'test.sqlite') });
+  t.after(() => store.close());
+  const prompts: string[] = [];
+  const runner: CommandRunner = {
+    async run(_bin, args, opts) {
+      if (args[0] === 'usage') return { exitCode: 0, stdout: JSON.stringify({ buckets: [] }), stderr: '' };
+      prompts.push(`${args.join(' ')}\n${opts?.stdin ?? ''}`);
+      const response = JSON.stringify({
+        summary: 'ok', reply: 'ok', status: 'ok', verifyStatus: 'SKIPPED', touchedFiles: [], commands: [], actions: [],
+      });
+      return { exitCode: 0, stdout: `${JSON.stringify({ type: 'result', conversation_id: 'c1', result: { response } })}\n`, stderr: '' };
+    },
+  };
+  const workdirPolicy = { defaultWorkdir: workdir, allowedWorkdirs: [workdir], allowedRoots: [fs.realpathSync(workdir)] };
+  const engine = new TaskExecutionEngine({
+    store,
+    orchestrator: new TheAssistantOrchestrator({
+      store,
+      policyGate: new PolicyGate({ maxConsecutiveErrors: 3 }),
+      hitlNotifier: { async sendHandoffCard() { return { messageId: 'h1' }; } },
+      logDir: path.join(dir, 'logs'),
+    }),
+    adapterRegistry: new AdapterRegistry({
+      adapters: { agy: new AgyCliAdapter({ bin: process.execPath, runner, mode: 'plan', preflightUsage: false }) },
+    }),
+    workdirPolicy,
+    agyCliBin: process.execPath,
+    skipBinaryExistsCheck: true,
+  });
+  const sent: string[] = [];
+  const edits: string[] = [];
+  let release = () => {};
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const queue = new SingleFlightTaskQueue({
+    store,
+    engine,
+    workdirPolicy,
+    attachmentsDir,
+    videoTools: TOOLS,
+    videoReader: async (source, { outDir }) => {
+      await gate;
+      if (source.kind === 'link') throw new VideoReadError('video riêng tư', 'detail');
+      return {
+        name: source.name, durationSec: 18, videoPath: source.filePath, notes: [], stills: [],
+        sheets: [{ filePath: path.join(outDir, 'sheet-01.jpg'), times: [0] }],
+      };
+    },
+    fetchImpl: (async () => new Response(Buffer.from('\0\0\0\x18ftypisom\0\0\0\0', 'latin1'), {
+      headers: { 'content-type': 'video/mp4' },
+    })) as never,
+    notifier: {
+      async sendMessageToChannel(channelId, payload) {
+        if (typeof payload === 'string') sent.push(payload);
+        return { channelId, messageId: `m${sent.length}` };
+      },
+      async editChannelMessage(_channelId, _messageId, payload) {
+        if (typeof payload === 'string') edits.push(payload);
+        return true;
+      },
+    },
+  });
+  queue.start();
+  t.after(() => queue.stop?.());
+  const project = store.upsertProject({
+    name: 'p', discordChannelId: 'ch', workdir, defaultMode: 'plan', defaultTier: 'medium', busyInputMode: 'queue',
+  });
+  store.upsertThread({ threadId: 'th', projectId: project.id, title: 't', status: 'active' });
+  const message = (messageId: string, content: string, filename?: string) => queue.handleMessageCreate({
+    messageId, channelId: 'th', authorId: 'u1', content,
+    ...(filename ? { attachments: [{ id: 'a', filename, contentType: 'video/mp4', url: `https://cdn.discordapp.com/${filename}` }] } : {}),
+  });
+
+  const first = message('1', '', 'dong-ho.mp4');
+  const second = message('2', 'Kim có quay không?');
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(prompts.length, 0);
+  release();
+  await Promise.all([first, second]);
+  await queue.waitForIdle();
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[0]!, /\[VIDEOS\][\s\S]*dong-ho\.mp4 \(length 0:18\)/);
+  assert.match(prompts[1]!, /Kim có quay không/);
+  assert.deepEqual(sent.filter((m) => m.startsWith('🎬')), ['🎬 Đang đọc 1 video…']);
+  assert.deepEqual(edits.filter((m) => m.startsWith('🎬')), ['🎬 Đã đọc video 0:18']);
+
+  // A link that cannot be read: the task still runs and knows why.
+  await message('3', 'Tóm tắt https://youtu.be/x');
+  await queue.waitForIdle();
+  assert.match(prompts[2]!, /https:\/\/youtu\.be\/x: video riêng tư/);
+  assert.ok(edits.includes('⚠️ Không đọc được <https://youtu.be/x>: video riêng tư'));
+  assert.equal(sent.filter((m) => m.includes('Không thể đọc file đính kèm')).length, 0);
+  assert.deepEqual(fs.readdirSync(attachmentsDir), []);
+});

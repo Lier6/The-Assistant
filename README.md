@@ -17,6 +17,7 @@ Node.js 24+ · 0 npm dependencies · Outbound-only Discord · MIT License · Com
 ## What It Helps You Do
 
 - **Control projects from your phone:** send tasks in Discord threads, watch live progress cards, receive `@mention` alerts whenever the agent waits on you, send up to 10 attachments per message (PNG/JPEG/WebP/GIF images up to 10 MB; PDF & Office `.doc`/`.docx`/`.xls`/`.xlsx`/`.ppt`/`.pptx`/`.odt`/`.ods`/`.odp`/`.rtf` up to 20 MB with automatic text sidecar extraction for Office/RTF/UTF-16; text/code `.txt`/`.md`/`.csv`/`.json`… up to 10 MB; sensitive files like `.env`, keys, and credentials are blocked), get images/videos/PDF/Office (incl. `.doc`/`.xls`/`.ppt`/`.odt`/`.rtf`)/`.zip`/3D (2+ `.stl`/`.3mf`/`.obj`/`.step`/`.stp`/`.gcode` files are automatically bundled into a single `.zip`; if Discord rejects the zip as too large and Google Drive is off, the files are resent individually) and any workspace/worktree file back (use `[[file:/absolute/path]]` for `.txt`/code; oversized files go through Google Drive if enabled; credential files are refused), and stop or adjust anytime.
+- **Watch videos:** send an MP4/MOV/WebM/MKV/3GP file (up to 100 MB) or paste a YouTube, Facebook or TikTok link; the bot turns it into pictures with timestamps and a transcript the AI can read (see [Reading videos](#reading-videos)).
 - **Safety-first by default:** new projects start in read-only `plan`; in `turbo`, git repos are edited in a separate worktree, dangerous commands require approval **before they run**, risky follow-ups pause for **Approve / Reject / Pause**, and only your allowlisted Discord User ID can control the bot.
 - **Save AI quota across CLIs:** with [the Core](https://github.com/Lier6/The-Core), easy questions go to light models and hard tasks to strong ones (or *plan first -> build second*), with quota-aware balancing, automatic failover, and queued auto-resume after quota resets.
 - **Built-in diff review & GitHub loop:** inspect changes on a signed diff review page with line comments, optional Merge/PR buttons, second-model read-only auto-review, and CI failure / PR comment follow-up cards.
@@ -157,6 +158,7 @@ Inside any project-bound channel or thread, you can type plain English or Vietna
 | --- | --- | --- |
 | "Open in VS Code" links | off | `THE_ASSISTANT_VSCODE_SSH_HOST=local` or an SSH host name |
 | Send oversized files through Google Drive | off | `THE_ASSISTANT_DRIVE_REMOTE=gdrive:Folder` (needs a logged-in `rclone`; only your account can open the link) |
+| Read videos and video links | **on** once the tools are installed | `sudo bash deploy/install-video-tools.sh` (Linux); change the folder with `THE_ASSISTANT_VIDEO_TOOLS_DIR` (default `/opt/video-tools`) |
 | Bring your own CLI | off | `THE_ASSISTANT_CLI_ADAPTERS=<JSON file>` |
 | Scheduled memory maintenance | off | `THE_ASSISTANT_MEMORY_MAINTENANCE_HOURS` (needs an up-to-date `the-core`); revert with `/memory maintain action:undo` |
 | Automatic tidy of project notes | **on**, after every 15 new notes | `THE_ASSISTANT_MEMORY_TIDY_NOTES=0..500` (`0` = off); revert with `/memory maintain action:untidy` |
@@ -271,6 +273,24 @@ Radar looks for repositories that may help each bound project. The schedule is *
 
 ---
 
+## Reading videos
+
+Optional, Linux only. Run once, then restart the bot:
+
+```bash
+sudo bash deploy/install-video-tools.sh
+sudo systemctl restart the-assistant
+```
+
+- **Tools:** ffmpeg, yt-dlp, sherpa-onnx and a Vietnamese speech model, about 500 MB in `/opt/video-tools`. Downloads are checked against their SHA-256 and tried out before they replace the old files. The `video-tools-update` timer refreshes ffmpeg and yt-dlp every week, because video sites keep changing.
+- **What the AI sees:** up to 36 frames on 4 contact sheets (at most 2 frames per second), 3 larger pictures from the start, middle and end, and a transcript with timestamps. It does not see what happens between frames.
+- **Limits:** 2 links per message and 2 hours per video. Links longer than 30 minutes are read from their captions only. Live, private and login-only videos cannot be read; send the file instead.
+- **Speech:** recognition knows Vietnamese only and is packaged for x86_64 only. Links with no captions and no sign of Vietnamese are read from their pictures alone.
+- **Privacy:** videos are processed on your machine; your AI CLI reads the pictures and transcript like any other attachment. The video is deleted when the task ends.
+- **Links inside code** (between `` ` `` marks) are not opened. Later messages in the same thread wait until the video has been read.
+
+---
+
 ## Limits
 
 - **Not a code editor:** you review summaries, progress cards, and diffs in Discord.
@@ -300,6 +320,7 @@ Radar looks for repositories that may help each bound project. The schedule is *
 | `src/adapters/` | `CoreCliAdapter`, `AgyCliAdapter` (`stream-json` / `acp`), plus opt-in `ClaudeCodeCliAdapter` and `CodexCliAdapter` |
 | `src/discord/` | Outbound-only Discord Gateway WebSocket, bilingual EN/VI slash commands, mobile-friendly command splitting, Embed cards, and strict `DISCORD_ALLOWED_USER_IDS` allowlist |
 | `src/context/` | Prompt context, personal memory and user profile, skill installation and impact tracking |
+| `src/media/` | Reading videos: finding links, downloading, frames, captions and speech recognition |
 | `src/fleet/` | Optional read-only health monitor for your Tailscale machines |
 | `src/review/` | Diff review page, GitHub webhook, and auto-review (opt-in) |
 | `src/orchestrator/` | Parallel queue with thread/directory locks, 0-token NL intent router (`nl-intent.ts`), 3-stage load routing + quota failover + 2-phase `Architect -> Worker` splitting, worktree manager, `skill-proposals.ts`, and `hot-repo-proposals.ts` |

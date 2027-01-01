@@ -12,6 +12,7 @@ import { resolveRelevantUsageBuckets, type AgyUsageEvaluation } from '../adapter
 import type { CoreCliAdapter, CoreMemorySearchHit, CoreRadarItem } from '../adapters/core-cli-adapter.ts';
 import {
   cleanupAttachmentDir,
+  createAttachmentBatchDir,
   batchOutboundFiles,
   bundleOutboundPrintFiles,
   collectOutboundDiscordImages,
@@ -26,6 +27,16 @@ import {
   type OutboundDiscordAttachment,
   type OutboundFileRef,
 } from '../discord/attachments.ts';
+import { formatClock } from '../media/captions.ts';
+import { findVideoLinks, MAX_VIDEO_LINKS_PER_MESSAGE } from '../media/video-links.ts';
+import {
+  formatVideoPromptBlock,
+  readVideo,
+  VideoReadError,
+  type VideoReading,
+  type VideoSource,
+  type VideoTools,
+} from '../media/video.ts';
 import { DriveUploadError, uploadToDrive, type RcloneRunner } from '../discord/drive-upload.ts';
 import {
   buildDecomposePlanCardPayload,
@@ -318,6 +329,9 @@ export interface SingleFlightTaskQueueOptions {
   /** rclone `remote:folder` for files too large for Discord (off by default). */
   driveRemote?: string;
   rcloneRunner?: RcloneRunner;
+  /** Unset: videos and video links are not read. */
+  videoTools?: VideoTools;
+  videoReader?: typeof readVideo;
   /** Run turbo tasks in a worktree whenever their workdir is a git repository. */
   turboRequiresWorktree?: boolean | 'auto';
   /** Called after a successful worktree run that left changes (auto-review, review link). */
@@ -478,6 +492,12 @@ export class SingleFlightTaskQueue {
   private readonly backgroundLearningTasks = new Set<Promise<void>>();
   private readonly driveUploads = new Set<Promise<void>>();
   private readonly driveRemote?: string;
+  private readonly videoTools?: VideoTools;
+  private readonly videoReader: typeof readVideo;
+  /** Videos are read one at a time: decoding keeps the CPU busy. */
+  private videoWork: Promise<unknown> = Promise.resolve();
+  /** Channels where a message with a video is still being read; later messages there wait their turn. */
+  private readonly videoWaits = new Map<string, Promise<unknown>>();
   private readonly rcloneRunner?: RcloneRunner;
   private radarForumResolveInFlight: Promise<string | null> | null = null;
   private resolvedRadarForumId: string | null = null;
@@ -516,6 +536,8 @@ export class SingleFlightTaskQueue {
     this.repoFollowup = options.repoFollowup;
     this.onWorktreeResult = options.onWorktreeResult;
     this.driveRemote = options.driveRemote;
+    this.videoTools = options.videoTools;
+    this.videoReader = options.videoReader ?? readVideo;
     this.rcloneRunner = options.rcloneRunner;
     this.maxConcurrentTasks = Number.isInteger(slots) && slots >= 1 ? Math.min(slots, 8) : 1;
     this.skillProposals = new SkillProposals({
@@ -1201,13 +1223,80 @@ export class SingleFlightTaskQueue {
   private async prepareMessageWithAttachments(
     event: DiscordMessageCreateEvent,
   ): Promise<{ promptContent: string; displayTitle: string; batchDir?: string } | null> {
+    for (let wait = this.videoWaits.get(event.channelId); wait; wait = this.videoWaits.get(event.channelId)) {
+      await wait;
+      // The message that was waited for resumes first and queues its task before this one.
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    const links = this.videoTools ? findVideoLinks(event.content) : [];
+    const hasVideo = this.videoTools && (links.length > 0
+      || event.attachments?.some((a) => a.contentType?.startsWith('video/') || /\.(?:mp4|m4v|mov|3gp|webm|mkv)$/i.test(a.filename)));
+    const work = this.prepareMessageContent(event, links);
+    if (!hasVideo) return work;
+    const settled = work.then(() => {}, () => {});
+    this.videoWaits.set(event.channelId, settled);
+    try {
+      return await work;
+    } finally {
+      if (this.videoWaits.get(event.channelId) === settled) this.videoWaits.delete(event.channelId);
+    }
+  }
+
+  /** Reads the videos of a message and keeps the user posted with one message that is edited in place. */
+  private async readVideos(
+    event: DiscordMessageCreateEvent,
+    sources: readonly VideoSource[],
+    batchDir: string,
+  ): Promise<{ readings: VideoReading[]; failed: Array<{ filename: string; reason: string }>; told: boolean }> {
+    const readings: VideoReading[] = [];
+    const failed: Array<{ filename: string; reason: string }> = [];
+    const notice = await this.notifier
+      ?.sendMessageToChannel?.(event.channelId, `🎬 Đang đọc ${sources.length} video…`)
+      .catch(() => undefined);
+    for (const [i, source] of sources.entries()) {
+      const name = source.kind === 'file' ? source.name : source.url;
+      const turn = this.videoWork.then(() => this.videoReader(source, {
+        tools: this.videoTools!,
+        outDir: path.join(batchDir, `video-${i + 1}`),
+      }));
+      this.videoWork = turn.catch(() => {});
+      try {
+        readings.push(await turn);
+      } catch (err) {
+        const reason = err instanceof VideoReadError ? err.message : 'không đọc được video';
+        const detail = err instanceof VideoReadError ? err.detail : redactSecrets(String(err));
+        this.onLog('warn', 'video_read_failed', `Could not read ${redactSecrets(name)}: ${reason}. ${detail}`.trim());
+        failed.push({ filename: redactSecrets(name), reason });
+      }
+    }
+    if (readings.length > 0) {
+      this.onLog('info', 'video_read', `Read ${readings.length} video(s) for message ${event.messageId}.`);
+    }
+    let told = false;
+    if (notice) {
+      const lines = [
+        ...readings.map((r) => `🎬 Đã đọc video ${formatClock(r.durationSec)}${r.title ? `: ${truncate(r.title, 100)}` : ''}`),
+        ...failed.map((f) => `⚠️ Không đọc được <${f.filename}>: ${f.reason}`.replace(/<(?!https:)([^>]*)>/, '`$1`')),
+      ];
+      told = await this.notifier
+        ?.editChannelMessage?.(notice.channelId, notice.messageId, lines.join('\n').slice(0, 1900))
+        .catch(() => false) ?? false;
+    }
+    return { readings, failed, told };
+  }
+
+  private async prepareMessageContent(
+    event: DiscordMessageCreateEvent,
+    links: readonly string[],
+  ): Promise<{ promptContent: string; displayTitle: string; batchDir?: string } | null> {
     const content = event.content.trim();
-    if (!event.attachments || event.attachments.length === 0) {
+    if ((!event.attachments || event.attachments.length === 0) && links.length === 0) {
       return content ? { promptContent: content, displayTitle: deriveTaskTitle(content) } : null;
     }
 
     const res = await downloadDiscordAttachments({
-      attachments: event.attachments,
+      attachments: event.attachments ?? [],
+      ...(this.videoTools ? { acceptVideo: true } : {}),
       messageId: event.messageId,
       rootDir: this.attachmentsDir,
       ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
@@ -1233,9 +1322,34 @@ export class SingleFlightTaskQueue {
       );
     }
 
+    const videoFiles = res.attachments.filter((a) => a.kind === 'video');
+    const sources: VideoSource[] = [
+      ...videoFiles.map((a) => ({ kind: 'file' as const, name: a.filename, filePath: a.filePath })),
+      ...links.slice(0, MAX_VIDEO_LINKS_PER_MESSAGE).map((url) => ({ kind: 'link' as const, url })),
+    ];
+    for (const url of links.slice(MAX_VIDEO_LINKS_PER_MESSAGE)) {
+      res.skipped.push({ filename: url, reason: `chỉ đọc tối đa ${MAX_VIDEO_LINKS_PER_MESSAGE} link video mỗi tin nhắn` });
+    }
+    let videoBlock = '';
+    const untold = [...res.skipped];
+    if (sources.length > 0) {
+      res.batchDir ??= createAttachmentBatchDir(this.attachmentsDir, event.messageId);
+      const { readings, failed, told } = await this.readVideos(event, sources, res.batchDir);
+      videoBlock = formatVideoPromptBlock(readings, this.videoTools!);
+      res.skipped.push(...failed);
+      if (!told) untold.push(...failed);
+      res.attachments = res.attachments.filter(
+        (a) => a.kind !== 'video' || readings.some((r) => r.videoPath === a.filePath),
+      );
+      if (res.attachments.length === 0 && readings.length === 0) {
+        cleanupAttachmentDir(res.batchDir, this.attachmentsDir);
+        delete res.batchDir;
+      }
+    }
+
     if (!content && res.attachments.length === 0) {
-      if (res.skipped.length > 0 && this.notifier?.sendMessageToChannel) {
-        const details = res.skipped.map((s) => `\`${s.filename}\` (${s.reason})`).join(', ');
+      if (untold.length > 0 && this.notifier?.sendMessageToChannel) {
+        const details = untold.map((s) => `\`${s.filename}\` (${s.reason})`).join(', ');
         await this.notifier
           .sendMessageToChannel(event.channelId, `⚠️ Không thể đọc file đính kèm: ${details}`.slice(0, 1900))
           .catch(() => {});
@@ -1244,21 +1358,26 @@ export class SingleFlightTaskQueue {
     }
 
     const hasImages = res.attachments.some((a) => a.kind === 'image');
-    const hasFiles = res.attachments.some((a) => a.kind !== 'image');
+    const hasVideos = res.attachments.some((a) => a.kind === 'video');
+    const hasFiles = res.attachments.some((a) => a.kind !== 'image' && a.kind !== 'video');
     const baseText = content || (
-      hasImages && hasFiles
+      hasVideos
+        ? 'Hãy xem và phân tích video và các file đính kèm.'
+        : hasImages && hasFiles
         ? 'Hãy xem và phân tích các hình ảnh và file đính kèm.'
         : hasFiles
           ? 'Hãy đọc và phân tích file đính kèm.'
           : 'Hãy xem và phân tích hình ảnh đính kèm.'
     );
-    const attachmentBlock = formatAttachmentsPromptBlock(res);
+    const attachmentBlock = [videoBlock, formatAttachmentsPromptBlock(res)].filter(Boolean).join('\n\n');
     const promptContent = attachmentBlock ? `${baseText}\n\n${attachmentBlock}` : baseText;
     const firstAttachmentName = res.attachments[0]?.filename ?? 'file';
     const displayTitle = content
       ? deriveTaskTitle(content)
       : deriveTaskTitle(
-          hasImages && hasFiles
+          hasVideos
+            ? `Xem video: ${res.attachments.find((a) => a.kind === 'video')!.filename}`
+            : hasImages && hasFiles
             ? `Đọc đính kèm: ${firstAttachmentName}`
             : hasFiles
               ? `Đọc file: ${firstAttachmentName}`

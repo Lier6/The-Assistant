@@ -32,6 +32,8 @@ const ZIP_TAIL_BYTES = 16 * 1024 * 1024;
 const DISCORD_FILE_BATCH_BYTES = 20 * 1024 * 1024;
 export const DEFAULT_IMAGE_DOWNLOAD_TIMEOUT_MS = 15_000;
 export const DEFAULT_ATTACHMENT_DOWNLOAD_TIMEOUT_MS = 20_000;
+export const MAX_DISCORD_VIDEO_BYTES = 100 * 1024 * 1024;
+const VIDEO_DOWNLOAD_TIMEOUT_MS = 120_000;
 const MAX_EXTRACTED_TEXT_CHARS = 200_000;
 const MAX_ZIP_XML_ENTRY_BYTES = 4 * 1024 * 1024;
 const MAX_ZIP_XML_ENTRIES = 64;
@@ -165,6 +167,15 @@ const OLE2_MAGIC = Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1])
 const ELF_MAGIC = Buffer.from([0x7f, 0x45, 0x4c, 0x46]);
 const PDF_MAGIC = Buffer.from('%PDF-', 'ascii');
 
+const INBOUND_VIDEO_EXT_TO_MIME: Readonly<Record<string, string>> = {
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.3gp': 'video/3gpp',
+  '.webm': 'video/webm',
+  '.mkv': 'video/x-matroska',
+};
+
 export interface DiscordMessageAttachment {
   id: string;
   filename: string;
@@ -176,7 +187,7 @@ export interface DiscordMessageAttachment {
   height?: number;
 }
 
-export type InboundAttachmentKind = 'image' | 'document' | 'text';
+export type InboundAttachmentKind = 'image' | 'document' | 'text' | 'video';
 
 export interface DownloadedImageAttachment {
   id: string;
@@ -214,6 +225,8 @@ export interface DownloadDiscordAttachmentsOptions {
   maxImageBytes?: number;
   maxDocumentBytes?: number;
   maxTextBytes?: number;
+  /** Videos are skipped unless the caller can read them. */
+  acceptVideo?: boolean;
   timeoutMs?: number;
 }
 
@@ -444,6 +457,12 @@ function isRtfMagic(buf: Buffer): boolean {
   return buf.subarray(start, start + 5).toString('latin1') === '{\\rtf';
 }
 
+/** ISO media (`ftyp` box: MP4, MOV, 3GP) or Matroska/WebM (EBML header). */
+export function isVideoMagic(buf: Uint8Array): boolean {
+  const head = Buffer.from(buf.subarray(0, 12));
+  return head.toString('latin1', 4, 8) === 'ftyp' || (head.length >= 4 && head.readUInt32BE(0) === 0x1a45dfa3);
+}
+
 function isZipMagic(buf: Buffer): boolean {
   return buf.length >= 4 && buf.readUInt32LE(0) === 0x04034b50;
 }
@@ -580,6 +599,9 @@ function classifyInboundAttachment(att: DiscordMessageAttachment): InboundCandid
     return { kind: 'image', expectedExt: ext === '.jpeg' ? '.jpg' : ext, defaultMime: ALLOWED_IMAGE_EXT_TO_MIME[ext]! };
   }
 
+  if (ext && INBOUND_VIDEO_EXT_TO_MIME[ext]) {
+    return { kind: 'video', expectedExt: ext, defaultMime: INBOUND_VIDEO_EXT_TO_MIME[ext]! };
+  }
   if (ext && INBOUND_DOCUMENT_EXT_TO_MIME[ext]) {
     return { kind: 'document', expectedExt: ext, defaultMime: INBOUND_DOCUMENT_EXT_TO_MIME[ext]! };
   }
@@ -590,6 +612,9 @@ function classifyInboundAttachment(att: DiscordMessageAttachment): InboundCandid
     const mappedExt = INBOUND_DOCUMENT_MIME_TO_EXT[mime]!;
     return { kind: 'document', expectedExt: mappedExt, defaultMime: mime };
   }
+
+  const videoExt = mime && Object.keys(INBOUND_VIDEO_EXT_TO_MIME).find((key) => INBOUND_VIDEO_EXT_TO_MIME[key] === mime);
+  if (mime && videoExt) return { kind: 'video', expectedExt: videoExt, defaultMime: mime };
 
   if (mime && (mime.startsWith('text/') || ALLOWED_TEXT_APPLICATION_MIMES.has(mime))) {
     const fallbackExt = ext && /^\.[a-z0-9]{1,10}$/.test(ext) ? ext : (mime === 'application/json' ? '.json' : '.txt');
@@ -1013,6 +1038,16 @@ function extractDocumentTextSidecar(
   }
 }
 
+/** A new private folder for the files of one message. */
+export function createAttachmentBatchDir(rootDir: string, messageId: string): string {
+  const root = path.resolve(rootDir);
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  const dir = path.join(root, `${sanitizeMessageId(messageId)}_${crypto.randomBytes(4).toString('hex')}`);
+  fs.mkdirSync(dir, { mode: 0o700 });
+  assertContainedPath(dir, root);
+  return dir;
+}
+
 function assertContainedPath(targetPath: string, rootDir: string): void {
   const resolvedRoot = fs.realpathSync(path.resolve(rootDir));
   const resolvedTarget = fs.realpathSync(path.resolve(targetPath));
@@ -1040,23 +1075,13 @@ export async function downloadDiscordAttachments(
   }
 
   const rootResolved = path.resolve(options.rootDir);
-  fs.mkdirSync(rootResolved, { recursive: true, mode: 0o700 });
-  const batchName = `${sanitizeMessageId(options.messageId)}_${crypto.randomBytes(4).toString('hex')}`;
-  const batchDir = path.join(rootResolved, batchName);
-  let batchCreated = false;
-
-  const ensureBatchDir = (): string => {
-    if (!batchCreated) {
-      fs.mkdirSync(batchDir, { recursive: true, mode: 0o700 });
-      assertContainedPath(batchDir, rootResolved);
-      batchCreated = true;
-    }
-    return batchDir;
-  };
+  let batchDir: string | undefined;
+  const ensureBatchDir = (): string => (batchDir ??= createAttachmentBatchDir(rootResolved, options.messageId));
 
   const maxBytesForKind = (kind: InboundAttachmentKind): number => {
     if (kind === 'image') return maxImageBytes;
     if (kind === 'document') return maxDocumentBytes;
+    if (kind === 'video') return MAX_DISCORD_VIDEO_BYTES;
     return maxTextBytes;
   };
 
@@ -1074,8 +1099,12 @@ export async function downloadDiscordAttachments(
     if (!candidate) {
       skipped.push({
         filename: safeName,
-        reason: 'định dạng không được hỗ trợ (hỗ trợ ảnh PNG/JPEG/WebP/GIF, PDF, Office, RTF và file văn bản/code)',
+        reason: 'định dạng không được hỗ trợ (hỗ trợ ảnh PNG/JPEG/WebP/GIF, video MP4/MOV/WebM/MKV, PDF, Office, RTF và file văn bản/code)',
       });
+      continue;
+    }
+    if (candidate.kind === 'video' && !options.acceptVideo) {
+      skipped.push({ filename: safeName, reason: 'máy chủ chưa cài công cụ đọc video (chạy deploy/install-video-tools.sh)' });
       continue;
     }
     const maxBytes = maxBytesForKind(candidate.kind);
@@ -1099,7 +1128,10 @@ export async function downloadDiscordAttachments(
     }
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new Error('Attachment download timed out')), timeoutMs);
+    const timer = setTimeout(
+      () => controller.abort(new Error('Attachment download timed out')),
+      candidate.kind === 'video' ? Math.max(timeoutMs, VIDEO_DOWNLOAD_TIMEOUT_MS) : timeoutMs,
+    );
     try {
       const resp = await fetchImpl(validatedUrl.toString(), {
         method: 'GET',
@@ -1117,7 +1149,9 @@ export async function downloadDiscordAttachments(
           ? Boolean(ALLOWED_IMAGE_MIME_TO_EXT[headerMime])
           : candidate.kind === 'document'
             ? isAllowedDocumentResponseMime(headerMime, candidate.expectedExt)
-            : Boolean(INBOUND_TEXT_EXT_TO_MIME[candidate.expectedExt]) || isAllowedTextResponseMime(headerMime);
+            : candidate.kind === 'video'
+              ? headerMime.startsWith('video/') || headerMime === 'application/octet-stream'
+              : Boolean(INBOUND_TEXT_EXT_TO_MIME[candidate.expectedExt]) || isAllowedTextResponseMime(headerMime);
         if (!mimeOk) {
           skipped.push({ filename: safeName, reason: `Content-Type không hợp lệ (${headerMime})` });
           continue;
@@ -1172,6 +1206,11 @@ export async function downloadDiscordAttachments(
         }
         finalMime = docFormat.mime;
         finalExt = docFormat.ext;
+      } else if (candidate.kind === 'video') {
+        if (!isVideoMagic(rawBuf)) {
+          skipped.push({ filename: safeName, reason: 'dữ liệu video không hợp lệ (sai magic bytes)' });
+          continue;
+        }
       } else {
         const textCheck = isValidPlainTextBuffer(rawBuf);
         if (!textCheck.valid) {
@@ -1218,7 +1257,7 @@ export async function downloadDiscordAttachments(
     }
   }
 
-  if (batchCreated && downloaded.length === 0) {
+  if (downloaded.length === 0) {
     cleanupAttachmentDir(batchDir, rootResolved);
     return { attachments: downloaded, skipped };
   }
@@ -1226,7 +1265,7 @@ export async function downloadDiscordAttachments(
   return {
     attachments: downloaded,
     skipped,
-    ...(batchCreated && downloaded.length > 0 ? { batchDir } : {}),
+    ...(batchDir ? { batchDir } : {}),
   };
 }
 
@@ -1294,7 +1333,8 @@ export async function downloadDiscordImageAttachments(
 
 export function formatAttachmentsPromptBlock(result: DownloadDiscordAttachmentsResult): string {
   const images = result.attachments.filter((a) => a.kind === 'image');
-  const files = result.attachments.filter((a) => a.kind !== 'image');
+  // Videos have their own block: a worker cannot read the file itself.
+  const files = result.attachments.filter((a) => a.kind !== 'image' && a.kind !== 'video');
   const lines: string[] = [];
 
   if (images.length > 0) {
