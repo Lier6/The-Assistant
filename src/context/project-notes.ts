@@ -63,10 +63,26 @@ function saveNotes(memoryPath: string, notes: NoteFiles): void {
   writeFileAtomic(memoryPath, formatMemoryDocument(current));
 }
 
+/** Attachment and video blocks follow the user's words and say nothing about what was asked. */
+const PROMPT_BLOCKS_RE = /\[(?:VIDEOS|DISCORD_IMAGE_ATTACHMENTS|DISCORD_FILE_ATTACHMENTS|SKIPPED_DISCORD_ATTACHMENTS)\][\s\S]*$/;
+
+/** What the bot writes for a message that has attachments and no text. */
+const ATTACHMENT_ONLY_RE = /^Hãy (?:xem|đọc) và phân tích (?:video và các file|các hình ảnh và file|file|hình ảnh) đính kèm\.$/;
+
+/** The user's own words, ready to keep; empty when too short to say what a note is good for. */
+function cleanAsk(text: string): string {
+  const ask = text.replace(PROMPT_BLOCKS_RE, '').replace(/\s+/g, ' ').trim().slice(0, 200);
+  // "ok, continue" says nothing about what the note is good for.
+  return ask.split(' ').length >= 4 && !ATTACHMENT_ONLY_RE.test(ask) ? ask : '';
+}
+
 function loadUsage(memoryPath: string): NoteUsage {
   try {
     const raw = JSON.parse(fs.readFileSync(besideMemory(memoryPath, USAGE_FILE), 'utf8')) as Partial<NoteUsage>;
-    return { newNotes: Number(raw.newNotes) || 0, notes: raw.notes ?? {} };
+    const notes = raw.notes ?? {};
+    // Earlier versions kept the attachment blocks too.
+    for (const entry of Object.values(notes)) entry.asks = (entry.asks ?? []).map(cleanAsk).filter(Boolean);
+    return { newNotes: Number(raw.newNotes) || 0, notes };
   } catch {
     // Missing or damaged: usage only improves the ranking, so start over.
     return { newNotes: 0, notes: {} };
@@ -184,7 +200,7 @@ export function selectProjectNotes(
 export function recordNoteUse(projectMemoryPath: string, prompt: string, quotes: readonly string[]): number {
   const { archived, current } = loadNotes(projectMemoryPath);
   const keys = [...archived, ...current].map(normalizeForSimilarity);
-  const ask = redactSecrets(prompt).replace(/\s+/g, ' ').trim().slice(0, 200);
+  const ask = cleanAsk(redactSecrets(prompt));
   const usage = loadUsage(projectMemoryPath);
   const used = new Set(quotes.flatMap((quote) => {
     const start = normalizeForSimilarity(quote.replace(/^\s*[-*]\s+/, '').replace(/(?:…|\.{3})\s*$/, ''));
@@ -194,8 +210,7 @@ export function recordNoteUse(projectMemoryPath: string, prompt: string, quotes:
   for (const key of used) {
     const entry = usage.notes[key] ?? { uses: 0, asks: [] };
     entry.uses += 1;
-    // "ok, continue" says nothing about what the note is good for.
-    if (ask.split(' ').length >= 4) entry.asks = [...entry.asks.filter((a) => a !== ask), ask].slice(-MAX_ASKS_PER_NOTE);
+    if (ask) entry.asks = [...entry.asks.filter((a) => a !== ask), ask].slice(-MAX_ASKS_PER_NOTE);
     usage.notes[key] = entry;
   }
   if (used.size > 0) saveUsage(projectMemoryPath, usage);
