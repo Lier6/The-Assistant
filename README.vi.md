@@ -17,6 +17,7 @@ Node.js 24+ · 0 npm dependencies · Chỉ kết nối ra ngoài tới Discord �
 ## Nó giúp bạn làm được gì?
 
 - **Giao việc từ điện thoại:** nhắn trong thread Discord, xem thẻ tiến độ trực tiếp, nhận `@mention` đẩy khi agent chờ bạn, gửi cho bot tối đa 10 file đính kèm mỗi tin (ảnh PNG/JPEG/WebP/GIF tối đa 10 MB; PDF & Office `.doc`/`.docx`/`.xls`/`.xlsx`/`.ppt`/`.pptx`/`.odt`/`.ods`/`.odp`/`.rtf` tối đa 20 MB, tự trích xuất văn bản sidecar cho Office/RTF/UTF-16; văn bản/code `.txt`/`.md`/`.csv`/`.json`… tối đa 10 MB; chặn file nhạy cảm như `.env`, khóa riêng, credentials), nhận lại ảnh/video/PDF/Office (gồm `.doc`/`.xls`/`.ppt`/`.odt`/`.rtf`)/`.zip`/file 3D (khi gửi từ 2 file `.stl`/`.3mf`/`.obj`/`.step`/`.stp`/`.gcode` trở lên sẽ tự gom vào 1 file `.zip`; nếu Discord từ chối zip vì quá lớn và không bật Google Drive thì gửi lại từng file) và mọi file trong workspace/worktree (file `.txt`/code dùng cú pháp `[[file:/đường/dẫn]]`; file quá lớn gửi qua Google Drive nếu bật; chặn file chứa khóa hoặc mật khẩu), dừng hoặc đổi hướng bất cứ lúc nào.
+- **Xem video:** gửi file MP4/MOV/WebM/MKV/3GP (tối đa 100 MB) hoặc dán link YouTube, Facebook, TikTok; bot đổi video thành ảnh có mốc thời gian và lời thoại cho AI đọc, nhiều thứ tiếng, kể cả video dài vài giờ (xem [Đọc video](#đọc-video)).
 - **An toàn mặc định:** project mới bắt đầu ở `plan` (chỉ đọc); ở `turbo`, repo git được sửa trong worktree riêng, lệnh nguy hiểm phải duyệt **trước khi chạy**, bước tiếp theo rủi ro chờ **Approve / Reject / Pause**, và chỉ User ID Discord của bạn điều khiển được bot.
 - **Tiết kiệm quota AI đa CLI:** đi cùng [the Core](https://github.com/Lier6/The-Core/blob/main/README.vi.md), câu dễ sang model nhẹ, việc khó sang model mạnh (hoặc *lập kế hoạch trước -> thi công sau*), tự cân theo quota, tự đổi model khi lỗi và tự chạy lại khi quota reset.
 - **Review diff & vòng lặp GitHub tích hợp:** xem thay đổi trên trang review diff có link ký tên, comment theo dòng, nút Merge/Tạo PR tùy chọn, model thứ hai review chỉ đọc và thẻ sửa lỗi CI / comment PR.
@@ -157,6 +158,7 @@ Trong kênh hoặc thread đã gắn project, bạn có thể nhắn tiếng Vi�
 | --- | --- | --- |
 | Link "Mở trong VS Code" | tắt | `THE_ASSISTANT_VSCODE_SSH_HOST=local` hoặc tên host SSH |
 | Gửi file quá lớn qua Google Drive | tắt | `THE_ASSISTANT_DRIVE_REMOTE=gdrive:Thư-mục` (cần `rclone` đã đăng nhập; link chỉ tài khoản của bạn mở được) |
+| Đọc video và link video | **bật** khi đã cài công cụ | `sudo bash deploy/install-video-tools.sh` (Linux); đổi thư mục bằng `THE_ASSISTANT_VIDEO_TOOLS_DIR` (mặc định `/opt/video-tools`), nơi giữ video bằng `THE_ASSISTANT_VIDEO_LIBRARY_DIR` |
 | CLI tự khai báo | tắt | `THE_ASSISTANT_CLI_ADAPTERS=<file JSON>` |
 | Dọn memory định kỳ | tắt | `THE_ASSISTANT_MEMORY_MAINTENANCE_HOURS` (cần triển khai core trước); hoàn tác bằng `/memory maintain action:undo` |
 | Tự gộp ghi chú của project | **bật**, sau mỗi 15 ghi chú mới | `THE_ASSISTANT_MEMORY_TIDY_NOTES=0..500` (`0` = tắt); hoàn tác bằng `/memory maintain action:untidy` |
@@ -271,6 +273,26 @@ Radar tìm repo theo từng project đã gắn kênh, lịch tự quét mặc đ
 
 ---
 
+## Đọc video
+
+Tùy chọn, chỉ cho Linux. Chạy một lần rồi khởi động lại bot:
+
+```bash
+sudo bash deploy/install-video-tools.sh
+sudo systemctl restart the-assistant
+```
+
+- **Công cụ:** ffmpeg, yt-dlp, sherpa-onnx và các model giọng nói, khoảng 2,4 GB trong `/opt/video-tools`. File tải về được kiểm tra SHA-256 và chạy thử trước khi thay bản cũ. Timer `video-tools-update` cập nhật ffmpeg và yt-dlp mỗi tuần vì các trang video hay thay đổi.
+- **AI thấy gì:** tối đa 36 khung hình ghép thành 4 tấm ảnh (dày nhất 2 khung/giây), video trên 30 phút thì 72 khung trong 8 tấm; thêm 3 ảnh lớn ở đầu, giữa, cuối và lời thoại kèm mốc thời gian. AI không thấy từng khoảnh khắc giữa các khung hình.
+- **Lời thoại:** lấy phụ đề của video nếu có. Không có phụ đề thì bot tự nghe trên máy (chỉ x86_64): dò ngôn ngữ cho từng đoạn 10 phút rồi chọn model hợp nhất. Tiếng Việt, Anh, Pháp, Đức, Nga và hơn 20 tiếng châu Âu khác, Trung, Nhật, Hàn chạy nhanh (khoảng 1/8 độ dài video trên CPU 4 nhân đời cũ); các tiếng còn lại dùng model Qwen, chậm hơn nhiều (hơn nửa độ dài video). Lời thoại tự nhận dạng có thể sai, nhất là tên riêng. Đoạn lẫn nhiều thứ tiếng được chia thành khúc 2 phút; trong mỗi khúc bot chỉ nghe theo tiếng chính.
+- **Giới hạn:** tối đa 2 link mỗi tin, video dài tối đa 4 giờ, tải về tối đa 3 GB. Không đọc được video đang phát trực tiếp, video riêng tư hoặc cần đăng nhập; với các video đó hãy gửi file.
+- **Video dài tải trước, đọc sau:** với video trên 10 phút, bot báo tiến độ và vẫn nhận việc khác trong lúc đọc, đọc xong thì tự trả lời. Bot khởi động lại giữa chừng thì làm tiếp từ đoạn dang dở.
+- **Kho video:** video, ảnh và lời thoại được giữ lại hẳn trong `.videos` của thư mục làm việc (hoặc `THE_ASSISTANT_VIDEO_LIBRARY_DIR`; nếu thư mục làm việc nằm trong một repo git thì giữ cạnh file đính kèm của bot), nên hỏi tiếp hay gửi lại cùng link không phải tải lại. Bot không tự xóa; khi ổ còn dưới 20 GB thì bot ngừng nhận video mới. Muốn dọn, xóa thư mục con `link-…` hoặc `file-…`.
+- **Riêng tư:** video được xử lý trên máy, không gửi cho dịch vụ nhận dạng nào; các tấm ảnh và lời thoại được CLI AI của bạn đọc như file đính kèm khác. Trong thread đã có video, AI mở được cả kho video.
+- **Link trong code** (giữa dấu `` ` ``) không bị mở. Tin gửi sau trong cùng thread chờ video ngắn đọc xong.
+
+---
+
 ## Giới hạn
 
 - **Không phải trình soạn code:** bạn xem tóm tắt, tiến độ và diff qua Discord.
@@ -300,6 +322,7 @@ Radar tìm repo theo từng project đã gắn kênh, lịch tự quét mặc đ
 | `src/adapters/` | `CoreCliAdapter`, `AgyCliAdapter` (`stream-json` / `acp`), và opt-in `ClaudeCodeCliAdapter`, `CodexCliAdapter` |
 | `src/discord/` | Gateway WebSocket chỉ kết nối ra ngoài, slash command song ngữ EN/VI, tách khối lệnh dễ copy trên điện thoại, thẻ Embed và allowlist `DISCORD_ALLOWED_USER_IDS` |
 | `src/context/` | ngữ cảnh prompt, bộ nhớ và hồ sơ cá nhân, cài skill và theo dõi hiệu quả |
+| `src/media/` | đọc video: tìm link, tải, cắt khung hình, phụ đề và nhận dạng giọng nói |
 | `src/fleet/` | theo dõi máy Tailscale (tùy chọn, chỉ đọc) |
 | `src/review/` | trang review diff, GitHub webhook và auto-review (tùy chọn) |
 | `src/orchestrator/` | hàng đợi song song có khóa thread/thư mục, `nl-intent.ts` phân tích ý định 0-token, định tuyến tải 3 giai đoạn + đổi model khi hết quota + chia pha `Architect -> Worker`, worktree manager, `skill-proposals.ts`, `hot-repo-proposals.ts` |

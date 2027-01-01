@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { loadGenericCliSpecs, type GenericCliSpec } from '../adapters/generic-cli-adapter.ts';
 import { parseDriveRemote } from '../discord/drive-upload.ts';
+import { DEFAULT_VIDEO_TOOLS_DIR, findVideoTools, type VideoTools } from '../media/video.ts';
 import { parsePreExecTargets, type PreExecTarget } from '../policy/preexec-gate.ts';
 import { vscodeUri } from '../review/editor-link.ts';
 
@@ -32,6 +33,10 @@ export interface FeatureConfig {
   claudeMinRemainingPercent: number;
   /** rclone `remote:folder` for files Discord cannot take; unset = off. */
   driveRemote?: string;
+  /** ffmpeg and friends for reading videos; unset when they are not installed. */
+  videoTools?: VideoTools;
+  /** Where read videos are kept; unset = next to the bot's database. */
+  videoLibraryDir?: string;
 }
 
 type Env = Record<string, string | undefined>;
@@ -72,6 +77,14 @@ export function loadFeatureConfig(env: Env): FeatureConfig {
   const vscodeHost = env.THE_ASSISTANT_VSCODE_SSH_HOST?.trim();
   vscodeUri('/', vscodeHost); // fail at startup on a malformed host
   const driveRemote = parseDriveRemote(env.THE_ASSISTANT_DRIVE_REMOTE);
+  const videoTools = findVideoTools(env.THE_ASSISTANT_VIDEO_TOOLS_DIR?.trim() || DEFAULT_VIDEO_TOOLS_DIR);
+  // Beside `.worktrees`, so that videos land on the workspace disk and the AI CLIs may read them.
+  const worktrees = defaultWorktreeRoot(env.THE_ASSISTANT_WORKDIR);
+  const videoLibraryDir = env.THE_ASSISTANT_VIDEO_LIBRARY_DIR?.trim()
+    || (worktrees ? path.join(path.dirname(worktrees), '.videos') : undefined);
+  if (videoLibraryDir && !path.isAbsolute(videoLibraryDir)) {
+    throw new Error('THE_ASSISTANT_VIDEO_LIBRARY_DIR must be an absolute path.');
+  }
   const specFile = env.THE_ASSISTANT_CLI_ADAPTERS?.trim();
   return {
     maxConcurrentTasks: intEnv(env, 'THE_ASSISTANT_MAX_CONCURRENT_TASKS', 2, 1, 8),
@@ -119,6 +132,8 @@ export function loadFeatureConfig(env: Env): FeatureConfig {
     quotaResumeMaxHours: intEnv(env, 'THE_ASSISTANT_QUOTA_RESUME_MAX_HOURS', 6, 0, 168),
     claudeMinRemainingPercent: intEnv(env, 'THE_ASSISTANT_CLAUDE_MIN_REMAINING_PERCENT', 10, 0, 90),
     ...(driveRemote ? { driveRemote } : {}),
+    ...(videoTools ? { videoTools } : {}),
+    ...(videoLibraryDir ? { videoLibraryDir } : {}),
   };
 }
 
