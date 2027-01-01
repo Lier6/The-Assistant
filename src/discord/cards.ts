@@ -153,6 +153,10 @@ export interface HotRepoProposalCardInput {
   installScriptOnly?: boolean;
   safetyWarnings?: readonly string[];
   pushedAt?: string | null;
+  createdAt?: string | null;
+  ownerType?: 'Organization' | 'User' | null;
+  /** New repo with unusually many stars per day (an estimate). */
+  fastStars?: boolean;
   /** Card language (default Vietnamese); any other tag gets English labels. */
   lang?: string;
   /** Project cards: which part of the project the repo may help. */
@@ -1160,6 +1164,17 @@ export function buildHotRepoProposalCardPayload(input: HotRepoProposalCardInput)
   const learningsText = input.learnings.length > 0
     ? input.learnings.slice(0, 4).map((l) => `• ${l}`).join('\n')
     : t('• Cần đọc thêm README để rút ra điểm đáng học.', '• Read the README to see what is worth learning.');
+  const unknownText = t('Chưa rõ', 'Unknown');
+  const ownerText = input.ownerType === 'Organization'
+    ? t('Tổ chức', 'Organization')
+    : input.ownerType === 'User' ? t('Cá nhân', 'Individual') : unknownText;
+  const originText = [
+    `${t('Chủ repo', 'Owner')}: **${ownerText}**`,
+    `${t('Tạo ngày', 'Created')}: **${input.createdAt?.slice(0, 10) || unknownText}**`,
+    ...(input.fastStars
+      ? [t('⚠️ Repo mới mà sao tăng rất nhanh (ước lượng)', '⚠️ New repo gaining stars very fast (estimate)')]
+      : []),
+  ].join('\n');
   const safetyText = input.safetyPassed
     ? t('PASS — Chỉ đọc, 0 tự động cài/sửa', 'PASS — Read-only, nothing is installed or changed')
     : input.installScriptOnly
@@ -1185,6 +1200,7 @@ export function buildHotRepoProposalCardPayload(input: HotRepoProposalCardInput)
           { name: t('Chỉ số', 'Stats'), value: truncate(`${starsText} • ${forksText}\n${t('Ngôn ngữ', 'Language')}: **${langText}**\nLicense: **${licenseText}**\n${t('Cập nhật cuối', 'Last update')}: **${input.pushedAt?.slice(0, 10) || t('Chưa rõ', 'Unknown')}**`, 240), inline: true },
           { name: t('Chủ đề khớp', 'Matched topics'), value: truncate(profilesText, 240), inline: true },
           { name: t('An toàn', 'Safety'), value: truncate(safetyText, 260), inline: true },
+          { name: t('Nguồn gốc', 'Origin'), value: truncate(originText, 240), inline: true },
           ...(input.helps ? [{ name: t('Giúp được gì', 'How it may help'), value: truncate(input.helps, 500) }] : []),
           { name: t('Điểm đáng học', 'Worth learning'), value: truncate(learningsText, 950) },
           { name: t('Tín hiệu kỹ thuật', 'Technical signals'), value: truncate(signalsText, 400), inline: true },

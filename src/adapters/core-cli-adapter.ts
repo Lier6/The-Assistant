@@ -290,6 +290,10 @@ export interface CoreRadarItem {
   license: string | null;
   topics: string[];
   pushedAt: string | null;
+  /** Origin hints; an older core does not send them. */
+  createdAt?: string | null;
+  ownerType?: 'Organization' | 'User' | null;
+  fastStars?: boolean;
   matchedProfiles: string[];
   score: number;
   signals: string[];
