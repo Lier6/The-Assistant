@@ -5,21 +5,23 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import { NativeCommandRunner, type CommandRunner } from '../adapters/types.ts';
 import { redactSecrets } from '../policy/redact.ts';
-import { formatClock, formatTranscript, parseRecognizedSpeech, parseSubtitles, type SpokenSegment } from './captions.ts';
+import { formatClock, formatTranscript, parseSubtitles, type SpokenSegment } from './captions.ts';
+import { findSpeechTools, transcribe, type SpeechTools } from './speech.ts';
 import { findFacebookVideoUrl, openVideoPage, resolveVideoLink, videoSite } from './video-links.ts';
 
 export const DEFAULT_VIDEO_TOOLS_DIR = '/opt/video-tools';
 
-const MAX_DURATION_SEC = 2 * 3600;
-/** Longer linked videos are read from their captions alone. */
-const MAX_FRAMES_DURATION_SEC = 30 * 60;
-const MAX_SPEECH_DURATION_SEC = 30 * 60;
-const MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024;
+const MAX_DURATION_SEC = 4 * 3600;
+/** Longer videos are fetched in a smaller size and get more pictures. */
+export const LONG_VIDEO_SEC = 30 * 60;
+const MAX_DOWNLOAD_BYTES = 3 * 1024 ** 3;
+const DOWNLOAD_TIMEOUT_MS = 2 * 3600_000;
 const MAX_PAGE_BYTES = 8 * 1024 * 1024;
-const MAX_SHEETS = 4;
-const MAX_FRAMES = 36;
+const SHEETS = { short: 4, long: 8 };
+const MAX_FRAMES = { short: 36, long: 72 };
 const MIN_FRAME_INTERVAL_SEC = 0.5;
 /** Above this length only keyframes are decoded, which is many times faster. */
 const KEYFRAMES_ONLY_AFTER_SEC = 180;
@@ -34,8 +36,8 @@ export interface VideoTools {
   ffprobe: string;
   /** Missing: links cannot be read. */
   ytDlp?: string;
-  /** Vietnamese speech recognition; missing: videos without captions have no transcript. */
-  speech?: { bin: string; libDir: string; args: string[] };
+  /** Missing: videos without captions have no transcript. */
+  speech?: SpeechTools;
 }
 
 export type VideoSource = { kind: 'file'; name: string; filePath: string } | { kind: 'link'; url: string };
@@ -51,6 +53,16 @@ export interface VideoReading {
   stills: Array<{ filePath: string; time: number }>;
   transcript?: { filePath: string; source: string };
   notes: string[];
+  /** Something failed that may work next time, so the reading is not kept for reuse. */
+  incomplete?: boolean;
+}
+
+export interface VideoProgress {
+  phase: 'download' | 'pictures' | 'speech';
+  durationSec: number;
+  /** Pieces of speech done so far. */
+  done?: number;
+  total?: number;
 }
 
 /** `message` is short Vietnamese text for the chat; `detail` goes to the log. */
@@ -66,10 +78,13 @@ export class VideoReadError extends Error {
 
 export interface ReadVideoOptions {
   tools: VideoTools;
-  /** Empty folder for this video. */
+  /** Folder for this video; an interrupted run continues with what is there. */
   outDir: string;
   runner?: CommandRunner;
   fetchImpl?: typeof fetch;
+  /** Runs one CPU-heavy step; lets the caller take turns between videos. */
+  takeTurn?: <T>(step: () => Promise<T>) => Promise<T>;
+  onProgress?: (progress: VideoProgress) => void;
 }
 
 /** The installed tools, or null when videos cannot be read on this machine. */
@@ -82,26 +97,12 @@ export function findVideoTools(dir: string = DEFAULT_VIDEO_TOOLS_DIR): VideoTool
   const ffprobe = file('bin', 'ffprobe');
   if (!ffmpeg || !ffprobe) return null;
   const ytDlp = file('bin', 'yt-dlp');
-  const bin = file('bin', 'sherpa-onnx-vad-with-offline-asr');
-  const vad = file('models', 'silero_vad.onnx');
-  const [tokens, encoder, decoder, joiner] = ['tokens.txt', 'encoder.onnx', 'decoder.onnx', 'joiner.onnx']
-    .map((name) => file('models', 'vi', name));
+  const speech = findSpeechTools(dir);
   return {
     ffmpeg,
     ffprobe,
     ...(ytDlp ? { ytDlp } : {}),
-    ...(bin && vad && tokens && encoder && decoder && joiner
-      ? {
-          speech: {
-            bin,
-            libDir: path.join(dir, 'lib'),
-            args: [
-              `--silero-vad-model=${vad}`, `--tokens=${tokens}`, `--encoder=${encoder}`,
-              `--decoder=${decoder}`, `--joiner=${joiner}`, `--num-threads=${THREADS}`,
-            ],
-          },
-        }
-      : {}),
+    ...(speech ? { speech } : {}),
   };
 }
 
@@ -119,12 +120,16 @@ class VideoReader {
   private readonly outDir: string;
   private readonly runner: CommandRunner;
   private readonly fetchImpl: typeof fetch;
+  private readonly takeTurn: NonNullable<ReadVideoOptions['takeTurn']>;
+  private readonly onProgress: NonNullable<ReadVideoOptions['onProgress']>;
 
   constructor(opts: ReadVideoOptions) {
     this.tools = opts.tools;
     this.outDir = opts.outDir;
     this.runner = opts.runner ?? new NativeCommandRunner();
     this.fetchImpl = opts.fetchImpl ?? fetch;
+    this.takeTurn = opts.takeTurn ?? ((step) => step());
+    this.onProgress = opts.onProgress ?? (() => {});
   }
 
   private out(name: string): string {
@@ -132,12 +137,14 @@ class VideoReader {
   }
 
   private async run(bin: string, args: string[], timeoutMs: number, env?: NodeJS.ProcessEnv) {
-    return this.runner.run(bin, args, { cwd: this.outDir, timeoutMs, env: toolEnv(env) });
+    const step = () => this.runner.run(bin, args, { cwd: this.outDir, timeoutMs, env: toolEnv(env) });
+    // Downloads mostly wait for the network, so they need no turn.
+    return bin === this.tools.ytDlp ? step() : this.takeTurn(step);
   }
 
   async readFile(name: string, filePath: string): Promise<VideoReading> {
     const reading: VideoReading = { name, durationSec: 0, videoPath: filePath, sheets: [], stills: [], notes: [] };
-    await this.look(reading, filePath, true);
+    await this.look(reading, filePath);
     return reading;
   }
 
@@ -156,6 +163,7 @@ class VideoReader {
       const direct = videoSite(new URL(url)) === 'facebook' ? await this.downloadFacebookDirect(url) : null;
       if (!direct) throw err;
       const reading = await this.readFile(link, direct);
+      reading.incomplete = true;
       reading.notes.push('Title and captions are unavailable for this link.');
       return reading;
     }
@@ -183,20 +191,15 @@ class VideoReader {
       notes: [],
     };
 
+    this.onProgress({ phase: 'download', durationSec });
     await this.fetchCaptions(info, reading);
-    if (durationSec > MAX_FRAMES_DURATION_SEC) {
-      if (!reading.transcript) {
-        throw new VideoReadError(`video dài ${formatClock(durationSec)} và không có phụ đề nên chưa đọc được`);
-      }
-      reading.notes.push(`Longer than ${MAX_FRAMES_DURATION_SEC / 60} minutes: only the captions were read, no pictures.`);
-      return reading;
-    }
     try {
-      reading.videoPath = await this.downloadMedia();
-      await this.look(reading, reading.videoPath, looksVietnamese(info));
+      reading.videoPath = await this.downloadMedia(durationSec);
+      await this.look(reading, reading.videoPath);
     } catch (err) {
       if (!reading.transcript) throw err;
       delete reading.videoPath;
+      reading.incomplete = true;
       reading.notes.push('The video itself could not be downloaded: only the captions were read, no pictures.');
     }
     return reading;
@@ -244,17 +247,18 @@ class VideoReader {
       const source = `${choice.automatic ? 'automatic captions' : 'captions'}, language ${choice.language}`;
       this.saveTranscript(reading, parseSubtitles(fs.readFileSync(this.out(file), 'utf8')), source);
     } catch {
+      reading.incomplete = true;
       reading.notes.push('This video has captions, but they could not be downloaded.');
     }
   }
 
-  private async downloadMedia(): Promise<string> {
+  private async downloadMedia(durationSec: number): Promise<string> {
     await this.ytDlp([
-      '--load-info-json', 'page.info.json', '-f', 'bv*+ba/b', '-S', 'res:480,vcodec:h264',
+      '--load-info-json', 'page.info.json', '-f', 'bv*+ba/b', '-S', `res:${durationSec > LONG_VIDEO_SEC ? 360 : 480},vcodec:h264`,
       '--max-filesize', String(MAX_DOWNLOAD_BYTES), '--merge-output-format', 'mkv', '-o', 'media.%(ext)s',
-    ], 180_000);
+    ], DOWNLOAD_TIMEOUT_MS);
     const file = fs.readdirSync(this.outDir).find((name) => /^media\.(?:mp4|mkv|webm|mov|m4v)$/.test(name));
-    if (!file) throw new VideoReadError(`video vượt giới hạn ${MAX_DOWNLOAD_BYTES / 1024 / 1024}MB`);
+    if (!file) throw new VideoReadError(`video vượt giới hạn ${MAX_DOWNLOAD_BYTES / 1024 ** 3} GB`);
     return this.out(file);
   }
 
@@ -265,10 +269,11 @@ class VideoReader {
       const page = await openVideoPage(url, this.fetchImpl, signal);
       const direct = page.ok ? findFacebookVideoUrl((await readCapped(page, MAX_PAGE_BYTES)).toString('utf8')) : null;
       if (!direct) return null;
-      const media = await this.fetchImpl(direct, { redirect: 'error', signal });
+      const media = await this.fetchImpl(direct, { redirect: 'error', signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
       if (!media.ok) return null;
       const target = this.out('media.mp4');
-      fs.writeFileSync(target, await readCapped(media, MAX_DOWNLOAD_BYTES), { mode: 0o600 });
+      await pipeline(cappedChunks(media, MAX_DOWNLOAD_BYTES), fs.createWriteStream(`${target}.part`, { mode: 0o660 }));
+      fs.renameSync(`${target}.part`, target);
       return target;
     } catch {
       return null;
@@ -277,19 +282,21 @@ class VideoReader {
 
   // --- pictures and sound ------------------------------------------------------------------
 
-  private async look(reading: VideoReading, filePath: string, recognizeSpeech: boolean): Promise<void> {
+  private async look(reading: VideoReading, filePath: string): Promise<void> {
     const media = await this.probe(filePath);
     if (media.durationSec > MAX_DURATION_SEC) {
       throw new VideoReadError(`video dài ${formatClock(media.durationSec)}, vượt giới hạn ${formatClock(MAX_DURATION_SEC)}`);
     }
     reading.durationSec = media.durationSec;
+    this.onProgress({ phase: 'pictures', durationSec: media.durationSec });
     await this.makeSheets(reading, filePath, media);
     await this.makeStills(reading, filePath);
     if (reading.transcript) return;
     if (!media.hasAudio) {
       reading.notes.push('The video has no sound.');
-    } else if (!recognizeSpeech || !this.tools.speech || media.durationSec > MAX_SPEECH_DURATION_SEC) {
-      reading.notes.push('The video has sound, but it was not transcribed.');
+    } else if (!this.tools.speech) {
+      reading.incomplete = true;
+      reading.notes.push('The video has sound, but speech recognition is not installed.');
     } else {
       await this.recognizeSpeech(reading, filePath);
     }
@@ -327,7 +334,9 @@ class VideoReader {
     // Both layouts stay near 1536 px wide, the size models read without shrinking the picture.
     const grid = media.portrait ? { cols: 4, rows: 2, width: 384 } : { cols: 3, rows: 3, width: 512 };
     const perSheet = grid.cols * grid.rows;
-    const maxFrames = Math.min(MAX_FRAMES, MAX_SHEETS * perSheet);
+    const size = media.durationSec > LONG_VIDEO_SEC ? 'long' : 'short';
+    const maxSheets = SHEETS[size];
+    const maxFrames = Math.min(MAX_FRAMES[size], maxSheets * perSheet);
     const interval = Math.max(MIN_FRAME_INTERVAL_SEC, media.durationSec / maxFrames);
     const sample = async (keyframesOnly: boolean): Promise<number[]> => {
       const res = await this.run(this.tools.ffmpeg, [
@@ -336,8 +345,8 @@ class VideoReader {
         '-i', filePath, '-map', '0:V:0', '-an', '-sn', '-dn',
         '-vf', `select='gte(t-start_t,selected_n*${interval.toFixed(3)})',showinfo=checksum=0,`
           + `scale=${grid.width}:-2,tile=${grid.cols}x${grid.rows}:padding=4`,
-        '-fps_mode', 'passthrough', '-frames:v', String(MAX_SHEETS), '-q:v', '4', 'sheet-%02d.jpg',
-      ], 180_000);
+        '-fps_mode', 'passthrough', '-frames:v', String(maxSheets), '-q:v', '4', 'sheet-%02d.jpg',
+      ], 180_000 + media.durationSec * 200);
       if (res.exitCode !== 0) throw new Error(res.stderr.slice(-1500));
       return [...res.stderr.matchAll(/\bpts_time:\s*(-?\d+(?:\.\d+)?)/g)].map((m) => Number(m[1]));
     };
@@ -349,7 +358,7 @@ class VideoReader {
     } catch (err) {
       throw new VideoReadError('không tách được hình từ video', err instanceof Error ? err.message : String(err));
     }
-    for (let i = 0; i < MAX_SHEETS; i += 1) {
+    for (let i = 0; i < maxSheets; i += 1) {
       const sheet = this.out(`sheet-${String(i + 1).padStart(2, '0')}.jpg`);
       const shown = times.slice(i * perSheet, (i + 1) * perSheet);
       if (shown.length === 0 || !fs.existsSync(sheet)) break;
@@ -374,23 +383,27 @@ class VideoReader {
   }
 
   private async recognizeSpeech(reading: VideoReading, filePath: string): Promise<void> {
-    const speech = this.tools.speech!;
-    const wav = this.out('sound.wav');
     try {
-      const sound = await this.run(this.tools.ffmpeg, [
-        '-nostdin', '-v', 'error', '-y', '-threads', THREADS, ...INPUT_GUARD, '-i', filePath,
-        '-map', '0:a:0', '-ac', '1', '-ar', '16000', wav,
-      ], 120_000);
-      if (sound.exitCode !== 0) throw new Error(sound.stderr);
-      const res = await this.run(speech.bin, [...speech.args, wav], 240_000, { LD_LIBRARY_PATH: speech.libDir });
-      if (res.exitCode !== 0) throw new Error(res.stderr);
-      const segments = parseRecognizedSpeech(res.stdout);
-      this.saveTranscript(reading, segments, 'speech recognition that knows Vietnamese only');
-      if (!reading.transcript) reading.notes.push('No speech was recognized in the sound.');
+      const { segments, languages, missingLanguages } = await transcribe({
+        tools: this.tools.speech!,
+        ffmpeg: this.tools.ffmpeg,
+        ffmpegGuard: INPUT_GUARD,
+        filePath,
+        durationSec: reading.durationSec,
+        outDir: this.outDir,
+        run: (bin, args, timeoutMs, env) => this.run(bin, args, timeoutMs, env),
+        onPiece: (done, total) => this.onProgress({ phase: 'speech', durationSec: reading.durationSec, done, total }),
+      });
+      this.saveTranscript(reading, segments, `speech recognition, may contain mistakes; detected language: ${languages.join(', ')}`);
+      if (missingLanguages.length > 0) {
+        reading.incomplete = true;
+        reading.notes.push(`No speech model is installed for: ${missingLanguages.join(', ')}.`);
+      } else if (!reading.transcript) {
+        reading.notes.push('No speech was recognized in the sound.');
+      }
     } catch {
+      reading.incomplete = true;
       reading.notes.push('The sound could not be transcribed.');
-    } finally {
-      fs.rmSync(wav, { force: true });
     }
   }
 
@@ -443,12 +456,6 @@ export function chooseCaptions(info: VideoInfo): { language: string; automatic: 
   return key ? { language: key, automatic: true } : null;
 }
 
-/** Recognition knows Vietnamese only and turns other languages into nonsense, so a link needs a sign of it. */
-export function looksVietnamese(info: VideoInfo): boolean {
-  if (typeof info.language === 'string' && info.language) return info.language.startsWith('vi');
-  return /[ăđơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ]/i.test(`${info.title ?? ''} ${info.description ?? ''}`.normalize('NFC'));
-}
-
 export function explainYtDlpFailure(stderr: string): string {
   if (/log ?in|cookies|private|not available to everyone|registered users|permission/i.test(stderr)) {
     return 'video riêng tư, đã xoá hoặc cần đăng nhập';
@@ -457,14 +464,18 @@ export function explainYtDlpFailure(stderr: string): string {
   return 'không tải được video (trang có thể vừa thay đổi, hãy thử gửi file)';
 }
 
-async function readCapped(res: Response, maxBytes: number): Promise<Buffer> {
-  const chunks: Uint8Array[] = [];
+async function* cappedChunks(res: Response, maxBytes: number): AsyncGenerator<Uint8Array> {
   let size = 0;
   for await (const chunk of res.body ?? []) {
     size += chunk.length;
     if (size > maxBytes) throw new Error(`response larger than ${maxBytes} bytes`);
-    chunks.push(chunk);
+    yield chunk;
   }
+}
+
+async function readCapped(res: Response, maxBytes: number): Promise<Buffer> {
+  const chunks: Uint8Array[] = [];
+  for await (const chunk of cappedChunks(res, maxBytes)) chunks.push(chunk);
   return Buffer.concat(chunks);
 }
 
@@ -491,7 +502,11 @@ export function formatVideoPromptBlock(readings: readonly VideoReading[], tools:
       lines.push(`  Contact sheet: ${sheet.filePath} (seconds: ${sheet.times.map((t) => t.toFixed(1)).join(', ')})`);
     }
     for (const still of r.stills) lines.push(`  Still: ${still.filePath} (second ${still.time.toFixed(1)})`);
-    if (r.transcript) lines.push(`  Transcript: ${r.transcript.filePath} (${r.transcript.source})`);
+    if (r.transcript) {
+      const size = fs.existsSync(r.transcript.filePath) ? fs.statSync(r.transcript.filePath).size : 0;
+      const long = size > 40_000 ? `; ${Math.round(size / 1000)} KB, so read it in parts until the end` : '';
+      lines.push(`  Transcript: ${r.transcript.filePath} (${r.transcript.source}${long})`);
+    }
     for (const note of r.notes) lines.push(`  Note: ${note}`);
     if (r.videoPath) {
       lines.push(

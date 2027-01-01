@@ -1039,7 +1039,7 @@ function extractDocumentTextSidecar(
 }
 
 /** A new private folder for the files of one message. */
-export function createAttachmentBatchDir(rootDir: string, messageId: string): string {
+function createAttachmentBatchDir(rootDir: string, messageId: string): string {
   const root = path.resolve(rootDir);
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   const dir = path.join(root, `${sanitizeMessageId(messageId)}_${crypto.randomBytes(4).toString('hex')}`);

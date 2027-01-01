@@ -35,6 +35,8 @@ export interface FeatureConfig {
   driveRemote?: string;
   /** ffmpeg and friends for reading videos; unset when they are not installed. */
   videoTools?: VideoTools;
+  /** Where read videos are kept; unset = next to the bot's database. */
+  videoLibraryDir?: string;
 }
 
 type Env = Record<string, string | undefined>;
@@ -76,6 +78,13 @@ export function loadFeatureConfig(env: Env): FeatureConfig {
   vscodeUri('/', vscodeHost); // fail at startup on a malformed host
   const driveRemote = parseDriveRemote(env.THE_ASSISTANT_DRIVE_REMOTE);
   const videoTools = findVideoTools(env.THE_ASSISTANT_VIDEO_TOOLS_DIR?.trim() || DEFAULT_VIDEO_TOOLS_DIR);
+  // Beside `.worktrees`, so that videos land on the workspace disk and the AI CLIs may read them.
+  const worktrees = defaultWorktreeRoot(env.THE_ASSISTANT_WORKDIR);
+  const videoLibraryDir = env.THE_ASSISTANT_VIDEO_LIBRARY_DIR?.trim()
+    || (worktrees ? path.join(path.dirname(worktrees), '.videos') : undefined);
+  if (videoLibraryDir && !path.isAbsolute(videoLibraryDir)) {
+    throw new Error('THE_ASSISTANT_VIDEO_LIBRARY_DIR must be an absolute path.');
+  }
   const specFile = env.THE_ASSISTANT_CLI_ADAPTERS?.trim();
   return {
     maxConcurrentTasks: intEnv(env, 'THE_ASSISTANT_MAX_CONCURRENT_TASKS', 2, 1, 8),
@@ -124,6 +133,7 @@ export function loadFeatureConfig(env: Env): FeatureConfig {
     claudeMinRemainingPercent: intEnv(env, 'THE_ASSISTANT_CLAUDE_MIN_REMAINING_PERCENT', 10, 0, 90),
     ...(driveRemote ? { driveRemote } : {}),
     ...(videoTools ? { videoTools } : {}),
+    ...(videoLibraryDir ? { videoLibraryDir } : {}),
   };
 }
 

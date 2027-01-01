@@ -2,18 +2,19 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { after } from 'node:test';
 import { AdapterRegistry, AgyCliAdapter } from '../src/adapters/index.ts';
 import type { CommandRunner, CommandRunOptions } from '../src/adapters/types.ts';
 import { downloadDiscordAttachments, formatAttachmentsPromptBlock } from '../src/discord/attachments.ts';
 import { formatTranscript, parseRecognizedSpeech, parseSubtitles } from '../src/media/captions.ts';
+import { VideoLibrary } from '../src/media/library.ts';
+import { speechModelFor, voteLanguage } from '../src/media/speech.ts';
 import { findFacebookVideoUrl, findVideoLinks, resolveVideoLink } from '../src/media/video-links.ts';
 import {
   chooseCaptions,
   explainYtDlpFailure,
   findVideoTools,
   formatVideoPromptBlock,
-  looksVietnamese,
   readVideo,
   VideoReadError,
   type VideoTools,
@@ -22,11 +23,21 @@ import { TheAssistantOrchestrator, SingleFlightTaskQueue, TaskExecutionEngine } 
 import { PolicyGate } from '../src/policy/index.ts';
 import { AssistantStore } from '../src/store/index.ts';
 
+const MODELS = fs.mkdtempSync(path.join(os.tmpdir(), 'video-models-'));
+after(() => fs.rmSync(MODELS, { recursive: true, force: true }));
+for (const file of [
+  'language/tiny-encoder.int8.onnx', 'language/tiny-decoder.int8.onnx',
+  'vi/encoder-1.onnx', 'vi/decoder-1.onnx', 'vi/joiner-1.onnx', 'vi/tokens.txt',
+  'parakeet/encoder.int8.onnx', 'parakeet/encoder.int8.weights', 'parakeet/decoder.int8.onnx', 'parakeet/joiner.int8.onnx', 'parakeet/tokens.txt',
+]) {
+  fs.mkdirSync(path.join(MODELS, path.dirname(file)), { recursive: true });
+  fs.writeFileSync(path.join(MODELS, file), '');
+}
 const TOOLS: VideoTools = {
   ffmpeg: '/tools/bin/ffmpeg',
   ffprobe: '/tools/bin/ffprobe',
   ytDlp: '/tools/bin/yt-dlp',
-  speech: { bin: '/tools/bin/asr', libDir: '/tools/lib', args: [] },
+  speech: { vad: '/tools/bin/vad', recognizer: '/tools/bin/asr', detector: '/tools/bin/lid', libDir: '/tools/lib', modelsDir: MODELS },
 };
 
 interface FakeOptions {
@@ -37,11 +48,16 @@ interface FakeOptions {
   audio?: boolean;
   frameTimes?: (args: readonly string[]) => number[];
   speech?: string;
+  /** Seconds of speech in every piece. */
+  spoken?: number;
+  language?: (piece: number) => string;
+  failAsrAtPiece?: number;
 }
 
 /** Stands in for the real tools: writes the files they would write. */
 function fakeTools(opts: FakeOptions = {}) {
   const calls: Array<{ tool: string; args: readonly string[]; opts?: CommandRunOptions }> = [];
+  let pieces = 0;
   const runner: CommandRunner = {
     async run(bin, args, runOpts) {
       const tool = path.basename(bin);
@@ -68,6 +84,14 @@ function fakeTools(opts: FakeOptions = {}) {
           }),
         };
       }
+      if (tool === 'vad') {
+        fs.writeFileSync(args.at(-1)!, '');
+        fs.truncateSync(args.at(-1)!, (opts.spoken ?? 5) * 32_000);
+        pieces += 1;
+        return ok;
+      }
+      if (tool === 'lid') return { ...ok, stderr: `Elapsed seconds: 1\n${opts.language?.(pieces) ?? 'vi'}\n` };
+      if (tool === 'asr' && pieces === opts.failAsrAtPiece) return { ...ok, exitCode: 1, stderr: 'killed' };
       if (tool === 'asr') return { ...ok, stdout: opts.speech ?? '0.500 -- 2.000: XIN CHÀO\n' };
       const target = args.at(-1)!;
       if (target === 'sheet-%02d.jpg') {
@@ -151,9 +175,6 @@ test('captions: people before machines, and never automatic translations', () =>
   assert.deepEqual(chooseCaptions({ language: 'ja', subtitles: { 'ja-JP': [], live_chat: [] } }), { language: 'ja-JP', automatic: false });
   assert.deepEqual(chooseCaptions({ subtitles: {}, automatic_captions: { vi: [], 'en-orig': [] } }), { language: 'en-orig', automatic: true });
   assert.equal(chooseCaptions({ automatic_captions: { vi: [] } }), null);
-  assert.equal(looksVietnamese({ title: 'Cách dò nước rò rỉ' }), true);
-  assert.equal(looksVietnamese({ title: 'Padre enseña a su hijo' }), false);
-  assert.equal(looksVietnamese({ title: 'Cách dò nước', language: 'en' }), false);
 });
 
 test('a file becomes sheets with frame times, stills and a transcript; the tools never see the bot token', async (t) => {
@@ -164,7 +185,7 @@ test('a file becomes sheets with frame times, stills and a transcript; the tools
   assert.deepEqual(reading.sheets.map((s) => s.times), [[0, 0.5, 1]]);
   assert.deepEqual(reading.stills.map((s) => s.time), [0, 4.75, 9.5]);
   assert.equal(fs.readFileSync(reading.transcript!.filePath, 'utf8'), '[0:00] xin chào\n');
-  assert.equal(fs.existsSync(path.join(outDir, 'sound.wav')), false);
+  assert.deepEqual(fs.readdirSync(outDir).filter((n) => /piece|speech/.test(n)), []);
   for (const call of calls) {
     assert.ok(call.opts?.timeoutMs);
     assert.equal(call.opts?.env?.DISCORD_BOT_TOKEN, undefined);
@@ -206,14 +227,16 @@ test('links: captions, limits, live videos and failures', async (t) => {
   }
   assert.deepEqual(normal.calls[0]!.args.slice(-2), ['--', 'https://youtu.be/x']);
 
-  const long = await read({ info: { duration: 3600, subtitles } }).result;
-  assert.equal(long.sheets.length, 0);
-  assert.ok(long.transcript && long.notes.length === 1);
+  const long = read({ info: { duration: 3600, subtitles }, duration: 3600 });
+  assert.equal((await long.result).sheets.length, 1);
+  assert.ok(long.calls.some((c) => c.args.includes('res:360,vcodec:h264')));
+  // No captions: the sound is recognized instead.
+  const spoken = await read({ info: { duration: 3600 }, duration: 3600 }).result;
+  assert.equal(fs.readFileSync(spoken.transcript!.filePath, 'utf8').split('\n').length - 1, 6);
   const captionsOnly = await read({ info: { duration: 10, subtitles }, mediaError: 'HTTP Error 403' }).result;
-  assert.ok(captionsOnly.transcript && !captionsOnly.videoPath && captionsOnly.sheets.length === 0);
+  assert.ok(captionsOnly.incomplete && captionsOnly.transcript && !captionsOnly.videoPath && captionsOnly.sheets.length === 0);
 
-  await assert.rejects(read({ info: { duration: 3600 } }).result, /không có phụ đề/);
-  await assert.rejects(read({ info: { duration: 9000, subtitles } }).result, /vượt giới hạn/);
+  await assert.rejects(read({ info: { duration: 15_000, subtitles } }).result, /vượt giới hạn/);
   await assert.rejects(read({ info: { is_live: true } }).result, /trực tiếp/);
   await assert.rejects(read({ ytDlpError: 'ERROR: use --cookies for the authentication' }).result, (err: unknown) =>
     err instanceof VideoReadError && /đăng nhập/.test(err.message) && err.detail.includes('--cookies'));
@@ -253,6 +276,71 @@ test('video attachments: real containers only, and only when they can be read', 
   assert.equal(formatAttachmentsPromptBlock(ok), '');
   assert.match((await get(Buffer.from('#EXTM3U\nfile:///etc/passwd\n'), true)).skipped[0]!.reason, /magic bytes/);
   assert.match((await get(mp4)).skipped[0]!.reason, /install-video-tools/);
+});
+
+test('speech: the model follows the language of each piece, and an interrupted run continues', async (t) => {
+  assert.deepEqual(['vi', 'en', 'ru', 'zh', 'ja', 'th'].map(speechModelFor), ['vi', 'parakeet', 'parakeet', 'sense', 'sense', 'qwen']);
+  assert.equal(voteLanguage(['de', 'en', 'en'], 'de'), 'en');
+  assert.equal(voteLanguage(['de', 'en', 'fr'], 'en'), 'en');
+  assert.equal(voteLanguage([], null), null);
+
+  const outDir = tempDir(t);
+  const language = (piece: number) => ['ru', 'vi', 'th'][piece - 1] ?? 'vi';
+  const read = (fake: FakeOptions) => {
+    const { runner, calls } = fakeTools({ duration: 1700, language, ...fake });
+    return { calls, result: readVideo({ kind: 'file', name: 'a.mp4', filePath: '/in/a.mp4' }, { tools: TOOLS, outDir, runner }) };
+  };
+  const broken = await read({ failAsrAtPiece: 2 }).result;
+  assert.ok(broken.incomplete && !broken.transcript);
+  assert.ok(fs.existsSync(path.join(outDir, 'speech-001.json')));
+
+  const again = read({ language: (piece) => language(piece + 1) });
+  const reading = await again.result;
+  assert.equal(again.calls.filter((c) => c.tool === 'vad').length, 2);
+  assert.match(fs.readFileSync(reading.transcript!.filePath, 'utf8'), /^\[0:00\] xin chào\n\[10:00\] xin chào\n$/);
+  assert.match(reading.transcript!.source, /ru, vi$/);
+  // Thai needs a model that is not installed here.
+  assert.ok(reading.incomplete && reading.notes.some((n) => n.includes('th')));
+  const asr = broken && again.calls.filter((c) => c.tool === 'asr');
+  assert.equal(asr.length, 1);
+
+  const silent = fakeTools({ spoken: 0 });
+  const quiet = await readVideo({ kind: 'file', name: 'b.mp4', filePath: '/in/b.mp4' }, { tools: TOOLS, outDir: tempDir(t), runner: silent.runner });
+  assert.equal(silent.calls.some((c) => c.tool === 'asr'), false);
+  assert.ok(!quiet.incomplete && quiet.notes.includes('No speech was recognized in the sound.'));
+});
+
+test('the library reads every video once, under any form of its link, and keeps uploaded files', async (t) => {
+  const dir = tempDir(t);
+  const library = new VideoLibrary(path.join(dir, 'videos'));
+  let reads = 0;
+  const read = (incomplete = false) => async (source: { kind: string }, outDir: string) => {
+    reads += 1;
+    fs.writeFileSync(path.join(outDir, 'sheet-01.jpg'), 'x');
+    return {
+      name: 'n', durationSec: 1, stills: [], notes: [], sheets: [{ filePath: path.join(outDir, 'sheet-01.jpg'), times: [0] }],
+      ...('filePath' in source ? { videoPath: String(source.filePath) } : {}), ...(incomplete ? { incomplete } : {}),
+    };
+  };
+  await library.open({ kind: 'link', url: 'https://youtu.be/abc?t=5' }, read(true));
+  const [a, b] = await Promise.all([
+    library.open({ kind: 'link', url: 'https://www.youtube.com/watch?v=abc' }, read()),
+    library.open({ kind: 'link', url: 'https://m.youtube.com/watch?v=abc&list=x' }, read()),
+  ]);
+  assert.equal(reads, 2);
+  assert.equal(a.sheets[0]!.filePath, b.sheets[0]!.filePath);
+
+  const upload = path.join(dir, '01_clip.mp4');
+  for (const name of ['first.mp4', 'second.mp4']) {
+    fs.writeFileSync(upload, 'same bytes');
+    const reading = await library.open({ kind: 'file', name, filePath: upload }, read());
+    assert.equal(fs.readFileSync(reading.videoPath!, 'utf8'), 'same bytes');
+    assert.ok(reading.videoPath!.startsWith(library.dir));
+  }
+  assert.equal(reads, 3);
+  fs.rmSync(a.sheets[0]!.filePath);
+  await library.open({ kind: 'link', url: 'https://youtu.be/abc' }, read());
+  assert.equal(reads, 4);
 });
 
 test('tools are found only when ffmpeg is installed; the rest is optional', (t) => {
@@ -300,14 +388,17 @@ test('messages with a video: one notice edited in place, later messages wait, fa
   const sent: string[] = [];
   const edits: string[] = [];
   let release = () => {};
-  const gate = new Promise<void>((resolve) => { release = resolve; });
-  const queue = new SingleFlightTaskQueue({
+  let gate = new Promise<void>((resolve) => { release = resolve; });
+  const videoLibraryDir = path.join(dir, 'videos');
+  const queueOptions: ConstructorParameters<typeof SingleFlightTaskQueue>[0] = {
     store,
     engine,
     workdirPolicy,
     attachmentsDir,
     videoTools: TOOLS,
-    videoReader: async (source, { outDir }) => {
+    videoLibraryDir,
+    videoReader: async (source, { outDir, onProgress }) => {
+      if (source.kind === 'link' && source.url.includes('long')) onProgress!({ phase: 'speech', durationSec: 5400, done: 1, total: 9 });
       await gate;
       if (source.kind === 'link') throw new VideoReadError('video riêng tư', 'detail');
       return {
@@ -328,9 +419,10 @@ test('messages with a video: one notice edited in place, later messages wait, fa
         return true;
       },
     },
-  });
+  };
+  let queue = new SingleFlightTaskQueue(queueOptions);
   queue.start();
-  t.after(() => queue.stop?.());
+  t.after(() => queue.stop());
   const project = store.upsertProject({
     name: 'p', discordChannelId: 'ch', workdir, defaultMode: 'plan', defaultTier: 'medium', busyInputMode: 'queue',
   });
@@ -360,4 +452,31 @@ test('messages with a video: one notice edited in place, later messages wait, fa
   assert.ok(edits.includes('⚠️ Không đọc được <https://youtu.be/x>: video riêng tư'));
   assert.equal(sent.filter((m) => m.includes('Không thể đọc file đính kèm')).length, 0);
   assert.deepEqual(fs.readdirSync(attachmentsDir), []);
+
+  // The video stays, and later tasks of the thread may open it.
+  assert.equal(fs.readdirSync(videoLibraryDir).filter((n) => n.startsWith('file-')).length, 1);
+  assert.ok(prompts[0]!.includes(`--add-dir ${videoLibraryDir}`));
+  assert.ok(prompts[1]!.includes(`--add-dir ${videoLibraryDir}`));
+  assert.deepEqual(fs.readdirSync(path.join(videoLibraryDir, '.waiting')), []);
+
+  // A long video lets other messages pass, and a restart in the middle does not lose it.
+  gate = new Promise<void>((resolve) => { release = resolve; });
+  const long = message('4', 'https://youtu.be/long');
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  await message('5', 'Việc khác');
+  await queue.waitForIdle();
+  assert.match(prompts[3]!, /Việc khác/);
+  assert.ok(edits.some((m) => m.includes('1:30:00') && m.includes('1/9')));
+  await queue.stop();
+  release();
+  await long;
+  assert.deepEqual(fs.readdirSync(path.join(videoLibraryDir, '.waiting')), ['4.json']);
+  assert.equal(prompts.length, 4);
+
+  queue = new SingleFlightTaskQueue(queueOptions);
+  queue.start();
+  for (let i = 0; i < 60 && prompts.length < 5; i += 1) await new Promise((resolve) => setTimeout(resolve, 50));
+  await queue.waitForIdle();
+  assert.match(prompts[4]!, /youtu\.be\/long/);
+  assert.deepEqual(fs.readdirSync(path.join(videoLibraryDir, '.waiting')), []);
 });

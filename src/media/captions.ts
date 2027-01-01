@@ -1,6 +1,7 @@
 /** Turns subtitle files and speech recognizer output into plain text with timestamps. */
 
-const MAX_TRANSCRIPT_CHARS = 200_000;
+/** About eight hours of fast speech. */
+const MAX_TRANSCRIPT_CHARS = 600_000;
 /** Cues are joined into one line until this many seconds have passed. */
 const LINE_SECONDS = 15;
 
@@ -53,10 +54,13 @@ export function parseSubtitles(raw: string): SpokenSegment[] {
   return segments;
 }
 
-/** Reads `12.340 -- 15.120: TEXT` lines; that recognizer writes capitals only. */
+/** Reads `12.340 -- 15.120: TEXT` lines. Some models write capitals only; those are made readable. */
 export function parseRecognizedSpeech(raw: string): SpokenSegment[] {
   return [...raw.matchAll(/^\s*(\d+(?:\.\d+)?)\s+--\s+\d+(?:\.\d+)?:[ \t]*(\S.*)$/gm)]
-    .map((m) => ({ start: Number(m[1]), text: m[2]!.trim().toLowerCase() }));
+    .map((m) => {
+      const text = m[2]!.trim();
+      return { start: Number(m[1]), text: text === text.toUpperCase() ? text.toLowerCase() : text };
+    });
 }
 
 export function formatTranscript(segments: readonly SpokenSegment[]): string {

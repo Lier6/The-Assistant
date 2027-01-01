@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Installs what the bot needs to read videos into /opt/video-tools (about 500 MB):
+# Installs what the bot needs to read videos into /opt/video-tools (about 2.3 GB):
 #   ffmpeg, ffprobe  latest build of github.com/yt-dlp/FFmpeg-Builds
 #   yt-dlp           latest release of github.com/yt-dlp/yt-dlp
-#   sherpa-onnx      pinned version and Vietnamese speech model (x86_64 only)
+#   sherpa-onnx      pinned version and speech models for about 60 languages (x86_64 only)
 # Every download is checked against its published or pinned SHA-256 and tried out as `nobody` before
 # it replaces the old file. A weekly systemd timer runs `--update`, because video sites keep changing.
 #
@@ -18,13 +18,28 @@ MODE="${1:-}"
 
 SHERPA_TAG=v2.0.4
 SHERPA_SHA=cfcec5d93bf52bd3d4653fe766a6cf6018ca2986563a4245617b9353c1eb1327
-MODEL=sherpa-onnx-zipformer-vi-int8-2025-04-20
-MODEL_SHA=48d0fdc9b3515eb9b00c4dfec2883207ee5ebe5c95b1959e7afce87fc3391938
+# folder, SHA-256 and archive of every model; a `.version` file marks a finished install.
+MODELS=(
+  "vi        48d0fdc9b3515eb9b00c4dfec2883207ee5ebe5c95b1959e7afce87fc3391938 sherpa-onnx-zipformer-vi-int8-2025-04-20"
+  "parakeet  45894326b0394a80b928be7f80dad937e94275acd0ebbd8de356c95f4d539f9d sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8"
+  "sense     7305f7905bfcf77fa0b39388a313f3da35c68d971661a65475b56fb2162c8e63 sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09"
+  "qwen      393f8a14e2f5fb96746aaab342997a40641001fbd5bf9592a080a8329178ee96 sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25"
+  "language  c46116994e539aa165266d96b325252728429c12535eb9d8b6a2b10f129e66b1 sherpa-onnx-whisper-tiny"
+)
 VAD_SHA=9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6
 SHERPA=https://github.com/k2-fsa/sherpa-onnx/releases/download
 
 log() { printf '[video-tools] %s\n' "$*"; }
 die() { printf '[video-tools] ERROR: %s\n' "$*" >&2; exit 1; }
+
+speech_is_current() {
+  local folder sum name entry
+  [[ "$(cat "$DEST/lib/.version" 2>/dev/null)" == "$SHERPA_TAG" && -f "$DEST/models/silero_vad.onnx" ]] || return 1
+  for entry in "${MODELS[@]}"; do
+    read -r folder sum name <<<"$entry"
+    [[ "$(cat "$DEST/models/$folder/.version" 2>/dev/null)" == "$name" ]] || return 1
+  done
+}
 
 case "$MODE" in ''|--if-missing|--update) ;; *) die "unknown option: $MODE" ;; esac
 [[ $EUID -eq 0 ]] || die "run with sudo: sudo bash $0"
@@ -37,7 +52,7 @@ case "$(uname -m)" in
 esac
 
 if [[ "$MODE" == --if-missing && -x "$DEST/bin/ffmpeg" && -x "$DEST/bin/yt-dlp" ]] \
-  && [[ "$(uname -m)" != x86_64 || -f "$DEST/models/vi/$MODEL" ]]; then
+  && { [[ "$(uname -m)" != x86_64 ]] || speech_is_current; }; then
   log "already installed in $DEST"
   exit 0
 fi
@@ -103,33 +118,46 @@ install_speech() {
     log "speech recognition is only packaged for x86_64; videos without captions get no transcript"
     return
   fi
-  if [[ -f "$DEST/models/vi/$MODEL" && "$(cat "$DEST/models/vi/$MODEL")" == "$SHERPA_TAG" ]]; then
+  if speech_is_current; then
     log "speech recognition is up to date"
     return
   fi
-  local pkg="sherpa-onnx-$SHERPA_TAG-linux-x64-shared-no-tts" bin lib m part
+  local pkg="sherpa-onnx-$SHERPA_TAG-linux-x64-shared-no-tts" run="$TMP/sherpa" part entry folder sum name new
   get "$SHERPA/$SHERPA_TAG/$pkg.tar.bz2" "$TMP/sherpa.tar.bz2"
   check "$TMP/sherpa.tar.bz2" "$SHERPA_SHA"
-  get "$SHERPA/asr-models/$MODEL.tar.bz2" "$TMP/model.tar.bz2"
-  check "$TMP/model.tar.bz2" "$MODEL_SHA"
   get "$SHERPA/asr-models/silero_vad.onnx" "$TMP/silero_vad.onnx"
   check "$TMP/silero_vad.onnx" "$VAD_SHA"
-  unpack "$TMP/sherpa.tar.bz2" "$TMP/sherpa"
-  unpack "$TMP/model.tar.bz2" "$TMP/model"
-  chmod -R a+rX "$TMP/sherpa" "$TMP/model" "$TMP/silero_vad.onnx"
-  bin="$TMP/sherpa/$pkg/bin/sherpa-onnx-vad-with-offline-asr"
-  lib="$TMP/sherpa/$pkg/lib"
-  m="$TMP/model/$MODEL"
-  try LD_LIBRARY_PATH="$lib" "$bin" --silero-vad-model="$TMP/silero_vad.onnx" --tokens="$m/tokens.txt" \
-    --encoder="$(echo "$m"/encoder-*.onnx)" --decoder="$(echo "$m"/decoder-*.onnx)" --joiner="$(echo "$m"/joiner-*.onnx)" \
-    "$m/test_wavs/0.wav" || die "speech recognition does not run on this machine"
-  for part in "$lib"/*.so*; do place "$part" "$DEST/lib/$(basename "$part")" 644; done
-  for part in encoder decoder joiner; do place "$(echo "$m/$part"-*.onnx)" "$DEST/models/vi/$part.onnx" 644; done
-  place "$m/tokens.txt" "$DEST/models/vi/tokens.txt" 644
+  unpack "$TMP/sherpa.tar.bz2" "$run"
+  chmod -R a+rX "$run" "$TMP/silero_vad.onnx"
+  try LD_LIBRARY_PATH="$run/$pkg/lib" "$run/$pkg/bin/sherpa-onnx-vad-with-offline-asr" --help \
+    || die "speech recognition does not run on this machine"
+  for part in "$run/$pkg"/lib/*.so*; do place "$part" "$DEST/lib/$(basename "$part")" 644; done
+  for part in sherpa-onnx-vad sherpa-onnx-vad-with-offline-asr sherpa-onnx-offline-language-identification; do
+    place "$run/$pkg/bin/$part" "$DEST/bin/$part" 755
+  done
   place "$TMP/silero_vad.onnx" "$DEST/models/silero_vad.onnx" 644
-  place "$bin" "$DEST/bin/$(basename "$bin")" 755
-  echo "$SHERPA_TAG" > "$DEST/models/vi/$MODEL"
-  log "speech recognition installed"
+  echo "$SHERPA_TAG" > "$DEST/lib/.version"
+
+  for entry in "${MODELS[@]}"; do
+    read -r folder sum name <<<"$entry"
+    [[ "$(cat "$DEST/models/$folder/.version" 2>/dev/null)" == "$name" ]] && continue
+    get "$SHERPA/asr-models/$name.tar.bz2" "$TMP/model.tar.bz2"
+    check "$TMP/model.tar.bz2" "$sum"
+    rm -rf -- "$TMP/model"
+    unpack "$TMP/model.tar.bz2" "$TMP/model"
+    rm -rf -- "$TMP/model/$name/test_wavs"
+    # The language model also ships in full precision, which is not used.
+    [[ "$folder" == language ]] && rm -f -- "$TMP/model/$name"/tiny-{encoder,decoder}.onnx
+    echo "$name" > "$TMP/model/$name/.version"
+    new="$DEST/models/$folder.new"
+    rm -rf -- "$new"
+    cp -r "$TMP/model/$name" "$new"
+    chown -R 0:0 "$new"
+    chmod -R u=rwX,go=rX "$new"
+    rm -rf -- "${DEST:?}/models/$folder"
+    mv "$new" "$DEST/models/$folder"
+    log "speech model installed: $folder"
+  done
 }
 
 install_timer() {
@@ -168,7 +196,7 @@ UNIT_FILE
   log "weekly update: $UNIT.timer"
 }
 
-install -d -m 755 "$DEST" "$DEST/bin" "$DEST/lib" "$DEST/models" "$DEST/models/vi"
+install -d -m 755 "$DEST" "$DEST/bin" "$DEST/lib" "$DEST/models"
 install_ytdlp
 install_ffmpeg
 [[ "$MODE" == --update ]] && exit 0
