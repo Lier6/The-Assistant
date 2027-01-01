@@ -1,5 +1,6 @@
 import { redactSecrets } from '../policy/redact.ts';
 import {
+  COPY_COMMAND_CUSTOM_ID,
   DISCORD_MESSAGE_CONTENT_MAX_LEN,
   buildHandoffCardPayload,
   buildProposalResolvedCardUpdate,
@@ -11,6 +12,7 @@ import {
   parseTaskStopCustomId,
   splitDiscordMarkdown,
   truncate,
+  unframeCommand,
   type DiscordMessagePayload,
   type HandoffCardInput,
   type HitlButtonAction,
@@ -1509,6 +1511,23 @@ export class DiscordGatewayClient implements HitlNotifier {
         ? directUser.username
         : undefined;
     const channelId = typeof interaction.channel_id === 'string' ? interaction.channel_id : '';
+
+    if (customId === COPY_COMMAND_CUSTOM_ID) {
+      // Reads the command back from the message itself, so the button keeps working after a restart.
+      const allowed = !isBot && actorId !== '' && this.config.allowedUserIds.has(actorId);
+      const command = unframeCommand((interaction.message as { content?: unknown } | undefined)?.content);
+      await this.respondInteraction(interactionId, interactionToken, {
+        type: 4,
+        data: {
+          flags: 64 | 4, // only the clicker sees it; no link previews
+          content: !allowed
+            ? 'Unauthorized: your Discord user ID is not in DISCORD_ALLOWED_USER_IDS.'
+            : command ?? 'Không đọc được lệnh trong tin nhắn này.',
+          allowed_mentions: { parse: [] },
+        },
+      });
+      return;
+    }
 
     const parsedStop = parseTaskStopCustomId(customId);
     if (parsedStop) {
