@@ -444,6 +444,9 @@ function holdsGitRepos(dir: string): boolean {
   }
 }
 
+/** A video message is picked up again after at most this many restarts. */
+const MAX_VIDEO_RESUMES = 3;
+
 export class SingleFlightTaskQueue {
   private readonly store: AssistantStore;
   private readonly engine: TaskExecutionEngine;
@@ -1901,9 +1904,9 @@ export class SingleFlightTaskQueue {
   }
 
   /** A message with a video is kept on disk until its task exists, so that a restart does not lose it. */
-  async handleMessageCreate(event: DiscordMessageCreateEvent): Promise<void> {
+  async handleMessageCreate(event: DiscordMessageCreateEvent, tries = 0): Promise<void> {
     if (!this.hasVideo(event)) return this.routeMessage(event);
-    this.videoLibrary.saveWaiting(event.messageId, event);
+    this.videoLibrary.saveWaiting(event.messageId, event, tries);
     try {
       await this.routeMessage(event);
     } catch (err) {
@@ -1915,9 +1918,16 @@ export class SingleFlightTaskQueue {
   }
 
   private resumeWaitingVideos(): void {
-    for (const event of this.videoLibrary.listWaiting<DiscordMessageCreateEvent>()) {
+    for (const { event, tries } of this.videoLibrary.listWaiting<DiscordMessageCreateEvent>()) {
+      // A video that takes the bot down must not do so for ever.
+      if (tries >= MAX_VIDEO_RESUMES) {
+        this.videoLibrary.dropWaiting(event.messageId);
+        this.onLog('error', 'video_resume_given_up', `Message ${event.messageId}: the bot restarted ${tries + 1} times while reading its video.`);
+        void this.notifier?.sendMessageToChannel?.(event.channelId, '⚠️ Bot bị khởi động lại nhiều lần khi đọc video này nên đã dừng. Bạn gửi lại để thử lần nữa.').catch(() => undefined);
+        continue;
+      }
       this.onLog('info', 'video_read_resumed', `Reading the video of message ${event.messageId} again after a restart.`);
-      this.handleMessageCreate(event).catch((err) => {
+      this.handleMessageCreate(event, tries + 1).catch((err) => {
         this.onLog('warn', 'video_resume_failed', redactSecrets(err instanceof Error ? err.message : String(err)));
       });
     }

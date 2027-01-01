@@ -345,9 +345,23 @@ test('the library reads every video once, under any form of its link, and keeps 
     assert.ok(reading.videoPath!.startsWith(library.dir));
   }
   assert.equal(reads, 3);
+
+  // On another disk the file is streamed: fs.copyFile calls fchown, which kills the sandboxed service.
+  const rename = fs.renameSync;
+  t.mock.method(fs, 'renameSync', (from: string, to: string) => {
+    if (from === upload) throw Object.assign(new Error('EXDEV'), { code: 'EXDEV' });
+    rename(from, to);
+  });
+  const copy = t.mock.method(fs, 'copyFileSync', () => { throw new Error('not allowed'); });
+  fs.writeFileSync(upload, 'other bytes');
+  const moved = await library.open({ kind: 'file', name: 'x.mp4', filePath: upload }, read());
+  assert.equal(fs.readFileSync(moved.videoPath!, 'utf8'), 'other bytes');
+  assert.equal(copy.mock.callCount(), 0);
+  assert.equal(fs.existsSync(upload), false);
+  assert.equal(reads, 4);
   fs.rmSync(a.sheets[0]!.filePath);
   await library.open({ kind: 'link', url: 'https://youtu.be/abc' }, read());
-  assert.equal(reads, 4);
+  assert.equal(reads, 5);
 });
 
 test('tools are found only when ffmpeg is installed; the rest is optional', (t) => {
@@ -486,4 +500,15 @@ test('messages with a video: one notice edited in place, later messages wait, fa
   await queue.waitForIdle();
   assert.match(prompts[4]!, /youtu\.be\/long/);
   assert.deepEqual(fs.readdirSync(path.join(videoLibraryDir, '.waiting')), []);
+
+  // A message that keeps taking the bot down is given up, and its channel is told.
+  await queue.stop();
+  const waiting = new VideoLibrary(videoLibraryDir);
+  waiting.saveWaiting('6', { messageId: '6', channelId: 'ch', content: 'https://youtu.be/bad', userId: 'u' }, 3);
+  queue = new SingleFlightTaskQueue(queueOptions);
+  queue.start();
+  await queue.waitForIdle();
+  assert.deepEqual(waiting.listWaiting(), []);
+  assert.equal(prompts.length, 5);
+  assert.ok(sent.some((m) => m.includes('khởi động lại nhiều lần')));
 });
