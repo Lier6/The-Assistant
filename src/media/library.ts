@@ -6,6 +6,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import type { VideoReading, VideoSource } from './video.ts';
 
 /** Raise when readings change in a way that makes the saved ones worth redoing. */
@@ -67,7 +68,7 @@ export class VideoLibrary {
       let input = source;
       if (source.kind === 'file') {
         const filePath = path.join(outDir, `media${path.extname(source.filePath)}`);
-        moveFile(source.filePath, filePath);
+        await moveFile(source.filePath, filePath);
         input = { ...source, filePath };
       }
       const reading = await read(input, outDir);
@@ -87,9 +88,10 @@ export class VideoLibrary {
 
   // --- messages waiting for a video ----------------------------------------------------------
 
-  saveWaiting(messageId: string, event: unknown): void {
+  /** `tries`: how often the bot has already restarted while reading this message. */
+  saveWaiting(messageId: string, event: unknown, tries = 0): void {
     const file = path.join(this.folder('.waiting'), `${safeName(messageId)}.json`);
-    fs.writeFileSync(file, JSON.stringify(event), { mode: 0o600 });
+    fs.writeFileSync(file, JSON.stringify({ tries, event }), { mode: 0o600 });
   }
 
   dropWaiting(messageId: string): void {
@@ -97,12 +99,14 @@ export class VideoLibrary {
   }
 
   /** Oldest first. Unreadable entries are dropped. */
-  listWaiting<T>(): T[] {
+  listWaiting<T>(): Array<{ event: T; tries: number }> {
     const dir = path.join(this.dir, '.waiting');
     if (!fs.existsSync(dir)) return [];
     return fs.readdirSync(dir).filter((name) => name.endsWith('.json')).sort().flatMap((name) => {
       try {
-        return [JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')) as T];
+        const { event, tries } = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')) as { event: T; tries: number };
+        if (!event) throw new Error('not a waiting message');
+        return [{ event, tries }];
       } catch {
         fs.rmSync(path.join(dir, name), { force: true });
         return [];
@@ -128,12 +132,14 @@ async function hashFile(filePath: string): Promise<string> {
 }
 
 /** The library is usually on another disk than the bot's state, where a rename is not possible. */
-function moveFile(from: string, to: string): void {
+async function moveFile(from: string, to: string): Promise<void> {
   try {
     fs.renameSync(from, to);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'EXDEV') throw err;
-    fs.copyFileSync(from, to);
+    // Not fs.copyFile: it calls fchown, and the service's system call filter kills the bot for that.
+    await pipeline(fs.createReadStream(from), fs.createWriteStream(`${to}.part`, { mode: 0o660 }));
+    fs.renameSync(`${to}.part`, to);
     fs.rmSync(from);
   }
 }
