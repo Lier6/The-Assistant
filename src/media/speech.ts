@@ -14,8 +14,11 @@ const SAMPLE_SECONDS = 20;
 const MIN_SPEECH_SECONDS = 1;
 const WAV_BYTES_PER_SECOND = 32_000;
 const THREADS = '--num-threads=2';
-/** Evens out the volume: without it, whole sentences of quiet speakers are taken for silence. */
-const LEVEL = 'dynaudnorm=f=250:g=11:m=20';
+/**
+ * Removes rumble and evens out the volume: without it, whole sentences that are quiet or spoken in
+ * a noisy place are taken for silence.
+ */
+const CLEAN_SOUND = 'highpass=f=120,dynaudnorm=f=250:g=11:m=20';
 
 /** Languages of Parakeet v3, as Whisper codes. */
 const PARAKEET = new Set('bg hr cs da nl en et fi fr de el hu it lv lt mt pl pt ro ru sk sl es sv uk'.split(' '));
@@ -135,7 +138,7 @@ export async function transcribe(input: {
       await must(input.ffmpeg, [
         '-nostdin', '-v', 'error', '-y', '-threads', '2', ...input.ffmpegGuard,
         '-ss', String(from), '-t', String(length), '-i', input.filePath,
-        '-map', '0:a:0', '-af', LEVEL, '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', wav,
+        '-map', '0:a:0', '-af', CLEAN_SOUND, '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', wav,
       ], 180_000);
       fs.rmSync(speech, { force: true });
       await must(tools.vad, [vadModel, wav, speech], 120_000, env);
