@@ -1041,6 +1041,8 @@ export interface ThreadTurnRecord {
   conversationId: string | null;
   lastError: string | null;
   reply: string | null;
+  /** The worker's handoff as stored, for the facts its reply may leave out. */
+  handoff?: Record<string, unknown> | null;
   /** Where the turn's diff is and what auto-review said about it, posted after the reply. */
   review?: string | null;
 }
@@ -1763,12 +1765,13 @@ export class AssistantStore {
       }>;
     return rows.map((row) => {
       let reply: string | null = null;
+      let handoff: Record<string, unknown> | null = null;
       try {
-        const payload = JSON.parse(row.payload_json ?? 'null') as { reply?: unknown; summary?: unknown } | null;
-        const raw = payload?.reply || payload?.summary;
+        handoff = JSON.parse(row.payload_json ?? 'null') as Record<string, unknown> | null;
+        const raw = handoff?.reply || handoff?.summary;
         if (typeof raw === 'string') reply = raw;
       } catch {
-        reply = null;
+        // An unreadable handoff leaves the turn without a reply.
       }
       return {
         prompt: row.prompt,
@@ -1776,6 +1779,7 @@ export class AssistantStore {
         conversationId: row.conversation_id,
         lastError: row.last_error,
         reply,
+        handoff,
         review: row.review,
       };
     });
