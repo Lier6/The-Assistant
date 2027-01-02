@@ -4684,17 +4684,23 @@ export class SingleFlightTaskQueue {
           ? projectPath
           : memoryPath;
         if (action === 'view') {
+          // A bare ``` inside a note would open a code block in Discord; only the display is changed.
+          const line = (e: string) => `- ${e.replace(/```/g, '`\u200b`\u200b`')}`;
+          const nearCapLine = (health: { nearCap: boolean; usedPercent: number }) => health.nearCap
+            ? `\n⚠️ Sắp đầy trần (${health.usedPercent}%). Nên chạy \`/memory action:compact\` hoặc \`/memory action:audit\` để dọn.`
+            : '';
           const snapshot = loadPersonalMemory(memoryPath);
           const own = projectPath ? loadPersonalMemory(projectPath) : null;
           if (project && own && own.entries.length > 0) {
-            const shared = snapshot?.entries.map((e) => `- ${e}`).join('\n') || '- (trống)';
+            const shared = snapshot?.entries.map(line).join('\n') || '- (trống)';
+            const sharedHealth = inspectPersonalMemoryHealth(memoryPath);
             return {
               split: true,
               content: redactSecrets([
                 `**Memory của ${project.name}** (${own.charCount}/${own.maxChars} chars • ${countHelpfulNotes(projectPath!)} mục đã giúp task)`,
-                ...own.entries.map((e) => `- ${e}`),
-                `**MEMORY.md dùng chung** (${snapshot?.charCount ?? 0}/${MAX_PERSONAL_MEMORY_CHARS} chars)`,
-                shared,
+                ...own.entries.map(line),
+                `**MEMORY.md dùng chung** (${snapshot?.charCount ?? 0}/${MAX_PERSONAL_MEMORY_CHARS} chars • ${sharedHealth.usedPercent}%)`,
+                `${shared}${nearCapLine(sharedHealth)}`,
               ].join('\n')),
               ephemeral: true,
             };
@@ -4706,14 +4712,11 @@ export class SingleFlightTaskQueue {
             };
           }
           const health = inspectPersonalMemoryHealth(memoryPath);
-          const body = snapshot.entries.map((e) => `- ${e}`).join('\n');
-          const warnLine = health.nearCap
-            ? `\n⚠️ Sắp đầy trần (${health.usedPercent}%). Nên chạy \`/memory action:compact\` hoặc \`/memory action:audit\` để dọn.`
-            : '';
+          const body = snapshot.entries.map(line).join('\n');
           return {
             split: true,
             content: redactSecrets(
-              `**Personal MEMORY.md** (${snapshot.charCount}/${snapshot.maxChars} chars • ${health.usedPercent}%)\n${body}${warnLine}`,
+              `**Personal MEMORY.md** (${snapshot.charCount}/${snapshot.maxChars} chars • ${health.usedPercent}%)\n${body}${nearCapLine(health)}`,
             ),
             ephemeral: true,
           };

@@ -128,5 +128,6 @@ test('workers are asked for the fields the next session reads', () => {
     const prompt = wrapWorkerPrompt({ runId: 'r', taskInstruction: 'x', conversational });
     assert.match(prompt, /"verifySummary"/);
     assert.match(prompt, /"nextStep"/);
+    assert.match(prompt, /<USER_HOME>.*\$HOME/);
   }
 });
