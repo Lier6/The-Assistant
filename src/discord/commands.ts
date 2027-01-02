@@ -340,6 +340,18 @@ export const SLASH_COMMAND_DEFINITIONS: readonly DiscordSlashCommandDefinition[]
     type: 1,
     options: [
       {
+        name: 'auto',
+        description: 'Automatic learning after a thread rests: on, off or status.',
+        description_localizations: { vi: 'Tự học sau khi thread nghỉ: bật, tắt hoặc xem trạng thái.' },
+        type: 3,
+        required: false,
+        choices: [
+          { name: 'on — Learn automatically', name_localizations: { vi: 'on — Bật tự học' }, value: 'on' },
+          { name: 'off — Only on /learn', name_localizations: { vi: 'off — Chỉ học khi gõ /learn' }, value: 'off' },
+          { name: 'status — Setting and runs today', name_localizations: { vi: 'status — Trạng thái và số lượt trong ngày' }, value: 'status' },
+        ],
+      },
+      {
         name: 'focus',
         description: 'Optional topic or correction to focus on.',
         description_localizations: { vi: 'Chủ đề hoặc điểm vừa sửa muốn ưu tiên rút trích.' },

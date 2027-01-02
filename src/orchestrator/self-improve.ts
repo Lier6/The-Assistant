@@ -137,53 +137,88 @@ function mostFrequent(found: Map<string, Problem>): Problem[] {
   return [...found.values()].sort((a, b) => b.count - a.count || b.lastAt.localeCompare(a.lastAt));
 }
 
+export interface OwnerEvent {
+  kind: 'compacted' | 'stopped' | 'review_failed' | 'tests_failed' | 'undid' | 'checks_held';
+  signature: string;
+  at: string;
+  /** Null when it cannot be traced to a thread. */
+  threadId: string | null;
+  /** Source of the task it happened on. */
+  source?: string;
+  example?: string;
+}
+
 /**
  * What the owner had to do or put up with although nothing was logged as an error: stopping a task,
  * compacting a thread, undoing an edit, failed tests, reviews and checks before a merge. Picking the
  * model is left out: alternating models to check each other's work is a way of working, not a problem.
  */
-export function listOwnerSignals(store: AssistantStore, sinceMs: number): Problem[] {
+export function listOwnerEvents(store: AssistantStore, sinceMs: number): OwnerEvent[] {
   const since = new Date(sinceMs).toISOString();
   const tasks = store.listTasksSince(since);
   const byRun = new Map(tasks.flatMap((task) => (task.runId ? [[task.runId, task] as const] : [])));
-  const found = new Map<string, Problem>();
-  const add = (signature: string, at: string, example?: string): void => {
-    const item = found.get(signature) ?? { signature, count: 0, lastAt: at, examples: [] };
-    item.count += 1;
-    if (at > item.lastAt) item.lastAt = at;
-    if (example && item.examples!.length < MAX_EXAMPLES) {
-      item.examples!.push(redactSecrets(example).replace(/\s+/g, ' ').trim().slice(0, MAX_EXAMPLE_CHARS));
-    }
-    found.set(signature, item);
+  const events: OwnerEvent[] = [];
+  const add = (
+    kind: OwnerEvent['kind'],
+    signature: string,
+    at: string,
+    task: { threadId: string | null; source: string } | null | undefined,
+    example?: string,
+  ): void => {
+    events.push({
+      kind, signature, at, threadId: task?.threadId ?? null,
+      ...(task ? { source: task.source } : {}),
+      ...(example ? { example: redactSecrets(example).replace(/\s+/g, ' ').trim().slice(0, MAX_EXAMPLE_CHARS) } : {}),
+    });
   };
+  // A log may be newer than the window while its task is older.
+  const taskOfRun = (runId: string) => byRun.get(runId) ?? (runId ? store.getTaskByRunId(runId) : null);
 
   for (const task of tasks) {
     if (task.source === 'discord:compact') {
-      add('owner_compacted: bạn tự nén thread (/compact)', task.createdAt);
+      add('compacted', 'owner_compacted: bạn tự nén thread (/compact)', task.createdAt, task);
     } else if (task.status === 'cancelled' && task.startedAt && task.lastError?.startsWith('Stopped by Discord user')) {
       const at = task.finishedAt ?? task.updatedAt;
       const minutes = Math.max(0, Math.round((Date.parse(at) - Date.parse(task.startedAt)) / 60_000));
-      add('owner_stopped: bạn bấm Stop khi task đang chạy', at, `after ${minutes} min: ${task.prompt}`);
+      add('stopped', 'owner_stopped: bạn bấm Stop khi task đang chạy', at, task, `after ${minutes} min: ${task.prompt}`);
     }
   }
   for (const log of store.listLogsByType(['auto_review_done', 'verify_failed_no_hitl'], since)) {
     if (log.eventType === 'auto_review_done') {
       if (!log.message.includes('verdict=FAIL')) continue;
-      const review = byRun.get(/\brun=(\S+)/.exec(log.message)?.[1] ?? '')?.review;
-      const finding = review?.split('\n').find((line) => line.includes('[Chặn]'));
-      add('review_failed: auto-review không đạt', log.createdAt, finding);
+      const runId = /\brun=(\S+)/.exec(log.message)?.[1] ?? '';
+      const finding = byRun.get(runId)?.review?.split('\n').find((line) => line.includes('[Chặn]'));
+      add('review_failed', 'review_failed: auto-review không đạt', log.createdAt, taskOfRun(runId), finding);
     } else {
-      add('tests_failed: task xong nhưng test hỏng', log.createdAt, byRun.get(log.runId ?? '')?.prompt);
+      const task = taskOfRun(log.runId ?? '');
+      add('tests_failed', 'tests_failed: task xong nhưng test hỏng', log.createdAt, task, byRun.get(log.runId ?? '')?.prompt);
     }
   }
   for (const log of store.listLogsByType(['checkpoint_undo'], since)) {
     const id = /\bcp_[0-9a-f]+/.exec(log.message)?.[0];
     const raw = id && store.getDaemonState(`checkpoint:${id}`);
     const taskId = raw ? (JSON.parse(raw) as { taskId?: string }).taskId : undefined;
-    add('owner_undid: bạn bấm Hoàn tác phần bot vừa sửa', log.createdAt, taskId && store.getTask(taskId)?.prompt);
+    const task = taskId ? store.getTask(taskId) : null;
+    add('undid', 'owner_undid: bạn bấm Hoàn tác phần bot vừa sửa', log.createdAt, task, task?.prompt);
   }
   for (const log of store.listLogsByType(['review_merge_held', 'review_pr_held'], since)) {
-    add('checks_failed: bị dừng ở bước kiểm tra trước khi merge/PR', log.createdAt);
+    const id = /worktree (\S+) stopped/.exec(log.message)?.[1];
+    const wt = id ? store.getWorktree(id) : null;
+    add('checks_held', 'checks_failed: bị dừng ở bước kiểm tra trước khi merge/PR', log.createdAt,
+      wt ? { threadId: wt.threadId, source: 'review' } : null);
+  }
+  return events;
+}
+
+/** The owner's events grouped by kind, most frequent first. */
+export function listOwnerSignals(store: AssistantStore, sinceMs: number): Problem[] {
+  const found = new Map<string, Problem>();
+  for (const { signature, at, example } of listOwnerEvents(store, sinceMs)) {
+    const item = found.get(signature) ?? { signature, count: 0, lastAt: at, examples: [] };
+    item.count += 1;
+    if (at > item.lastAt) item.lastAt = at;
+    if (example && item.examples!.length < MAX_EXAMPLES) item.examples!.push(example);
+    found.set(signature, item);
   }
   return mostFrequent(found);
 }

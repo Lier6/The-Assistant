@@ -31,6 +31,7 @@ export {
   countHelpfulNotes,
   countNewNotes,
   recordNoteUse,
+  removeProjectNotes,
   selectProjectNotes,
   undoTidy,
   type TidyResult,

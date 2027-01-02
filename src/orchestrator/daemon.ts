@@ -54,6 +54,7 @@ import { ReviewServer } from '../review/review-server.ts';
 import { PreExecGate, setActivePreExecGate } from '../policy/preexec-gate.ts';
 import { GenericCliAdapter } from '../adapters/generic-cli-adapter.ts';
 import { WorktreeManager } from './worktree-manager.ts';
+import { AUTO_LEARN_CHECK_MS } from './auto-learn.ts';
 
 const WORKTREE_SWEEP_INTERVAL_MS = 3_600_000;
 
@@ -516,6 +517,7 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
   let maintenanceTimer: ReturnType<typeof setInterval> | null = null;
   let worktreeTimer: ReturnType<typeof setInterval> | null = null;
   let selfImproveTimer: ReturnType<typeof setInterval> | null = null;
+  let autoLearnTimer: ReturnType<typeof setInterval> | null = null;
   let worktreeSweep: Promise<void> | null = null;
 
   return {
@@ -570,6 +572,14 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
         taskQueue.runDueSelfImprove().catch((err) => emitLog('warn', 'self_improve_check_failed', redactSecrets(String(err))));
       }, 3_600_000);
       selfImproveTimer.unref();
+      autoLearnTimer = setInterval(() => {
+        try {
+          taskQueue.runDueAutoLearn();
+        } catch (err) {
+          emitLog('warn', 'auto_learn_check_failed', redactSecrets(String(err)));
+        }
+      }, AUTO_LEARN_CHECK_MS);
+      autoLearnTimer.unref();
       if (worktreeManager?.hasWorktreeRoot) {
         worktreeTimer = setInterval(() => {
           worktreeSweep ??= worktreeManager.sweepWorktrees()
@@ -611,6 +621,7 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
           if (maintenanceTimer) clearInterval(maintenanceTimer);
           if (worktreeTimer) clearInterval(worktreeTimer);
           if (selfImproveTimer) clearInterval(selfImproveTimer);
+          if (autoLearnTimer) clearInterval(autoLearnTimer);
           await worktreeSweep; // it still writes to the store
           await reviewServer?.stop();
           await preExecGate?.stop();

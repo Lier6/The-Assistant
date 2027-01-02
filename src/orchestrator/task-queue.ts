@@ -115,6 +115,7 @@ import {
   countHelpfulNotes,
   countNewNotes,
   recordNoteUse,
+  removeProjectNotes,
   selectProjectNotes,
   undoTidy,
   removeUserProfileEntry,
@@ -143,7 +144,6 @@ import {
   type AssistantStore,
   type BusyInputMode,
   type LearnBundleLessonItem,
-  type LearnBundleRecord,
   type PinnedModelPolicy,
   type ProjectDefaultMode,
   type ProjectDefaultTier,
@@ -226,6 +226,21 @@ import {
   saveSelfImproveState,
   type Problem,
 } from './self-improve.ts';
+import {
+  AUTO_LEARN_DAILY_LIMIT,
+  AUTO_LEARN_REQUESTER,
+  LEARN_SOURCE,
+  buildLearnPrompt,
+  countAutoLearns,
+  getAutoLearnRecord,
+  isAutoLearnEnabled,
+  learnSince,
+  listDueThreads,
+  saveAutoLearnRecord,
+  setAutoLearnEnabled,
+  threadSignals,
+  type AutoLearnRecord,
+} from './auto-learn.ts';
 import { findProjectByWorkdir, projectMemoryScope, resolveCandidateOrigin, resolveTaskProject } from './project-origin.ts';
 
 function applyWorkflowPrompt(rawPrompt: string, workflow?: NaturalWorkflow): string {
@@ -825,6 +840,7 @@ export class SingleFlightTaskQueue {
     if (!this.started) return;
     // Armed before the scan below, so a reset that lands between the two is not missed.
     this.scheduleQuotaWake();
+    this.yieldAutoLearn();
     if (this.draining) {
       if (this.wakeDispatcher) this.wakeDispatcher();
       else this.kickPending = true;
@@ -1047,6 +1063,7 @@ export class SingleFlightTaskQueue {
     error: string,
     followup: PendingFollowupTarget | undefined,
   ): Promise<boolean> {
+    if (this.isAutoLearn(task)) return false; // Picked again by itself later.
     const nowMs = this.nowFn();
     const resumeAtMs = planQuotaResume({
       maxWaitMs: this.quotaResumeMaxWaitMs,
@@ -2614,6 +2631,214 @@ export class SingleFlightTaskQueue {
     return true;
   }
 
+  /** Queues /learn for one rested thread where the owner had to step in, when the bot has nothing else to do. */
+  runDueAutoLearn(): boolean {
+    const now = this.nowFn();
+    if (!isAutoLearnEnabled(this.store) || this.activeTasks.size > 0 || this.store.getDaemonPaused()) return false;
+    if (this.store.listPendingHitl().length > 0 || this.hasOwnerTaskWaiting()) return false;
+    if (countAutoLearns(this.store, now) >= AUTO_LEARN_DAILY_LIMIT) return false;
+    for (const thread of listDueThreads(this.store, now)) {
+      const project = this.store.getProject(thread.projectId);
+      if (!project) continue;
+      try {
+        this.enqueueFromCommand({
+          prompt: buildLearnPrompt('', true),
+          workdir: project.workdir,
+          mode: 'plan',
+          isolation: 'none',
+          requestedTier: 'low',
+          splitStrategy: 'single',
+          source: LEARN_SOURCE,
+          requestedBy: AUTO_LEARN_REQUESTER,
+          channelId: thread.threadId,
+          threadId: thread.threadId,
+        });
+        return true;
+      } catch (err) {
+        const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+        this.onLog('warn', 'auto_learn_skipped', `Auto /learn of thread ${thread.threadId} not queued: ${safeMsg}`);
+      }
+    }
+    return false;
+  }
+
+  private isAutoLearn(task: Pick<TaskQueueRecord, 'source' | 'requestedBy'>): boolean {
+    return task.source === LEARN_SOURCE && task.requestedBy === AUTO_LEARN_REQUESTER;
+  }
+
+  private hasOwnerTaskWaiting(): boolean {
+    return this.store.listQueuedTasks(200)
+      .some((task) => !this.isAutoLearn(task) && !(task.resumeAfterMs && task.resumeAfterMs > this.nowFn()));
+  }
+
+  /** Auto /learn never goes before the owner's work: it gives up its place, queued or running. */
+  private yieldAutoLearn(): void {
+    if (!this.hasOwnerTaskWaiting()) return;
+    for (const task of this.store.listQueuedTasks(200)) {
+      if (this.isAutoLearn(task)) {
+        this.store.updateTaskStatus(task.id, 'cancelled', { lastError: 'Made way for a task of the owner.' });
+      }
+    }
+    for (const active of this.activeTasks.values()) {
+      const task = this.store.getTask(active.taskId);
+      if (!task || !this.isAutoLearn(task) || active.controller.signal.aborted) continue;
+      this.abortReasons.set(task.id, 'Made way for a task of the owner.');
+      active.controller.abort();
+    }
+  }
+
+  /** Saves what needs no approval, puts the rest on a review card, and says nothing when there is neither. */
+  private async finishAutoLearn(
+    task: TaskQueueRecord,
+    project: ProjectRecord,
+    found: { memoryItems: string[]; userItems: string[]; lessonItems: LearnBundleLessonItem[] },
+  ): Promise<void> {
+    const record: AutoLearnRecord = {
+      id: `auto_${crypto.randomBytes(6).toString('hex')}`,
+      projectId: project.id,
+      notes: [],
+      lessons: [],
+      undone: false,
+    };
+    const warn = (what: string, err: unknown): void => {
+      const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+      this.onLog('warn', 'auto_learn_save_failed', `${what} from task ${task.id} not saved: ${safeMsg}`);
+    };
+    const pendingNotes: string[] = [];
+    let addedNotes = 0;
+    for (const item of found.memoryItems) {
+      const { text, global } = splitGlobalNote(item);
+      if (global) {
+        pendingNotes.push(item);
+        continue;
+      }
+      try {
+        const saved = addProjectMemoryEntry(text, this.projectMemoryPath(project));
+        if (!saved.added) continue;
+        record.notes.push(saved.entry);
+        addedNotes += 1;
+      } catch (err) {
+        warn('A note', err);
+      }
+    }
+    const pendingLessons: LearnBundleLessonItem[] = [];
+    let savedLessons = 0;
+    for (const lesson of found.lessonItems) {
+      if (!lesson.verified || !this.coreAdapter) {
+        const { scope: _scope, ...local } = lesson;
+        pendingLessons.push(local);
+        continue;
+      }
+      const shared = lesson.scope === 'global';
+      try {
+        const saved = await this.coreAdapter.recordLearning({
+          title: lesson.title,
+          content: lesson.content,
+          tags: lesson.tags,
+          verified: true,
+          scope: shared ? 'global' : projectMemoryScope(project),
+        });
+        if (saved.saved === false || saved.status === 'duplicate' || saved.status === 'skipped') continue;
+        savedLessons += 1;
+        const id = saved.entry?.id;
+        if (!id) continue;
+        if (!shared) this.store.setLessonProject(id, project.id);
+        // A lesson merged into an older one is not ours to remove.
+        if (saved.status === 'created') record.lessons.push({ id, title: lesson.title });
+      } catch (err) {
+        warn('A lesson', err);
+      }
+    }
+
+    const channelId = task.threadId!;
+    if (record.notes.length + savedLessons > 0) {
+      saveAutoLearnRecord(this.store, record);
+      const undoable = record.notes.length + record.lessons.length > 0;
+      const merged = savedLessons - record.lessons.length;
+      await this.notifier?.sendMessageToChannel?.(channelId, {
+        content: `🎓 Tự học từ thread này: đã lưu ${record.notes.length} ghi chú, ${savedLessons} bài học${merged > 0 ? ` (${merged} gộp vào bài cũ, không hoàn tác được)` : ''}.`,
+        components: undoable
+          ? [{ type: 1, components: [{ type: 2, style: 2, label: '↩️ Hoàn tác', custom_id: buildPanelCustomId('learn', 'undo', record.id) }] }]
+          : [],
+      }).catch(() => {});
+      if (addedNotes > 0) this.noteAdded(project, addedNotes);
+      if (savedLessons > 0) {
+        this.skillProposals.scheduleAutoSkillProposeIfEligible({ verifiedSavedCount: savedLessons, fallbackChannelId: channelId });
+      }
+    }
+    if (pendingNotes.length + found.userItems.length + pendingLessons.length > 0) {
+      await this.postLearnBundle(task, project, channelId, {
+        memoryItems: pendingNotes,
+        userItems: found.userItems,
+        lessonItems: pendingLessons,
+      });
+    }
+  }
+
+  private async postLearnBundle(
+    task: TaskQueueRecord,
+    project: ProjectRecord | null,
+    channelId: string,
+    items: { memoryItems: string[]; userItems: string[]; lessonItems: LearnBundleLessonItem[] },
+  ): Promise<void> {
+    const bundleId = `learn_${crypto.randomBytes(6).toString('hex')}`;
+    const tsIso = new Date(this.nowFn()).toISOString();
+    this.store.saveLearnBundle({
+      id: bundleId,
+      projectId: project?.id ?? null,
+      threadId: task.threadId ?? null,
+      channelId,
+      status: 'pending',
+      ...items,
+      sourceTaskId: task.id,
+      createdAt: tsIso,
+      updatedAt: tsIso,
+    });
+    const card = buildLearnReviewCardPayload({ bundleId, projectName: project?.name ?? null, ...items, status: 'pending' });
+    await this.notifier?.sendMessageToChannel?.(channelId, card).catch(() => {});
+  }
+
+  /** Removes what one automatic /learn saved; whatever changed since is kept and named. */
+  private async undoAutoLearn(id: string): Promise<PanelActionOutcome> {
+    const record = getAutoLearnRecord(this.store, id);
+    if (!record) return { accepted: false, message: `Không tìm thấy lần học \`${id}\`.` };
+    if (record.undone) return { accepted: false, message: 'Lần học này đã được hoàn tác.' };
+    // Marked first, so a second click does nothing meanwhile.
+    saveAutoLearnRecord(this.store, { ...record, undone: true });
+    const removed = removeProjectNotes(this.projectMemoryPath({ id: record.projectId }), record.notes);
+    let lessons = 0;
+    const failed: AutoLearnRecord['lessons'] = [];
+    for (const lesson of record.lessons) {
+      try {
+        if (!this.coreAdapter) throw new Error('Core adapter is off.');
+        await this.coreAdapter.archiveLearning(lesson.id);
+        lessons += 1;
+      } catch (err) {
+        failed.push(lesson);
+        const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
+        this.onLog('warn', 'auto_learn_undo_failed', `Lesson ${lesson.id} not archived: ${safeMsg}`);
+      }
+    }
+    // Only what failed can be tried again.
+    if (failed.length > 0) saveAutoLearnRecord(this.store, { ...record, notes: [], lessons: failed, undone: false });
+    const kept = record.notes.length - removed.length;
+    this.onLog('info', 'auto_learn_undone', `Undid ${id}: ${removed.length} note(s), ${lessons} lesson(s).`);
+    const content = [
+      `↩️ Đã hoàn tác: gỡ ${removed.length} ghi chú, ${lessons} bài học.`,
+      ...(kept > 0 ? [`Giữ lại ${kept} ghi chú đã bị sửa hoặc gộp từ lúc lưu.`] : []),
+      ...(failed.length > 0 ? [`${failed.length} bài học chưa gỡ được, bấm lại để thử.`] : []),
+    ].join(' ');
+    return {
+      accepted: true,
+      updatedCard: {
+        content,
+        components: failed.length > 0
+          ? [{ type: 1, components: [{ type: 2, style: 2, label: '↩️ Hoàn tác', custom_id: buildPanelCustomId('learn', 'undo', id) }] }]
+          : [],
+      },
+    };
+  }
+
   /** Tests a finished self-improvement and tells the owner whether it may go live. */
   private async finishSelfImprove(
     task: TaskQueueRecord,
@@ -3255,6 +3480,17 @@ export class SingleFlightTaskQueue {
     }
 
     if (cmd === 'learn') {
+      const auto = (event.options.auto ?? '').trim().toLowerCase();
+      if (auto) {
+        if (auto !== 'on' && auto !== 'off' && auto !== 'status') {
+          return { content: `Invalid /learn auto "${auto}". Allowed: on, off, status.`, ephemeral: true };
+        }
+        if (auto !== 'status') setAutoLearnEnabled(this.store, auto === 'on');
+        return {
+          content: `🎓 Tự học đang **${isAutoLearnEnabled(this.store) ? 'bật' : 'tắt'}**. Đã chạy ${countAutoLearns(this.store, this.nowFn())}/${AUTO_LEARN_DAILY_LIMIT} lượt trong 24 giờ qua.`,
+          ephemeral: true,
+        };
+      }
       const { project: proj, thread: thr } = await this.resolveProjectForChannelAsync(event.channelId);
       if (!proj) {
         return {
@@ -3262,16 +3498,7 @@ export class SingleFlightTaskQueue {
           ephemeral: true,
         };
       }
-      const focus = (event.options.focus ?? '').trim();
-      const learnPrompt = [
-        'Rà soát lại các lượt hội thoại gần đây trong `thread_history` của phiên này để rút trích các quy ước, sửa lỗi hoặc bài học tái sử dụng được:',
-        '- Đặt quyết định kèm lý do, quy tắc, lệnh đã chạy được và cách đã thử nhưng hỏng của project (<= 280 chars, tối đa 3 mục, đọc riêng vẫn hiểu) vào `memoryProposals`; quy tắc phải luôn tuân theo thì bắt đầu bằng `[rule] `, mục chủ máy nói áp dụng cho mọi project thì bắt đầu bằng `[global] `.',
-        '- Đặt các thói quen lâu dài của chủ máy (nếu có rõ ràng) vào `habitProposals`.',
-        '- Đặt các bài học kỹ thuật / engineering patterns đã kiểm chứng (tối đa 2 mục gồm `title`, `content`, `tags`, `verified`) vào `lessonProposals`. Bài học về ngôn ngữ, thư viện, framework hay công cụ mà project khác cũng dùng được thì thêm `"scope": "global"` và viết không kèm tên file, tên hàm của project này.',
-        '- Điều chỉ đúng với project này (nghiệp vụ, file, quy ước riêng) thì ghi vào `memoryProposals`, không đưa vào `lessonProposals`. Mỗi ý chỉ nằm ở một chỗ; không có bài học code nào thì để `lessonProposals` rỗng.',
-        ...(focus ? [`Tập trung rút trích về: ${focus}`] : []),
-        'Không sửa file, không tự ghi nhớ — hệ thống sẽ gửi thẻ duyệt lên Discord. Nếu không có gì mới đáng lưu, trả mảng rỗng và giải thích ngắn trong `reply`.',
-      ].join('\n');
+      const learnPrompt = buildLearnPrompt((event.options.focus ?? '').trim());
       const task = this.enqueueFromCommand({
         prompt: learnPrompt,
         workdir: proj.workdir,
@@ -5673,9 +5900,10 @@ export class SingleFlightTaskQueue {
       const projectRecord = matchedByChannel ?? findProjectByWorkdir(this.store, task.workdir);
       const effectiveTier: ProjectDefaultTier = task.requestedTier ?? projectRecord?.defaultTier ?? 'medium';
       const effectiveHarness: ProjectHarness = task.harness ?? projectRecord?.defaultHarness ?? 'auto';
+      // Auto /learn stays on the light tier whatever model the project prefers.
       const effectivePreferredModel = task.preferredModel
         ? task.preferredModel
-        : task.harness
+        : task.harness || this.isAutoLearn(task)
           ? undefined
           : (projectRecord?.preferredModel ?? undefined);
       const effectiveSplitStrategy: ProjectSplitStrategy = task.splitStrategy ?? projectRecord?.splitStrategy ?? 'auto';
@@ -5788,7 +6016,7 @@ export class SingleFlightTaskQueue {
 
       const targetChannelId = task.threadId ?? task.channelId;
       let canPostDirectProgressCard = Boolean(
-        targetChannelId && this.notifier?.sendMessageToChannel && task.source !== TIDY_SOURCE,
+        targetChannelId && this.notifier?.sendMessageToChannel && task.source !== TIDY_SOURCE && !this.isAutoLearn(task),
       );
       if (canPostDirectProgressCard && !task.threadId && targetChannelId && this.notifier?.getChannelInfo) {
         try {
@@ -6048,6 +6276,13 @@ export class SingleFlightTaskQueue {
         const selfEvidence = task.source === SELF_IMPROVE_SOURCE
           ? await collectSelfEvidence(this.store, task.workdir, this.nowFn())
           : undefined;
+        // Read before this run is recorded as the latest /learn of the thread.
+        const autoLearn = this.isAutoLearn(task) && task.threadId
+          ? {
+              since: learnSince(this.store, task.threadId, this.nowFn()),
+              signals: threadSignals(this.store, task.threadId, this.nowFn()),
+            }
+          : undefined;
         const usageRunStartedAtMs = this.nowFn();
         const usageSteps: StepUsageInfo[] = [];
         let result: Awaited<ReturnType<TaskExecutionEngine['executeTask']>> | undefined;
@@ -6088,6 +6323,19 @@ export class SingleFlightTaskQueue {
           ...(task.source === TIDY_SOURCE ? {} : { contextFor }),
           ...(threadSessions ? { threadSessions } : {}),
           ...(selfEvidence ? { untrustedInputs: selfEvidence.inputs } : {}),
+          ...(autoLearn
+            ? {
+                unattended: true,
+                historySince: autoLearn.since,
+                untrustedInputs: [{
+                  label: 'owner_signals',
+                  source: `owner actions in this thread since ${autoLearn.since}`,
+                  content: autoLearn.signals
+                    .map((e) => `- ${e.at} ${e.signature}${e.example ? ` — ${e.example}` : ''}`)
+                    .join('\n') || 'none',
+                }],
+              }
+            : {}),
           ...(task.source === 'discord:learn' ? { deferLessonPersistence: true } : {}),
           conversational: isThreadChat,
           allowPlainTextChatFallback: isThreadChat,
@@ -6347,6 +6595,12 @@ export class SingleFlightTaskQueue {
               verified: Boolean(l.verified),
               ...(l.scope?.trim().toLowerCase() === 'global' ? { scope: 'global' } : {}),
             }));
+            if (this.isAutoLearn(task)) {
+              if (projectRecord && task.threadId) {
+                await this.finishAutoLearn(task, projectRecord, { memoryItems, userItems, lessonItems });
+              }
+              return;
+            }
             await this.finalizeProgressCard(active, 'completed', '🎓 Đã rút trích đề xuất học từ phiên.', undefined, worktreeCard);
             const totalItems = memoryItems.length + userItems.length + lessonItems.length;
             if (targetChannelId && this.notifier?.sendMessageToChannel) {
@@ -6358,31 +6612,7 @@ export class SingleFlightTaskQueue {
                   truncate(`🎓 \`/learn\`: ${redactSecrets(note)}`, 1800),
                 ).catch(() => {});
               } else {
-                const bundleId = `learn_${crypto.randomBytes(6).toString('hex')}`;
-                const tsIso = new Date(this.nowFn()).toISOString();
-                const bundle: LearnBundleRecord = {
-                  id: bundleId,
-                  projectId: projectRecord?.id ?? null,
-                  threadId: task.threadId ?? null,
-                  channelId: targetChannelId,
-                  status: 'pending',
-                  memoryItems,
-                  userItems,
-                  lessonItems,
-                  sourceTaskId: task.id,
-                  createdAt: tsIso,
-                  updatedAt: tsIso,
-                };
-                this.store.saveLearnBundle(bundle);
-                const card = buildLearnReviewCardPayload({
-                  bundleId,
-                  projectName: projectRecord?.name ?? null,
-                  memoryItems,
-                  userItems,
-                  lessonItems,
-                  status: 'pending',
-                });
-                await this.notifier.sendMessageToChannel(targetChannelId, card).catch(() => {});
+                await this.postLearnBundle(task, projectRecord ?? null, targetChannelId, { memoryItems, userItems, lessonItems });
               }
             }
             if (followup && this.notifier?.sendFollowupMessage) {
@@ -7814,6 +8044,7 @@ export class SingleFlightTaskQueue {
       if (!bundleId) {
         return { accepted: false, message: 'Thiếu mã đề xuất /learn.' };
       }
+      if (event.action === 'undo') return this.undoAutoLearn(bundleId);
       const bundle = this.store.getLearnBundle(bundleId);
       if (!bundle) {
         return { accepted: false, message: `Không tìm thấy đề xuất \`${bundleId}\`.` };

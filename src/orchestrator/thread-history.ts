@@ -78,13 +78,15 @@ export function buildThreadHistory(
   threadId: string,
   excludeTaskId: string | undefined,
   resumeSessionId: string | undefined,
+  /** For /learn: only turns after `sinceIso`, each named with the worker that answered it. */
+  learn?: { sinceIso: string },
 ): UntrustedTaskInput | undefined {
   const thread = typeof store.getThread === 'function' ? store.getThread(threadId) : null;
   const blocks: string[] = [];
   let total = 0;
 
   // Include compact checkpoint only when starting/switching to a fresh CLI session.
-  const checkpoint = !resumeSessionId && thread?.compactSummary?.trim()
+  const checkpoint = !learn && !resumeSessionId && thread?.compactSummary?.trim()
     ? `[Compacted Context Checkpoint]\n${clip(thread.compactSummary, 3000)}`
     : undefined;
   const checkpointBudget = checkpoint ? checkpoint.length + 2 : 0;
@@ -102,7 +104,8 @@ export function buildThreadHistory(
     threadId,
     excludeTaskId,
     MAX_TURNS,
-    thread?.compactedAt ?? undefined,
+    // /learn reads the turns themselves, also those a later /compact summed up for the chat.
+    learn?.sinceIso ?? thread?.compactedAt ?? undefined,
   )) {
     if (resumeSessionId && turn.status !== 'failed' && turn.conversationId === resumeSessionId) {
       // The session wrote this turn, but the review came after it.
@@ -114,7 +117,7 @@ export function buildThreadHistory(
       // A rejected HITL turn is stored as failed but its reply is still worth keeping.
       ? `(turn failed: ${turn.lastError ?? 'unknown error'})${turn.reply ? `\n${turn.reply}` : ''}`
       : (turn.reply ?? '(no reply recorded)');
-    const base = `User: ${clip(turn.prompt, MAX_USER_CHARS)}\nAssistant: ${clipReply(answer)}${resultLine(turn.handoff)}`;
+    const base = `User: ${clip(turn.prompt, MAX_USER_CHARS)}\nAssistant${learn && turn.worker ? ` (${turn.worker})` : ''}: ${clipReply(answer)}${resultLine(turn.handoff)}`;
     const review = reviewOf(turn.review, base.length);
     const block = review ? `${base}\n${review}` : base;
     if (checkpointBudget + total + block.length > MAX_TOTAL_CHARS) break;

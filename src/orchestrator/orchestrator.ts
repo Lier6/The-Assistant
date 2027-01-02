@@ -139,6 +139,8 @@ export class TheAssistantOrchestrator {
     signal?: AbortSignal;
     notifyChannelId?: string;
     deferLessonPersistence?: boolean;
+    /** Nobody asked for this run, so it fails where another would wait for approval. */
+    unattended?: boolean;
     getWorktreeCardInfo?: () => Promise<{
       branch: string;
       aheadCommits: number;
@@ -226,19 +228,18 @@ export class TheAssistantOrchestrator {
       const errMsg = redactSecrets(err instanceof Error ? err.message : String(err));
       const consecutiveErrors = this.store.incrementConsecutiveErrors(run.id, errMsg);
       const policy = this.policyGate.evaluate({ handoff: null, consecutiveErrors });
+      const askOwner = consecutiveErrors >= this.policyGate.maxConsecutiveErrors && !input.unattended;
 
       const handoffRecord = this.store.recordHandoff({
         runId: run.id,
         summary: `Worker execution error: ${errMsg}`,
         riskLevel: policy.riskLevel,
-        decision: consecutiveErrors >= this.policyGate.maxConsecutiveErrors
-          ? 'hitl_required'
-          : 'step_failed',
+        decision: askOwner ? 'hitl_required' : 'step_failed',
         reasons: policy.reasons,
         payload: { error: errMsg, worker: input.worker.name },
       });
 
-      if (consecutiveErrors >= this.policyGate.maxConsecutiveErrors) {
+      if (askOwner) {
         const hitlItem = this.store.enqueueHitl({
           runId: run.id,
           handoffId: handoffRecord.id,
@@ -394,10 +395,16 @@ export class TheAssistantOrchestrator {
       runId: run.id,
       summary: handoff.summary,
       riskLevel: 'HIGH',
-      decision: 'hitl_required',
+      decision: input.unattended ? 'step_failed' : 'hitl_required',
       reasons: policy.reasons,
       payload: handoff,
     });
+    if (input.unattended) {
+      const error = `Needs approval, but nobody asked for this run: ${policy.reasons.join('; ')}`;
+      this.store.updateRunStatus(run.id, 'failed', error);
+      this.logEvent(run.id, 'info', 'unattended_step_dropped', error);
+      return { outcome: 'step_failed', handoffId: handoffRecord.id, consecutiveErrors, canRetry: true, error };
+    }
     const hitlItem = this.store.enqueueHitl({
       runId: run.id,
       handoffId: handoffRecord.id,

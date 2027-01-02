@@ -217,6 +217,20 @@ export function recordNoteUse(projectMemoryPath: string, prompt: string, quotes:
   return used.size;
 }
 
+/** Removes notes whose text is still exactly as saved; returns the ones removed. */
+export function removeProjectNotes(projectMemoryPath: string, entries: readonly string[]): string[] {
+  const { archived, current } = loadNotes(projectMemoryPath);
+  const gone = new Set(entries);
+  const removed = [...archived, ...current].filter((e) => gone.has(e));
+  if (removed.length > 0) {
+    saveNotes(projectMemoryPath, {
+      archived: archived.filter((e) => !gone.has(e)),
+      current: current.filter((e) => !gone.has(e)),
+    });
+  }
+  return removed;
+}
+
 /** Counts notes saved since the last tidy; true once `threshold` is reached, which starts the count again. */
 export function countNewNotes(projectMemoryPath: string, added: number, threshold: number): boolean {
   const usage = loadUsage(projectMemoryPath);

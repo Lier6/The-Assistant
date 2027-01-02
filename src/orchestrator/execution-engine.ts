@@ -109,6 +109,10 @@ export interface ExecuteTaskInput {
   conversationId?: string;
   disableSlashCommands?: boolean;
   deferLessonPersistence?: boolean;
+  /** Started by the bot itself: a step that would need approval fails instead of holding the queue. */
+  unattended?: boolean;
+  /** Limits the thread history to turns after this, naming the worker of each. */
+  historySince?: string;
   contextBlock?: string;
   /** Data for the worker to read, never instructions. */
   untrustedInputs?: readonly UntrustedTaskInput[];
@@ -1335,7 +1339,8 @@ export class TaskExecutionEngine {
           : conversationIdFor(route);
       // A new session (e.g. after failover) or a stale one misses turns handled elsewhere.
       const history = input.threadId && !overrides?.skipHistory
-        ? buildThreadHistory(this.store, input.threadId, input.taskId ?? undefined, stepConvId)
+        ? buildThreadHistory(this.store, input.threadId, input.taskId ?? undefined, stepConvId,
+          input.historySince ? { sinceIso: input.historySince } : undefined)
         : undefined;
       const stepPrompt = overrides?.prompt ?? prompt;
       const stepContext = input.contextFor
@@ -1427,6 +1432,7 @@ export class TaskExecutionEngine {
           signal: input.signal,
           notifyChannelId: input.notifyChannelId,
           ...(input.deferLessonPersistence ? { deferLessonPersistence: true } : {}),
+          ...(input.unattended ? { unattended: true } : {}),
           ...(getWorktreeCardInfo ? { getWorktreeCardInfo } : {}),
           onUsage: (reported) => {
             usage = reported;
