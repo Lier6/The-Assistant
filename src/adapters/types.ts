@@ -125,7 +125,8 @@ export interface WorkerTaskInput {
   contextBlock?: string;
   conversational?: boolean;
   allowPlainTextChatFallback?: boolean;
-  onProgress?: (detail: string) => void;
+  /** `full` also names the command or file; for the log, not for the card. */
+  onProgress?: (detail: string, full?: string) => void;
   worktreeBranch?: string;
   skipPromptEnvelope?: boolean;
   timeoutMs?: number;

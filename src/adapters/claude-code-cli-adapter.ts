@@ -1,4 +1,5 @@
 import os from 'node:os';
+import { toolTarget } from '../activity.ts';
 import { gatedWorkerEnv, getActivePreExecGate } from '../policy/preexec-gate.ts';
 import { wrapWorkerPrompt } from '../orchestrator/prompt-envelope.ts';
 import { redactSecrets } from '../policy/redact.ts';
@@ -373,7 +374,7 @@ function parseClaudeStreamLine(
     errorObjects: unknown[];
     usage?: WorkerUsage;
   },
-  onProgress?: (detail: string) => void,
+  onProgress?: (detail: string, full?: string) => void,
 ): void {
   const trimmed = line.trim();
   if (!trimmed.startsWith('{')) return;
@@ -402,7 +403,7 @@ function parseClaudeStreamLine(
         if (!block || typeof block !== 'object') continue;
         const rec = block as Record<string, unknown>;
         if (rec.type === 'tool_use' && typeof rec.name === 'string' && rec.name.trim()) {
-          onProgress?.(`[claude] Tool: ${rec.name.trim()}`);
+          onProgress?.(`[claude] Tool: ${rec.name.trim()}`, `[claude] ${rec.name.trim()}: ${toolTarget(rec.input)}`);
         } else if (rec.type === 'text' && typeof rec.text === 'string' && rec.text.trim()) {
           state.assistantTextParts.push(rec.text);
         }

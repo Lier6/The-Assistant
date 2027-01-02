@@ -55,6 +55,7 @@ import { PreExecGate, setActivePreExecGate } from '../policy/preexec-gate.ts';
 import { GenericCliAdapter } from '../adapters/generic-cli-adapter.ts';
 import { WorktreeManager } from './worktree-manager.ts';
 import { AUTO_LEARN_CHECK_MS } from './auto-learn.ts';
+import { logActivity, payloadText, startActivityLog } from '../activity.ts';
 
 const WORKTREE_SWEEP_INTERVAL_MS = 3_600_000;
 
@@ -134,18 +135,47 @@ export interface DaemonRuntime {
   stop(): Promise<void>;
 }
 
+/** Logs what the owner asked for through Discord and what came of it. */
+function logged<E extends { userId: string }, R>(eventType: string, handle: (event: E) => Promise<R>): (event: E) => Promise<R> {
+  return async (event) => {
+    const { interactionId: _id, interactionToken: _token, applicationId: _app, guildId: _guild, username: _name, messageContent: _content, ...asked } =
+      event as E & Record<string, unknown>;
+    const request = JSON.stringify(asked);
+    logActivity(eventType, request);
+    const startedAt = Date.now();
+    try {
+      const result = await handle(event);
+      const accepted = (result as { accepted?: boolean } | undefined)?.accepted;
+      logActivity(`${eventType}_done`, `${accepted === undefined ? '' : `accepted=${accepted} `}${Date.now() - startedAt}ms ${request.slice(0, 200)} → ${payloadText(result)}`);
+      return result;
+    } catch (err) {
+      logActivity(`${eventType}_failed`, `${request.slice(0, 200)} → ${err instanceof Error ? err.message : String(err)}`);
+      throw err;
+    }
+  };
+}
+
 export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntime {
   const store = new AssistantStore({ dbPath: options.dbPath === ':memory:' ? ':memory:' : path.resolve(options.dbPath) });
   const policyGate = new PolicyGate({ maxConsecutiveErrors: options.maxConsecutiveErrors });
 
-  const emitLog = (level: 'info' | 'warn' | 'error', eventType: string, message: string): void => {
-    const safeMsg = redactSecrets(message);
-    store.appendLog({ level, eventType, message: safeMsg });
-    const line = JSON.stringify({ ts: new Date().toISOString(), level, eventType, message: safeMsg });
+  const writeLine = (level: 'info' | 'warn' | 'error', eventType: string, message: string, runId?: string): void => {
+    const line = JSON.stringify({ ts: new Date().toISOString(), level, eventType, message, ...(runId ? { runId } : {}) });
     if (options.onLogLine) {
       options.onLogLine(line);
     } else {
       console.log(line);
+    }
+  };
+  store.watchChanges(writeLine);
+  const stopActivityLog = startActivityLog((eventType, message) => writeLine('info', eventType, message));
+
+  const emitLog = (level: 'info' | 'warn' | 'error', eventType: string, message: string): void => {
+    try {
+      store.appendLog({ level, eventType, message }); // Written out by the watcher above.
+    } catch (err) {
+      writeLine(level, eventType, redactSecrets(message));
+      writeLine('error', 'log_not_stored', redactSecrets(String(err)));
     }
   };
 
@@ -219,19 +249,25 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
 
   const gateway = new DiscordGatewayClient({
     config: options.discordConfig,
-    onHitlDecision: async (event) => orchestrator.handleHitlDecision(event),
-    onProposalDecision: async (event) => taskQueue.handleProposalDecision(event),
-    onPanelAction: async (event) =>
+    onHitlDecision: logged('owner_approval', async (event) => orchestrator.handleHitlDecision(event)),
+    onProposalDecision: logged('owner_proposal', async (event) => taskQueue.handleProposalDecision(event)),
+    onPanelAction: logged('owner_button', async (event) =>
       event.scope === 'feedback'
         ? editRequests.decide(event)
         : event.scope === 'checkpoint'
           ? checkpoints?.decide(event) ?? { accepted: false, message: 'Hoàn tác đang tắt.' }
-          : taskQueue.handlePanelAction(event),
+          : taskQueue.handlePanelAction(event)),
     ...(options.discordConfig.slashCommandsEnabled
-      ? { onSlashCommand: async (event) => taskQueue.handleSlashCommand(event) }
+      ? { onSlashCommand: logged('owner_command', async (event) => taskQueue.handleSlashCommand(event)) }
       : {}),
-    onMessageCreate: async (event) => taskQueue.handleMessageCreate(event),
-    onTaskStop: async (event) => taskQueue.handleTaskStop(event),
+    onMessageCreate: async (event) => {
+      // Chats in channels the bot does not serve are none of its business.
+      if (store.isTrackedChannelOrThread(event.channelId)) {
+        logActivity('owner_message', `channel=${event.channelId} files=${event.attachments?.length ?? 0}: ${event.content}`);
+      }
+      return taskQueue.handleMessageCreate(event);
+    },
+    onTaskStop: logged('owner_stop', async (event) => taskQueue.handleTaskStop(event)),
     onPreExecDecision: (id, approved, userId) => preExecGate?.decide(id, approved, userId) ?? false,
     isAllowedChannel: (channelId) =>
       store.isTrackedChannelOrThread(channelId)
@@ -629,6 +665,7 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
           await githubFeedback?.stop(); // after the queue, so nothing it hands over starts now
           if (preExecGate) setActivePreExecGate(null);
         } finally {
+          stopActivityLog();
           store.close();
         }
       })();

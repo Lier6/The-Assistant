@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { logActivity } from '../activity.ts';
 import { containsSecretMaterial, redactSecrets } from '../policy/redact.ts';
 
 export const MAX_PERSONAL_MEMORY_CHARS = 6000;
@@ -187,6 +188,7 @@ export function writeFileAtomic(filePath: string, content: string): void {
   try {
     fs.writeFileSync(tmpPath, content, 'utf8');
     fs.renameSync(tmpPath, filePath);
+    logActivity('memory_file', `Wrote ${filePath} (${content.length} chars)`);
   } catch (err) {
     try {
       fs.unlinkSync(tmpPath);

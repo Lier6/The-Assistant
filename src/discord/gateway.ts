@@ -1,3 +1,4 @@
+import { logActivity, payloadText } from '../activity.ts';
 import { redactSecrets } from '../policy/redact.ts';
 import {
   COPY_COMMAND_CUSTOM_ID,
@@ -369,6 +370,37 @@ function parseRetryAfterHeaderSec(headers?: { get(name: string): string | null }
   return undefined;
 }
 
+/** Logs every call that changes something on Discord, and every one that fails. */
+function withActivityLog(fetchImpl: FetchLike): FetchLike {
+  return async (input, init) => {
+    const method = init?.method ?? 'GET';
+    // Interaction and webhook URLs carry a token that lets anyone answer.
+    const where = `${method} ${new URL(String(input)).pathname.replace(/^\/api\/v\d+/, '').replace(/(\/(?:webhooks|interactions)\/[^/]+\/)[^/]+/, '$1***')}`;
+    const startedAt = Date.now();
+    try {
+      const res = await fetchImpl(input, init);
+      if (method !== 'GET' || !res.ok) {
+        logActivity('discord_call', `${where} → ${res.status} ${Date.now() - startedAt}ms ${bodyText(init?.body)}`);
+      }
+      return res;
+    } catch (err) {
+      logActivity('discord_call', `${where} → ${err instanceof Error ? err.message : String(err)}`);
+      throw err;
+    }
+  };
+}
+
+function bodyText(body: unknown): string {
+  try {
+    if (typeof body === 'string') return payloadText(JSON.parse(body));
+    if (!(body instanceof FormData)) return '';
+    const files = [...body.values()].flatMap((value) => (typeof value === 'string' ? [] : [value.name]));
+    return `files=${files.join(', ')} ${payloadText(JSON.parse(String(body.get('payload_json') ?? '{}')))}`;
+  } catch {
+    return '';
+  }
+}
+
 const RATE_LIMIT_MAX_RETRIES = 4;
 const RATE_LIMIT_MAX_WAIT_MS = 15_000;
 
@@ -491,7 +523,7 @@ export class DiscordGatewayClient implements HitlNotifier {
     this.onFatal = options.onFatal;
     this.webSocketFactory = options.webSocketFactory
       ?? ((url: string) => new WebSocket(url) as unknown as WebSocketLike);
-    this.rawFetch = options.fetchImpl ?? (globalThis.fetch as unknown as FetchLike);
+    this.rawFetch = withActivityLog(options.fetchImpl ?? (globalThis.fetch as unknown as FetchLike));
     this.fetchImpl = withRateLimitRetry(this.rawFetch);
     const editTimeoutMs = options.editTimeoutMs ?? DEFAULT_EDIT_TIMEOUT_MS;
     this.editFetch = withRateLimitRetry((input, init) =>

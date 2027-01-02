@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { watchChanges, type ChangeReport } from './change-log.ts';
 import { redactSecrets, redactUnknown } from '../policy/redact.ts';
 import { SCHEMA_SQL } from './schema.ts';
 
@@ -1093,6 +1094,11 @@ export class AssistantStore {
     this.migrateProposalsColumns();
     this.migrateProjectUsageEventsColumns();
     this.ensureSessionRecallBackfill();
+  }
+
+  /** Reports every log entry and state change of this connection from now on. */
+  watchChanges(report: ChangeReport): void {
+    watchChanges(this.db, report);
   }
 
   private sanitizeUnsafeTimestamps(): void {

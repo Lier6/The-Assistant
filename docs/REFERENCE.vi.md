@@ -21,7 +21,7 @@ Chi tiết từng tính năng và cấu hình. Mọi biến `THE_ASSISTANT_*` đ
 - **Giao việc từ điện thoại:** nhắn trong thread Discord, xem thẻ tiến độ trực tiếp, nhận `@mention` đẩy khi agent chờ bạn, gửi cho bot tối đa 10 file đính kèm mỗi tin (ảnh PNG/JPEG/WebP/GIF tối đa 10 MB; PDF & Office `.doc`/`.docx`/`.xls`/`.xlsx`/`.ppt`/`.pptx`/`.odt`/`.ods`/`.odp`/`.rtf` tối đa 20 MB, tự trích xuất văn bản sidecar cho Office/RTF/UTF-16; văn bản/code `.txt`/`.md`/`.csv`/`.json`… tối đa 10 MB; chặn file nhạy cảm như `.env`, khóa riêng, credentials), nhận lại ảnh/video/PDF/Office (gồm `.doc`/`.xls`/`.ppt`/`.odt`/`.rtf`)/`.zip`/file 3D (khi gửi từ 2 file `.stl`/`.3mf`/`.obj`/`.step`/`.stp`/`.gcode` trở lên sẽ tự gom vào 1 file `.zip`; nếu Discord từ chối zip vì quá lớn và không bật Google Drive thì gửi lại từng file) và mọi file trong workspace/worktree (file `.txt`/code dùng cú pháp `[[file:/đường/dẫn]]`; file quá lớn gửi qua Google Drive nếu bật; chặn file chứa khóa hoặc mật khẩu), dừng hoặc đổi hướng bất cứ lúc nào.
 - **Memory theo project:** ghi chú rút ra từ task được lưu vào `projects/<project-id>/MEMORY.md` cạnh `MEMORY.md` dùng chung (mỗi file tối đa 6000 ký tự), nên không mất khi worktree bị dọn. Mỗi mục có ngày lưu để biết mục nào mới hơn; sở thích áp dụng cho mọi project vẫn vào file chung. Khi đầy, mục cũ nhất chuyển sang `MEMORY.archive.md`. Mỗi phiên mới nhận lại ghi chú của project và các bài học đã lưu trong core; khi ghi chú dài quá 2500 ký tự, bot chỉ gửi quy tắc, các mục mới nhất và mục liên quan (kể cả trong file lưu trữ), kèm đường dẫn để CLI tự đọc phần còn lại. Mục bắt đầu bằng `[rule]` là quy tắc: luôn được gửi (tối đa 1200 ký tự, ưu tiên mục mới) dù yêu cầu không nhắc tới. Khi chat tiếp trong một thread, phiên đang chạy nhận thêm những ghi chú nó chưa thấy: mục thread khác vừa lưu, hoặc mục khớp với tin nhắn mới.
 - **Memory tự tối ưu:** CLI báo ghi chú nào đã giúp task; bot nhớ yêu cầu đó cùng ghi chú (`MEMORY.usage.json`) nên lần sau hỏi bằng từ khác vẫn tìm ra (chỉ giữ lời bạn nhắn từ 4 từ trở lên, bỏ khối ảnh/file/video đính kèm). Cứ 15 ghi chú mới, một task dọn sẽ gộp các mục trùng hoặc cập nhật nhau và cất mục hết đúng. Bot bỏ thay đổi nào thêm số lạ, đụng tới quy tắc, cất mục đã từng giúp task, hoặc làm khó tìm lại ghi chú cho các yêu cầu cũ. Bản gốc luôn còn trong `MEMORY.retired.md`; dọn ngay bằng `/memory maintain action:tidy`, hoàn tác bằng `action:untidy`.
-- **Tự học (`/learn` tự chạy):** khi một thread đã nghỉ khoảng 1 giờ, không có task đang chạy hay đang chờ, và từ lần `/learn` trước của thread đó có ít nhất một dấu hiệu (bạn bấm Stop hoặc Hoàn tác phần bot sửa, test hỏng, auto-review không đạt, merge/PR bị bước kiểm tra giữ lại), bot tự chạy `/learn` ở bậc `low`. Đổi model và `/compact` không tính; dấu hiệu cũ hơn 14 ngày bị bỏ qua. Lượt tự học chỉ đọc phần thread sau lần học trước, tối đa 6 lượt trong 24 giờ cho cả bot, và nhường chỗ ngay khi bạn có task. Lượt tự học không bao giờ mở thẻ duyệt lệnh; lượt hỏng được thử lại sau 24 giờ. Ghi chú project và bài học đã kiểm chứng được lưu luôn, kèm một dòng báo có nút **Hoàn tác** chỉ gỡ mục của lượt đó (mục đã bị gộp hoặc sửa thì giữ lại). Thói quen, ghi chú `[global]` và bài chưa kiểm chứng (không bao giờ lên global) nằm trên thẻ chờ bạn duyệt. Không có gì để lưu thì bot im lặng. Bật sẵn; `/learn auto:off` để tắt, `auto:status` để xem.
+- **Tự học (`/learn` tự chạy):** khi một thread đã nghỉ khoảng 1 giờ, không có task đang chạy hay đang chờ, và từ lần `/learn` trước của thread đó có ít nhất một dấu hiệu (bạn bấm Stop hoặc Hoàn tác phần bot sửa, test hỏng, auto-review không đạt, merge/PR bị bước kiểm tra giữ lại), bot tự chạy `/learn` ở bậc `low`. Đổi model và `/compact` không tính; dấu hiệu cũ hơn 14 ngày bị bỏ qua. Lượt tự học chỉ đọc phần thread sau lần học trước, tối đa 6 lượt trong 24 giờ cho cả bot, và nhường chỗ ngay khi bạn có task. Lượt tự học không bao giờ mở thẻ duyệt lệnh; lượt hỏng được thử lại sau 24 giờ. Ghi chú project và bài học đã kiểm chứng được lưu luôn, kèm một dòng báo có nút **Hoàn tác** chỉ gỡ mục của lượt đó (mục đã bị gộp hoặc sửa thì giữ lại). Thói quen, ghi chú `[global]` và bài chưa kiểm chứng (không bao giờ lên global) nằm trên thẻ chờ bạn duyệt. Không có gì để lưu thì bot im lặng. Bật sẵn; `/learn auto:off` để tắt, `auto:status` để xem kết quả từng lượt trong 24 giờ.
 - **Tự sửa code (`/improve`):** bot gom lỗi của chính nó và những việc bạn phải làm tay trong 14 ngày (bấm Stop hoặc Hoàn tác, tự `/compact`, task xong mà test hỏng, auto-review không đạt, merge bị bước kiểm tra giữ lại), chọn một điểm đáng sửa (hoặc điều bạn nêu ở `focus`), sửa trong worktree riêng của repo bot rồi **tự chạy lại toàn bộ test**. Bản sửa bị giữ lại nếu test hỏng, không có test mới, sửa test cũ, hoặc đụng tới phần duyệt lệnh, an toàn, triển khai. Bot không tự merge hay triển khai: nó gửi mô tả và tên nhánh để bạn merge. `action:auto-on` cho bot tự làm khi rảnh, tối đa một lần mỗi 7 ngày và chỉ khi có lỗi hoặc việc làm tay lặp lại từ 3 lần; `action:status` xem danh sách này và mỗi bản đã merge giúp giảm bao nhiêu.
 - **Nhẹ và riêng tư:** Node.js 24 với **0 gói npm**, chỉ kết nối *ra ngoài* tới Discord (không mở port, trừ khi bạn tự bật webhook GitHub), dùng tài khoản `agy` / `claude` / `codex` của bạn, kèm rule Discord gọn cho điện thoại ở `config/SOUL.example.md` (mỗi bước một thẻ `Bước 1: …`, mỗi lệnh một khung code riêng kèm nút **📋 Copy** trả về lệnh sạch, 1 dòng Context & Quota Guard).
 
@@ -259,6 +259,27 @@ Rồi bật lại bot: `systemctl --user restart the-assistant`, hoặc `sudo sy
 - **Link trong code** (giữa dấu `` ` ``) không bị mở. Tin gửi sau trong cùng thread chờ video ngắn đọc xong.
 
 ---
+
+## Log hoạt động
+
+Mọi việc bot làm đều ra log hệ thống, mỗi việc một dòng JSON (`ts`, `level`, `eventType`, `message`, có thể kèm `runId`). Secret, token của Discord và chữ ký link review được che; nội dung dài bị cắt ngắn.
+
+| `eventType` | Ghi gì |
+| --- | --- |
+| `owner_message`, `owner_command`, `owner_button`, `owner_approval`, `owner_proposal`, `owner_stop` | bạn yêu cầu gì; dòng `…_done` / `…_failed` là kết quả |
+| `task_status`, `run_status`, `run_result` | task đổi trạng thái và vì sao; lượt chạy sửa file nào, chạy lệnh gì, test ra sao |
+| `task_step` | từng bước CLI làm, kèm lệnh hoặc tên file |
+| `program_run` | chương trình bot chạy (CLI, core, git…): mã thoát, thời gian |
+| `discord_call` | tin nhắn, thẻ bot gửi hoặc sửa và kết quả; cuộc gọi lỗi |
+| `approval`, `proposal`, `worktree`, `project`, `thread`, `state`, `model_cooldown`, `lesson_project`, `memory_file` | thẻ duyệt, đề xuất, worktree, cài đặt, phiên, model tạm nghỉ, bài học, file ghi nhớ |
+
+```bash
+journalctl --user -u the-assistant --since today -o cat
+journalctl --user -u the-assistant -o cat | grep task_1a2b3c            # một task từ đầu đến cuối
+journalctl --user -u the-assistant -f -o cat | grep -E 'owner_|task_status'  # theo dõi trực tiếp
+```
+
+Bỏ `--user` với dịch vụ hệ thống. Nội dung CLI in ra không nằm trong log. Tin nhắn ở kênh bot không phục vụ cũng không được ghi.
 
 ## Dùng với VS Code và terminal
 

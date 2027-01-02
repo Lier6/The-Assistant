@@ -152,6 +152,12 @@ test('A rested thread with a signal is learned from once, saving only what is sa
   assert.match(card, /Luôn trả lời ngắn gọn/);
   assert.match(card, /Thích trả lời tiếng Việt/);
 
+  const status = await s.queue.handleSlashCommand({
+    commandName: 'learn', options: { auto: 'status' }, guildId: 'g', channelId: 'thr-1', userId: 'u',
+    interactionId: 'i', interactionToken: 't', applicationId: 'a',
+  });
+  assert.match(status.content, /✅ .*<#thr-1>: lưu 1 ghi chú, 1 bài học; 3 mục chờ duyệt/);
+
   // What was learned is not learned again.
   s.advance(2 * AUTO_LEARN_IDLE_MS);
   assert.equal(s.queue.runDueAutoLearn(), false);
@@ -280,6 +286,11 @@ test('A run that would need approval is dropped quietly and tried again the next
   await s.settle();
   assert.equal(s.learnTasks()[0]!.status, 'failed');
   assert.deepEqual(s.store.listPendingHitl(), [], 'nothing holds the queue');
+  const status = await s.queue.handleSlashCommand({
+    commandName: 'learn', options: { auto: 'status' }, guildId: 'g', channelId: 'thr-1', userId: 'u',
+    interactionId: 'i', interactionToken: 't', applicationId: 'a',
+  });
+  assert.match(status.content, /❌ .*<#thr-1>: Needs approval/);
   assert.deepEqual(s.sent, []);
   assert.equal(s.notesFile(), '');
 
