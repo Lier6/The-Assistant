@@ -283,7 +283,7 @@ function printHelp(): void {
   console.log(`the-assistant v0.1.0 (zero dependencies, Node.js native + node:sqlite)
 
 Usage:
-  node bin/the-assistant.ts setup [--env <path>] [--workdir <dir>] [--core <dir>] [--yes]
+  node bin/the-assistant.ts setup [--env <path>] [--workdir <dir>] [--core <dir>] [--token] [--yes]
   node bin/the-assistant.ts check-env [--json]
   node bin/the-assistant.ts status [--db <path>] [--json]
   node bin/the-assistant.ts recall --query "<text>" [--project <id>] [--limit <n>] [--db <path>] [--json]
@@ -1036,7 +1036,7 @@ function cmdRecall(args: string[]): number {
 }
 
 async function cmdSetup(args: string[]): Promise<number> {
-  assertAllowedFlags(args, new Set(['--env', '--workdir', '--core']), new Set(['--yes']));
+  assertAllowedFlags(args, new Set(['--env', '--workdir', '--core']), new Set(['--yes', '--token', '--no-next-steps']));
   const envPath = getFlagValue(args, '--env');
   const workdir = getFlagValue(args, '--workdir');
   const coreDir = getFlagValue(args, '--core');
@@ -1047,8 +1047,10 @@ async function cmdSetup(args: string[]): Promise<number> {
       ...(workdir ? { workdir } : {}),
       ...(coreDir ? { coreDir } : {}),
       ...(terminal ? { ask: terminal.ask } : {}),
+      replaceToken: args.includes('--token'),
     });
-    for (const line of nextSteps(result)) console.log(line);
+    // install.sh prints its own next steps.
+    if (!args.includes('--no-next-steps')) for (const line of nextSteps(result)) console.log(line);
     return 0;
   } finally {
     terminal?.close();

@@ -34,6 +34,8 @@ export interface SetupOptions {
   envPath?: string;
   workdir?: string;
   coreDir?: string;
+  /** Ask for a new bot token even though the env file already has one. */
+  replaceToken?: boolean;
   /** Returns '' to leave a value for later. Omit for a non-interactive run. */
   ask?: (question: string, secret: boolean) => Promise<string>;
   log?: (line: string) => void;
@@ -43,7 +45,7 @@ export interface SetupOptions {
 export interface SetupResult {
   envPath: string;
   created: boolean;
-  /** Discord keys still holding a placeholder in a newly created file. */
+  /** Discord keys still holding a placeholder. */
   missing: string[];
 }
 
@@ -92,6 +94,21 @@ async function promptDiscord(ask: NonNullable<SetupOptions['ask']>, log: (line: 
     }
   }
   return values;
+}
+
+/** Looks the IDs up again with the token on file. Undefined when Discord no longer accepts it. */
+async function discoverWithSavedToken(
+  token: string,
+  ask: NonNullable<SetupOptions['ask']>,
+  log: (line: string) => void,
+  fetchImpl?: typeof fetch,
+): Promise<Record<string, string> | undefined> {
+  try {
+    return await discoverDiscordValues({ token, ask: (q) => ask(q, false), log, fetchImpl });
+  } catch (err) {
+    log(err instanceof Error ? err.message : String(err));
+    return err instanceof DiscordTokenError ? undefined : {};
+  }
 }
 
 function detectClis(): CliName[] {
@@ -164,18 +181,24 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupResult>
   if (fs.existsSync(envPath)) {
     const current = fs.readFileSync(envPath, 'utf8');
     prepareCore(coreDir, readEnvValue(current, 'CLAUDE_CLI_ENABLED') === 'true', log);
-    // A file made without a terminal still holds the template's token: only the Discord values are filled in.
-    const unfilled = PROMPTS.map(([key]) => key)
+    // A file made without a terminal, or a setup that stopped halfway, still holds template values: only those are filled in.
+    const unfilled: string[] = PROMPTS.map(([key]) => key)
       .filter((key) => readEnvValue(current, key) === readEnvValue(template, key));
-    if (options.ask && unfilled.includes('DISCORD_BOT_TOKEN')) {
-      const found = await promptDiscord(options.ask, log, options.fetchImpl);
-      const values = Object.fromEntries(Object.entries(found).filter(([key]) => (unfilled as string[]).includes(key)));
-      fs.writeFileSync(envPath, fillEnvTemplate(current, values), { mode: 0o600 });
-      log('Đã điền phần Discord vào: ' + envPath);
+    if (options.ask && (unfilled.length > 0 || options.replaceToken)) {
+      const askToken = options.replaceToken || unfilled.includes('DISCORD_BOT_TOKEN');
+      let found = askToken ? undefined : await discoverWithSavedToken(readEnvValue(current, 'DISCORD_BOT_TOKEN') ?? '', options.ask, log, options.fetchImpl);
+      // A new token may belong to a new app; the other values you already set stay.
+      const writable = new Set(found ? unfilled : [...unfilled, 'DISCORD_BOT_TOKEN', 'DISCORD_APPLICATION_ID']);
+      found ??= await promptDiscord(options.ask, log, options.fetchImpl);
+      const values = Object.fromEntries(Object.entries(found).filter(([key]) => writable.has(key)));
+      if (Object.keys(values).length > 0) {
+        fs.writeFileSync(envPath, fillEnvTemplate(current, values), { mode: 0o600 });
+        log('Đã điền phần Discord vào: ' + envPath);
+      }
       return { envPath, created: false, missing: unfilled.filter((key) => !values[key]) };
     }
     log('File env đã có, giữ nguyên: ' + envPath);
-    return { envPath, created: false, missing: [] };
+    return { envPath, created: false, missing: unfilled };
   }
 
   const stateDir = path.join(home, '.local', 'share', 'the-assistant');
