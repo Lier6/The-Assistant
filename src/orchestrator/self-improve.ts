@@ -31,8 +31,6 @@ const NOT_OURS = new Set([
   'discord_ws_invalid_session', 'discord_ws_fatal', 'discord_heartbeat_timeout', 'discord_slash_wrong_channel',
   'verify_failed_no_hitl', // counted in listOwnerSignals, with the request it happened on
 ]);
-/** Parts of a message's directive that say how to work, not which model should do it. */
-const NOT_A_MODEL_RE = /^(worktree|plan|grill|goal|decompose|split=.*)$/;
 
 /** Approval, containment and release code: a change here is never offered for deployment. */
 const GUARDED = [
@@ -143,12 +141,12 @@ function mostFrequent(found: Map<string, Problem>): Problem[] {
 
 /**
  * What the owner had to do or put up with although nothing was logged as an error: stopping a task,
- * picking the model, compacting a thread, failed tests and reviews.
+ * compacting a thread, failed tests and reviews. Picking the model is left out: alternating models
+ * to check each other's work is a way of working, not a problem.
  */
 export function listOwnerSignals(store: AssistantStore, sinceMs: number): Problem[] {
   const since = new Date(sinceMs).toISOString();
   const tasks = store.listTasksSince(since);
-  const byId = new Map(tasks.map((task) => [task.id, task]));
   const byRun = new Map(tasks.flatMap((task) => (task.runId ? [[task.runId, task] as const] : [])));
   const found = new Map<string, Problem>();
   const add = (signature: string, at: string, example?: string): void => {
@@ -170,12 +168,8 @@ export function listOwnerSignals(store: AssistantStore, sinceMs: number): Proble
       add('owner_stopped: bạn bấm Stop khi task đang chạy', at, `after ${minutes} min: ${task.prompt}`);
     }
   }
-  for (const log of store.listLogsByType(['nl_task_override', 'auto_review_done', 'verify_failed_no_hitl'], since)) {
-    if (log.eventType === 'nl_task_override') {
-      const model = /\[([^\]]*)\]/.exec(log.message)?.[1]?.split(', ').find((label) => !NOT_A_MODEL_RE.test(label));
-      const task = byId.get(/\btask_[0-9a-f]+/.exec(log.message)?.[0] ?? '');
-      if (model) add(`owner_chose_model: bạn tự chọn ${model}`, log.createdAt, task?.prompt);
-    } else if (log.eventType === 'auto_review_done') {
+  for (const log of store.listLogsByType(['auto_review_done', 'verify_failed_no_hitl'], since)) {
+    if (log.eventType === 'auto_review_done') {
       if (!log.message.includes('verdict=FAIL')) continue;
       const review = byRun.get(/\brun=(\S+)/.exec(log.message)?.[1] ?? '')?.review;
       const finding = review?.split('\n').find((line) => line.includes('[Chặn]'));

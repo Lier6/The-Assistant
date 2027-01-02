@@ -94,7 +94,6 @@ test('What the owner had to do by hand is offered next to the errors', async (t)
   const log = (eventType: string, message: string, runId?: string) => store.appendLog({ level: 'info', eventType, message, runId });
   const chosen = add('sửa giỏ hàng');
   log('nl_task_override', `Applied NL override [worktree, claude • opus, split=single] on task ${chosen.id} in thread 1.`);
-  log('nl_task_override', `Applied NL override [worktree] on task ${chosen.id} in thread 1.`);
   const run = store.createRun({ taskTitle: 'x', workerName: 'w' });
   store.attachTaskRun(chosen.id, run.id);
   store.appendTaskReview(run.id, 'VERDICT: FAIL\n- [Chặn] src/a.ts: quên kiểm tra rỗng');
@@ -105,10 +104,8 @@ test('What the owner had to do by hand is offered next to the errors', async (t)
   const signals = listOwnerSignals(store, Date.now() - DAY);
   const byKind = new Map(signals.map((s) => [s.signature.split(':')[0], s]));
   assert.deepEqual([...byKind].map(([kind, s]) => [kind, s.count]).sort(), [
-    ['owner_chose_model', 1], ['owner_compacted', 1], ['owner_stopped', 2], ['review_failed', 1], ['tests_failed', 1],
+    ['owner_compacted', 1], ['owner_stopped', 2], ['review_failed', 1], ['tests_failed', 1],
   ]);
-  assert.match(byKind.get('owner_chose_model')!.signature, /claude • opus$/);
-  assert.deepEqual(byKind.get('owner_chose_model')!.examples, ['sửa giỏ hàng']);
   assert.deepEqual(byKind.get('tests_failed')!.examples, ['sửa giỏ hàng']);
   assert.match(byKind.get('review_failed')!.examples![0]!, /quên kiểm tra rỗng/);
   assert.match(byKind.get('owner_stopped')!.examples![0]!, /^after 0 min: Vẽ lại trang chủ/);
