@@ -7,7 +7,16 @@ import { inspectPreExec } from '../policy/preexec-gate.ts';
 import { redactSecrets } from '../policy/redact.ts';
 import type { WorktreeRecord } from '../store/sqlite-store.ts';
 
+/** Shown on the review page. */
 export const MAX_DIFF_CHARS = 400_000;
+/** Read for a review, which is split into parts. */
+export const MAX_REVIEWED_DIFF_CHARS = 8_000_000;
+const TRUNCATED = '\n... (diff truncated)\n';
+
+export const clipDiff = (diff: string, max = MAX_DIFF_CHARS): string =>
+  (diff.length > max ? `${diff.slice(0, max)}${TRUNCATED}` : diff);
+
+export const isClipped = (diff: string): boolean => diff.endsWith(TRUNCATED);
 
 export function run(bin: string, args: string[], cwd: string, env?: Record<string, string>): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
@@ -32,7 +41,7 @@ export const isSensitive = (file: string) => inspectPreExec({ path: file }).leng
 export const lines = (out: string) => out.split('\0').filter(Boolean);
 
 /** Diff of everything the worktree changed since its base: committed, staged, unstaged and untracked. */
-export async function readWorktreeDiff(wt: WorktreeRecord): Promise<{ diff: string; hidden: string[] }> {
+export async function readWorktreeDiff(wt: WorktreeRecord, maxChars = MAX_DIFF_CHARS): Promise<{ diff: string; hidden: string[] }> {
   const cwd = wt.worktreePath;
   const tracked = lines(await gitOk(cwd, ['diff', '--no-renames', '--name-only', '-z', wt.baseSha, '--']));
   const untracked = lines(await gitOk(cwd, ['ls-files', '--others', '--exclude-standard', '-z']));
@@ -43,12 +52,11 @@ export async function readWorktreeDiff(wt: WorktreeRecord): Promise<{ diff: stri
     diff = await gitOk(cwd, ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', wt.baseSha, '--', ...visible]);
   }
   for (const file of untracked.filter((f) => !isSensitive(f))) {
-    if (diff.length > MAX_DIFF_CHARS) break;
+    if (diff.length > maxChars) break;
     // Exit code 1 only means "files differ" for --no-index.
     diff += (await git(cwd, ['diff', '--no-ext-diff', '--no-textconv', '--no-index', '--', '/dev/null', file])).stdout;
   }
-  if (diff.length > MAX_DIFF_CHARS) diff = `${diff.slice(0, MAX_DIFF_CHARS)}\n... (diff truncated)\n`;
-  return { diff: redactSecrets(diff), hidden };
+  return { diff: redactSecrets(clipDiff(diff, maxChars)), hidden };
 }
 
 /** Uncommitted files that may be stored in git. */
@@ -62,11 +70,24 @@ async function changedFiles(cwd: string): Promise<string[]> {
 /** Stores the current files as a git tree, uncommitted ones included, without touching the real index or any branch. */
 export async function snapshotTree(cwd: string): Promise<string> {
   const changed = await changedFiles(cwd);
+  return writeTree(cwd, 'HEAD', async (env) => {
+    if (changed.length > 0) await gitOk(cwd, ['add', '-A', '--', ...changed], env);
+  });
+}
+
+/** `tree` with `files` as they were in `older`, so that the next diff against it still holds their changes. */
+export function keepOlderFiles(cwd: string, tree: string, older: string, files: readonly string[]): Promise<string> {
+  return writeTree(cwd, tree, async (env) => {
+    await gitOk(cwd, ['--literal-pathspecs', 'reset', '-q', older, '--', ...files], env);
+  });
+}
+
+async function writeTree(cwd: string, start: string, change: (env: Record<string, string>) => Promise<void>): Promise<string> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ca-review-index-'));
   try {
     const env = { GIT_INDEX_FILE: path.join(dir, 'index') };
-    await gitOk(cwd, ['read-tree', 'HEAD'], env);
-    if (changed.length > 0) await gitOk(cwd, ['add', '-A', '--', ...changed], env);
+    await gitOk(cwd, ['read-tree', start], env);
+    await change(env);
     return (await gitOk(cwd, ['write-tree'], env)).trim();
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
