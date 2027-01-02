@@ -1793,6 +1793,14 @@ export class AssistantStore {
     return rows.map(mapTask);
   }
 
+  /** Tasks created since `sinceIso` with the reviews posted after them, newest first. */
+  listTasksSince(sinceIso: string, limit = 5_000): Array<TaskQueueRecord & { review: string | null }> {
+    const rows = this.db
+      .prepare('SELECT * FROM task_queue WHERE created_at >= ? ORDER BY created_at DESC, rowid DESC LIMIT ?')
+      .all(sinceIso, limit) as unknown as Array<TaskQueueRow & { review: string | null }>;
+    return rows.map((row) => ({ ...mapTask(row), review: row.review }));
+  }
+
   countTasksByStatus(): Record<TaskQueueStatus, number> {
     const counts: Record<TaskQueueStatus, number> = {
       queued: 0,
@@ -3934,6 +3942,14 @@ export class AssistantStore {
     const rows = this.db
       .prepare('SELECT * FROM event_logs ORDER BY id ASC LIMIT ?')
       .all(safeLimit) as unknown as EventLogRow[];
+    return rows.map(mapLog);
+  }
+
+  /** Logs of the given event types since `sinceIso`, newest first. */
+  listLogsByType(eventTypes: readonly string[], sinceIso: string, limit = 5_000): EventLogRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM event_logs WHERE event_type IN (${eventTypes.map(() => '?').join(', ')}) AND created_at >= ? ORDER BY id DESC LIMIT ?`)
+      .all(...eventTypes, sinceIso, limit) as unknown as EventLogRow[];
     return rows.map(mapLog);
   }
 

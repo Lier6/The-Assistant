@@ -158,7 +158,7 @@ import {
   type ThreadRecord,
 } from '../store/sqlite-store.ts';
 import type { DaemonAssistantOptions } from './daemon.ts';
-import type { TaskExecutionEngine, StepUsageInfo } from './execution-engine.ts';
+import type { TaskExecutionEngine, StepUsageInfo, WorkerCli } from './execution-engine.ts';
 import type { SessionLearningResult } from './orchestrator.ts';
 import { DEFAULT_RADAR_INTERVAL_HOURS, type RadarSchedulerConfig } from './radar-scheduler.ts';
 import type { WorktreeManager, WorktreeStatusEntry, WorktreeSummary } from './worktree-manager.ts';
@@ -217,6 +217,7 @@ import {
   describeChanges,
   findSelfRepo,
   isSelfImproveDue,
+  listOwnerSignals,
   listProblems,
   loadSelfImproveState,
   readTarget,
@@ -3174,7 +3175,9 @@ export class SingleFlightTaskQueue {
         }
         if (action === 'status') {
           const now = this.nowFn();
-          const problems = listProblems(this.store, now - LOOK_BACK_DAYS * 24 * 60 * 60_000).slice(0, 8);
+          const since = now - LOOK_BACK_DAYS * 24 * 60 * 60_000;
+          const list = (items: Problem[]): string[] =>
+            items.length > 0 ? items.slice(0, 8).map((p) => `- ${p.count} lần: ${p.signature}`) : ['- không có'];
           const changes = await describeChanges(this.store, repo, now);
           return {
             split: true,
@@ -3182,7 +3185,9 @@ export class SingleFlightTaskQueue {
             content: redactSecrets([
               `**Tự sửa code:** tự chạy hằng tuần đang ${state.autoChannelId ? `bật ở <#${state.autoChannelId}>` : 'tắt'}.`,
               `**Lỗi trong ${LOOK_BACK_DAYS} ngày qua:**`,
-              ...(problems.length > 0 ? problems.map((p) => `- ${p.count} lần: ${p.signature}`) : ['- không có']),
+              ...list(listProblems(this.store, since)),
+              `**Việc bạn phải làm tay hoặc nhận về chưa đạt:**`,
+              ...list(listOwnerSignals(this.store, since)),
               '**Các lần đã sửa:**',
               ...(changes.length > 0 ? changes.map((c) => `- ${c}`) : ['- chưa có']),
             ].join('\n')),
@@ -5644,6 +5649,14 @@ export class SingleFlightTaskQueue {
           : task.threadId
             ? (this.store.getThreadConversationId(task.threadId, convDriverKey) ?? undefined)
             : (task.conversationId ?? undefined);
+      // The router picks the CLI later, so hand over every session of the thread and let it resume its own.
+      const threadSessions: Partial<Record<WorkerCli, string>> | undefined =
+        effectiveHarness === 'auto' && task.threadId && !isMetaTask && !isParallelIsolated && task.source !== 'hot_repo_chat'
+          ? Object.fromEntries((['agy', 'claude', 'codex'] as const).flatMap((cli) => {
+              const id = this.store.getThreadConversationId(task.threadId!, cli);
+              return id ? [[cli, id]] : [];
+            }))
+          : undefined;
       if (effectiveConversationId && effectiveConversationId !== task.conversationId) {
         this.store.updateTaskMetadata(task.id, { conversationId: effectiveConversationId });
       }
@@ -5687,18 +5700,32 @@ export class SingleFlightTaskQueue {
         other.peakConcurrency = Math.max(other.peakConcurrency, this.activeTasks.size);
       }
       const noteProject = resolveTaskProject(this.store, task);
-      const sessionNotesKey = `${task.threadId ?? task.id}:${convDriverKey}`;
-      const seenNotes = new Set(effectiveConversationId ? this.sessionNotes.get(sessionNotesKey) : []);
-      let contextBlock: string | undefined;
-      if (task.source === TIDY_SOURCE) {
-        // Works from the notes in its prompt alone.
-      } else if (!effectiveConversationId) {
-        contextBlock = await this.buildAssistantContext({ task, project: noteProject, tier: effectiveTier, seenNotes });
-      } else if (noteProject) {
+      // Notes each CLI has after this run; which CLI that is may only be known once it is over.
+      const sessionNotesKey = (cli: WorkerCli): string => `${task.threadId ?? task.id}:${cli}`;
+      const seenNotes = new Map<WorkerCli, Set<string>>();
+      const startNotes = new Set<string>();
+      let startContext: Promise<string | undefined> | undefined;
+      const contextFor = async (cli: WorkerCli, resumed: boolean): Promise<string | undefined> => {
+        if (!resumed) {
+          startContext ??= this.buildAssistantContext({ task, project: noteProject, tier: effectiveTier, seenNotes: startNotes });
+          const context = await startContext;
+          seenNotes.set(cli, new Set(startNotes));
+          return context;
+        }
         // The session has the rest already; it may lack notes other threads saved or this message is about.
-        const projectMemory = selectProjectNotes(this.projectMemoryPath(noteProject), task.prompt, seenNotes);
-        if (projectMemory) contextBlock = formatAssistantContextBlock({ projectMemory, skills: [] });
-      }
+        const seen = new Set(this.sessionNotes.get(sessionNotesKey(cli)));
+        seenNotes.set(cli, seen);
+        const projectMemory = noteProject
+          ? selectProjectNotes(this.projectMemoryPath(noteProject), task.prompt, seen)
+          : null;
+        return projectMemory ? formatAssistantContextBlock({ projectMemory, skills: [] }) : undefined;
+      };
+      // A tidy works from the notes in its prompt alone. When only another CLI has a session here,
+      // the engine asks for what it needs once the route is known.
+      const onlyOtherSessions = !effectiveConversationId && Object.keys(threadSessions ?? {}).length > 0;
+      const contextBlock = task.source === TIDY_SOURCE || onlyOtherSessions
+        ? undefined
+        : await contextFor(convHarness, Boolean(effectiveConversationId));
 
       const targetChannelId = task.threadId ?? task.channelId;
       let canPostDirectProgressCard = Boolean(
@@ -5995,6 +6022,8 @@ export class SingleFlightTaskQueue {
           },
           ...(effectiveConversationId ? { conversationId: effectiveConversationId } : {}),
           ...(contextBlock ? { contextBlock } : {}),
+          ...(task.source === TIDY_SOURCE ? {} : { contextFor }),
+          ...(threadSessions ? { threadSessions } : {}),
           ...(selfEvidence ? { untrustedInputs: selfEvidence.inputs } : {}),
           ...(task.source === 'discord:learn' ? { deferLessonPersistence: true } : {}),
           conversational: isThreadChat,
@@ -6325,7 +6354,13 @@ export class SingleFlightTaskQueue {
             }
           }
           // Kept only now: a run that failed may never have reached the session.
-          if (task.threadId && !isMetaTask && !isParallelIsolated) this.sessionNotes.set(sessionNotesKey, seenNotes);
+          const ranCli: WorkerCli = /claude/i.test(result.workerName)
+            ? 'claude'
+            : /codex/i.test(result.workerName) ? 'codex' : /agy/i.test(result.workerName) ? 'agy' : convHarness;
+          const ranNotes = seenNotes.get(ranCli);
+          if (ranNotes && task.threadId && !isMetaTask && !isParallelIsolated) {
+            this.sessionNotes.set(sessionNotesKey(ranCli), ranNotes);
+          }
           if (noteProject && !isMetaTask && outcome.usedNotes) {
             try {
               const n = recordNoteUse(this.projectMemoryPath(noteProject), task.prompt, outcome.usedNotes);
@@ -6351,7 +6386,7 @@ export class SingleFlightTaskQueue {
                 try {
                   if (memoryProject && !global) {
                     const saved = addProjectMemoryEntry(candidate, this.projectMemoryPath(memoryProject));
-                    seenNotes.add(saved.entry);
+                    ranNotes?.add(saved.entry);
                     if (saved.added) {
                       addedNotes += 1;
                       this.onLog(

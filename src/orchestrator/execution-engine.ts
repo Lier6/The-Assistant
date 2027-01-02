@@ -85,7 +85,16 @@ export interface RouteDecisionSummary {
   escalatedFromTier?: string;
 }
 
+export type WorkerCli = 'agy' | 'claude' | 'codex';
+
+/** What a CLI says when the session to resume is gone: cleaned up, or made in a folder that no longer exists. */
+const LOST_SESSION_RE = /no conversation found with session id|no rollout found for (?:thread|conversation) id/i;
+
 export interface ExecuteTaskInput {
+  /** This thread's session per CLI, for when the CLI is chosen per turn. Replaces `conversationId`. */
+  threadSessions?: Partial<Record<WorkerCli, string>>;
+  /** Context for one step: everything for a new session, only what is new for a resumed one. Replaces `contextBlock`. */
+  contextFor?: (cli: WorkerCli, resumed: boolean) => Promise<string | undefined>;
   runId?: string;
   prompt: string;
   workdir?: string;
@@ -1300,22 +1309,21 @@ export class TaskExecutionEngine {
     // (the default CLI when auto), so never hand it to another CLI after a failover.
     const conversationOwner =
       input.harness && input.harness !== 'auto' ? input.harness : this.defaultHarness();
-    const conversationIdFor = (route: RouteDecisionSummary): string | undefined =>
-      this.harnessFromDriver(route.driver) === conversationOwner
-        ? input.conversationId
-        : undefined;
+    const conversationIdFor = (route: RouteDecisionSummary): string | undefined => {
+      const cli = this.harnessFromDriver(route.driver);
+      if (input.threadSessions) return input.threadSessions[cli];
+      return cli === conversationOwner ? input.conversationId : undefined;
+    };
 
-    const buildWorkerTask = (
-      route: RouteDecisionSummary,
-      overrides?: {
-        prompt?: string;
-        mode?: ExecutionMode;
-        allowEdits?: boolean;
-        conversationId?: string | null;
-        /** The resumed session already received the history in an earlier step. */
-        skipHistory?: boolean;
-      },
-    ) => {
+    interface StepOverrides {
+      prompt?: string;
+      mode?: ExecutionMode;
+      allowEdits?: boolean;
+      conversationId?: string | null;
+      /** The resumed session already received the history in an earlier step. */
+      skipHistory?: boolean;
+    }
+    const buildWorkerTask = async (route: RouteDecisionSummary, overrides?: StepOverrides) => {
       const effectiveModel = route.modelId;
       const effectiveEffort = input.effort?.trim() || route.effort;
       const concreteTier = toConcreteTier(route.effectiveTier);
@@ -1330,6 +1338,9 @@ export class TaskExecutionEngine {
         ? buildThreadHistory(this.store, input.threadId, input.taskId ?? undefined, stepConvId)
         : undefined;
       const stepPrompt = overrides?.prompt ?? prompt;
+      const stepContext = input.contextFor
+        ? await input.contextFor(this.harnessFromDriver(route.driver), Boolean(stepConvId))
+        : input.contextBlock;
       return {
         runId: runId!,
         prompt: history ? `${stepPrompt}\n\n${threadHistoryNote(history)}` : stepPrompt,
@@ -1349,7 +1360,7 @@ export class TaskExecutionEngine {
         ...(input.disableSlashCommands !== undefined
           ? { disableSlashCommands: input.disableSlashCommands }
           : {}),
-        ...(input.contextBlock ? { contextBlock: input.contextBlock } : {}),
+        ...(stepContext ? { contextBlock: stepContext } : {}),
         ...(input.conversational !== undefined ? { conversational: input.conversational } : {}),
         ...(input.allowPlainTextChatFallback !== undefined
           ? { allowPlainTextChatFallback: input.allowPlainTextChatFallback }
@@ -1388,14 +1399,30 @@ export class TaskExecutionEngine {
     const runTrackedStep = async (
       route: RouteDecisionSummary,
       stepWorker: WorkerAdapter,
-      task: ReturnType<typeof buildWorkerTask>,
+      overrides?: StepOverrides,
     ): Promise<StepOutcome> => {
+      const task = await buildWorkerTask(route, overrides);
+      const resilientWorker: WorkerAdapter = !task.conversationId ? stepWorker : {
+        name: stepWorker.name,
+        execute: async (prepared) => {
+          try {
+            return await stepWorker.execute(prepared);
+          } catch (err) {
+            // Without output no model ran, so starting over repeats nothing.
+            const lost = err instanceof AdapterError && !err.usage?.outputTokens && LOST_SESSION_RE.test(err.message);
+            if (!lost || prepared.signal?.aborted) throw err;
+            this.onLog('info', 'session_lost_restarted', `The ${stepWorker.name} session of run ${runId} is gone; starting a new one.`);
+            const fresh = await buildWorkerTask(route, { ...overrides, conversationId: null, skipHistory: false });
+            return stepWorker.execute({ ...fresh, ...(prepared.signal ? { signal: prepared.signal } : {}) });
+          }
+        },
+      };
       input.onRouteResolved?.({ routeDecision: route, workerName: stepWorker.name });
       let usage: WorkerUsage | undefined;
       try {
         return await this.orchestrator.runStep({
           runId: runId!,
-          worker: stepWorker,
+          worker: resilientWorker,
           task,
           signal: input.signal,
           notifyChannelId: input.notifyChannelId,
@@ -1492,12 +1519,12 @@ export class TaskExecutionEngine {
       const phase1Outcome = await runTrackedStep(
         coordRoute,
         coordWorker,
-        buildWorkerTask(coordRoute, {
+        {
           prompt: buildArchitectPrompt(prompt),
           mode: 'plan',
           allowEdits: false,
           conversationId: conversationIdFor(coordRoute) ?? null,
-        }),
+        },
       );
 
       if (phase1Outcome.outcome === 'cancelled' || phase1Outcome.outcome === 'hitl_required') {
@@ -1700,7 +1727,7 @@ export class TaskExecutionEngine {
         return runTrackedStep(
           activeRoute,
           activeWorker,
-          buildWorkerTask(activeRoute, { prompt: activeTaskPrompt, ...resume }),
+          { prompt: activeTaskPrompt, ...resume },
         );
       }
 
@@ -1712,12 +1739,12 @@ export class TaskExecutionEngine {
       const planOutcome = await runTrackedStep(
         architectRoute,
         activeWorker,
-        buildWorkerTask(architectRoute, {
+        {
           prompt: buildArchitectPrompt(prompt),
           mode: 'plan',
           allowEdits: false,
           conversationId: resumedId ?? null,
-        }),
+        },
       );
       const blueprint = extractBlueprint(planOutcome);
       if (!blueprint) {
@@ -1753,10 +1780,10 @@ export class TaskExecutionEngine {
       return runTrackedStep(
         activeRoute,
         activeWorker,
-        buildWorkerTask(activeRoute, {
+        {
           prompt: activeTaskPrompt,
           ...(plannedSessionId ? { conversationId: plannedSessionId, skipHistory: true } : {}),
-        }),
+        },
       );
     };
 
