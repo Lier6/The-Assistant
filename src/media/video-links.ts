@@ -65,6 +65,13 @@ export function findVideoLinks(text: string): string[] {
   return [...found];
 }
 
+function isFacebookGroupPost(url: URL, site: VideoSite): boolean {
+  if (site !== 'facebook') return false;
+  const host = url.hostname.toLowerCase();
+  if (host !== 'facebook.com' && !host.endsWith('.facebook.com')) return false;
+  return /^\/groups\/[^/]+\/(?:permalink|posts)\/[^/]+\/?$/.test(url.pathname);
+}
+
 /** The page a redirect leads to, or null when the response is not one. Every hop must stay on a video page. */
 function nextVideoPage(res: Response, from: URL): URL | null {
   const location = res.headers.get('location');
@@ -72,7 +79,13 @@ function nextVideoPage(res: Response, from: URL): URL | null {
   const next = new URL(location, from);
   const site = videoSite(next);
   // A dead or private link is sent to the login or home page.
-  if (!site || !isVideoPage(next, site)) throw new Error('the link does not lead to a public video');
+  if (
+    !site
+    || (next.hostname.toLowerCase() === 'fb.watch' && /^\/groups(?:\/|$)/i.test(next.pathname))
+    || (!isVideoPage(next, site) && !isFacebookGroupPost(next, site))
+  ) {
+    throw new Error('the link does not lead to a public video');
+  }
   return next;
 }
 

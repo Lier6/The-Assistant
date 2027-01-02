@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,15 +13,19 @@ import { speechModelFor, voteLanguage } from '../src/media/speech.ts';
 import { findFacebookVideoUrl, findVideoLinks, resolveVideoLink } from '../src/media/video-links.ts';
 import {
   chooseCaptions,
+  explainFacebookCookieFailure,
   explainYtDlpFailure,
   findVideoTools,
   formatVideoPromptBlock,
+  isLoginRequiredError,
+  parseFacebookNetscapeCookies,
   readVideo,
   VideoReadError,
   type VideoTools,
 } from '../src/media/video.ts';
+import { loadFeatureConfig } from '../src/orchestrator/features.ts';
 import { TheAssistantOrchestrator, SingleFlightTaskQueue, TaskExecutionEngine } from '../src/orchestrator/index.ts';
-import { PolicyGate } from '../src/policy/index.ts';
+import { PolicyGate, redactSecrets } from '../src/policy/index.ts';
 import { AssistantStore } from '../src/store/index.ts';
 
 const MODELS = fs.mkdtempSync(path.join(os.tmpdir(), 'video-models-'));
@@ -476,10 +481,13 @@ test('messages with a video: one notice edited in place, later messages wait, fa
   assert.deepEqual(sent.filter((m) => m.startsWith('🎬')), ['🎬 Đang đọc 1 video…']);
   assert.deepEqual(edits.filter((m) => m.startsWith('🎬')), ['🎬 Đã đọc video 0:18']);
 
-  // A link that cannot be read: the task still runs and knows why.
+  // A link that cannot be read: the task still runs and knows why (with real installed tool paths).
   await message('3', 'Tóm tắt https://youtu.be/x');
   await queue.waitForIdle();
   assert.match(prompts[2]!, /https:\/\/youtu\.be\/x: video riêng tư/);
+  assert.ok(prompts[2]!.includes(TOOLS.ffmpeg));
+  assert.ok(prompts[2]!.includes(TOOLS.ytDlp!));
+  assert.ok(!prompts[2]!.includes('[SKIPPED_DISCORD_ATTACHMENTS]'));
   assert.ok(edits.includes('⚠️ Không đọc được <https://youtu.be/x>: video riêng tư'));
   assert.equal(sent.filter((m) => m.includes('Không thể đọc file đính kèm')).length, 0);
   assert.deepEqual(fs.readdirSync(attachmentsDir), []);
@@ -547,4 +555,310 @@ test('messages with a video: one notice edited in place, later messages wait, fa
   assert.deepEqual(threads, ['7', '8']);
   assert.ok(sentTo.every((id) => id !== 'ch'));
   assert.equal(store.getThread('7')!.title, 'So với radar');
+});
+
+test('failed video prompt lists real installed tool paths and forbids blaming missing yt-dlp/ffmpeg', () => {
+  const block = formatVideoPromptBlock([], TOOLS, [
+    { name: 'https://www.facebook.com/share/v/1STZ92Y5yU/', reason: 'video riêng tư, đã xoá hoặc cần đăng nhập' },
+  ]);
+  assert.match(block, /\[VIDEOS\]/);
+  assert.ok(block.includes(`ffmpeg=${TOOLS.ffmpeg}`));
+  assert.ok(block.includes(`ffprobe=${TOOLS.ffprobe}`));
+  assert.ok(block.includes(`yt-dlp=${TOOLS.ytDlp}`));
+  assert.match(block, /Do NOT tell the user that yt-dlp or ffmpeg is missing/i);
+  assert.match(block, /https:\/\/www\.facebook\.com\/share\/v\/1STZ92Y5yU\/: video riêng tư, đã xoá hoặc cần đăng nhập/);
+  assert.equal(formatVideoPromptBlock([], TOOLS, []), '');
+});
+
+test('Facebook group permalink/posts are accepted as redirect targets only, not in findVideoLinks', async (t) => {
+  const permalink = 'https://www.facebook.com/groups/sportsbook6vn/permalink/1589211963067879/?rdid=abc';
+  const posts = 'https://www.facebook.com/groups/g1/posts/pfbid0xyz/';
+  assert.deepEqual(findVideoLinks(`${permalink} ${posts}`), []);
+
+  const redirect = (location: string) =>
+    (async () => new Response(null, { status: 302, headers: { location } })) as unknown as typeof fetch;
+
+  assert.equal(
+    await resolveVideoLink('https://www.facebook.com/share/v/1STZ92Y5yU/', redirect(permalink)),
+    permalink,
+  );
+  assert.equal(
+    await resolveVideoLink('https://www.facebook.com/share/v/1STZ92Y5yU/', redirect(posts)),
+    posts,
+  );
+  await assert.rejects(resolveVideoLink('https://www.facebook.com/share/v/1STZ92Y5yU/', redirect('https://www.facebook.com/login/?next=x')));
+  await assert.rejects(resolveVideoLink('https://www.facebook.com/share/v/1STZ92Y5yU/', redirect('https://fb.watch/groups/g/permalink/1')));
+  await assert.rejects(resolveVideoLink('https://www.facebook.com/share/v/1STZ92Y5yU/', redirect('https://evil.test/groups/g/permalink/1')));
+
+  const { runner, calls } = fakeTools({ ytDlpError: 'ERROR: This video is only available for registered users. Use --cookies for the authentication.' });
+  await assert.rejects(
+    readVideo({ kind: 'link', url: 'https://www.facebook.com/share/v/1STZ92Y5yU/' }, {
+      tools: TOOLS,
+      outDir: tempDir(t),
+      runner,
+      fetchImpl: redirect(permalink),
+    }),
+    (err: unknown) => err instanceof VideoReadError && /cần đăng nhập/.test(err.message),
+  );
+  assert.equal(calls.length, 1);
+  assert.ok(!calls[0]!.args.includes('--cookies'));
+});
+
+test('Facebook cookie fallback: tries without cookies first, isolates temp 0600 copy, filters domains, scrubs leaks and cleans up', async (t) => {
+  const dir = tempDir(t);
+  const outDir = path.join(dir, 'video-out');
+  const cookiePath = path.join(dir, 'cookies.txt');
+  const fakeFbSecret = 'FAKE_XS_SECRET_987654321';
+  const fakeUserSecret = '10000999888777';
+  const fakeOtherSecret = 'OTHER_SITE_SECRET_555555';
+  const rawCookies = [
+    '# Netscape HTTP Cookie File',
+    `.facebook.com\tTRUE\t/\tTRUE\t2147483647\tc_user\t${fakeUserSecret}`,
+    `#HttpOnly_.facebook.com\tTRUE\t/\tTRUE\t2147483647\txs\t${fakeFbSecret}`,
+    `.example.org\tTRUE\t/\tTRUE\t2147483647\tsid\t${fakeOtherSecret}`,
+    `.youtube.com\tTRUE\t/\tTRUE\t2147483647\tSID\t${fakeOtherSecret}`,
+  ].join('\n') + '\n';
+  fs.writeFileSync(cookiePath, rawCookies, { mode: 0o640 });
+
+  // Unit check of parser & redactor
+  const parsed = parseFacebookNetscapeCookies(rawCookies);
+  assert.ok(parsed.content.includes(fakeFbSecret));
+  assert.ok(!parsed.content.includes(fakeOtherSecret));
+  assert.ok(!parsed.content.includes('example.org'));
+  assert.ok(parsed.secrets.includes(fakeFbSecret));
+  assert.ok(!redactSecrets(`Cookie: xs=${fakeFbSecret}; c_user=${fakeUserSecret}`).includes(fakeFbSecret));
+  assert.ok(!redactSecrets(`Set-Cookie: session=abc123\nxs=${fakeFbSecret}`).includes('abc123'));
+
+  // Disallow copyFile / cpSync (systemd kills bot on fchown)
+  const copySyncSpy = t.mock.method(fs, 'copyFileSync', () => { throw new Error('copyFileSync forbidden'); });
+  const copySpy = t.mock.method(fs, 'copyFile', () => { throw new Error('copyFile forbidden'); });
+  const cpSpy = t.mock.method(fs, 'cpSync', () => { throw new Error('cpSync forbidden'); });
+
+  // 1) Public Facebook video succeeds on first try WITHOUT cookies even when cookie path is set
+  const pub = fakeTools({ info: { title: 'Public', duration: 10 } });
+  const pubReading = await readVideo(
+    { kind: 'link', url: 'https://www.facebook.com/watch/?v=123' },
+    { tools: TOOLS, outDir: path.join(dir, 'pub'), facebookCookiesPath: cookiePath, runner: pub.runner, fetchImpl: noFetch },
+  );
+  assert.equal(pubReading.title, 'Public');
+  assert.ok(pub.calls.filter((c) => c.tool === 'yt-dlp').every((c) => !c.args.includes('--cookies')));
+
+  // 2) Non-Facebook video failing with login error NEVER uses Facebook cookies
+  const yt = fakeTools({ ytDlpError: 'ERROR: Sign in to confirm you are not a bot; use --cookies' });
+  await assert.rejects(
+    readVideo(
+      { kind: 'link', url: 'https://youtu.be/private' },
+      { tools: TOOLS, outDir: path.join(dir, 'yt'), facebookCookiesPath: cookiePath, runner: yt.runner, fetchImpl: noFetch },
+    ),
+    (err: unknown) => err instanceof VideoReadError && /cần đăng nhập/.test(err.message),
+  );
+  assert.equal(yt.calls.filter((c) => c.tool === 'yt-dlp').length, 1);
+  assert.ok(!yt.calls[0]!.args.includes('--cookies'));
+
+  // 3) Login-required Facebook group video retries with isolated temp 0600 cookie file and cleans everything up
+  const permalink = 'https://www.facebook.com/groups/sportsbook6vn/permalink/1589211963067879/';
+  const redirect = (async () => new Response(null, { status: 302, headers: { location: permalink } })) as unknown as typeof fetch;
+  let seenTempCookie: string | undefined;
+  let seenTempDir: string | undefined;
+  let seenTempMode: number | undefined;
+  let seenTempDirMode: number | undefined;
+  let seenTempContent = '';
+  const fbCalls: Array<readonly string[]> = [];
+  let ytDlpStep = 0;
+  const groupRunner: CommandRunner = {
+    async run(bin, args, runOpts) {
+      const tool = path.basename(bin);
+      if (tool === 'yt-dlp') {
+        fbCalls.push(args);
+        ytDlpStep += 1;
+        if (ytDlpStep === 1) {
+          assert.ok(!args.includes('--cookies'));
+          return { exitCode: 1, stdout: '', stderr: 'ERROR: [facebook] This video is only available for registered users. Use --cookies' };
+        }
+        const cookieIdx = args.indexOf('--cookies');
+        assert.ok(cookieIdx >= 0);
+        const cookieArg = args[cookieIdx + 1]!;
+        if (args.includes('--write-info-json')) {
+          seenTempCookie = cookieArg;
+          seenTempDir = path.dirname(cookieArg);
+          seenTempMode = fs.statSync(cookieArg).mode & 0o777;
+          seenTempDirMode = fs.statSync(seenTempDir).mode & 0o777;
+          seenTempContent = fs.readFileSync(cookieArg, 'utf8');
+          // Simulate yt-dlp overwriting the cookie file and embedding cookies in page.info.json
+          fs.writeFileSync(cookieArg, '# overwritten by yt-dlp\n');
+          fs.writeFileSync(
+            path.resolve(runOpts!.cwd!, 'page.info.json'),
+            JSON.stringify({
+              title: `Group video ${fakeFbSecret}`,
+              duration: 10,
+              http_headers: { Cookie: `c_user=${fakeUserSecret}; xs=${fakeFbSecret}` },
+            }),
+          );
+        } else {
+          fs.writeFileSync(path.resolve(runOpts!.cwd!, 'media.mp4'), 'video');
+        }
+        return { exitCode: 0, stdout: '', stderr: '' };
+      }
+      return fakeTools().runner.run(bin, args, runOpts);
+    },
+  };
+  const reading = await readVideo(
+    { kind: 'link', url: 'https://www.facebook.com/share/v/1STZ92Y5yU/' },
+    { tools: TOOLS, outDir, facebookCookiesPath: cookiePath, runner: groupRunner, fetchImpl: redirect },
+  );
+  assert.ok(seenTempCookie && seenTempDir);
+  assert.ok(!seenTempCookie!.startsWith(outDir));
+  assert.equal(seenTempMode, 0o600);
+  assert.equal(seenTempDirMode, 0o700);
+  assert.ok(seenTempContent.includes(fakeFbSecret));
+  assert.ok(!seenTempContent.includes(fakeOtherSecret));
+  assert.equal(fs.existsSync(seenTempCookie!), false);
+  assert.equal(fs.existsSync(seenTempDir!), false);
+  assert.equal(fs.readFileSync(cookiePath, 'utf8'), rawCookies);
+  assert.equal(fs.existsSync(path.join(outDir, 'page.info.json')), false);
+  assert.ok(!reading.title?.includes(fakeFbSecret));
+  assert.equal(fbCalls.length, 3);
+  assert.equal(copySyncSpy.mock.callCount(), 0);
+  assert.equal(copySpy.mock.callCount(), 0);
+  assert.equal(cpSpy.mock.callCount(), 0);
+
+  // 4) Expired cookie / not in group: clear Vietnamese error, temp deleted, stderr secrets scrubbed
+  let failTempDir: string | undefined;
+  const expiredRunner: CommandRunner = {
+    async run(_bin, args) {
+      const cookieIdx = args.indexOf('--cookies');
+      if (cookieIdx < 0) {
+        return { exitCode: 1, stdout: '', stderr: 'ERROR: registered users only; use --cookies' };
+      }
+      failTempDir = path.dirname(args[cookieIdx + 1]!);
+      return {
+        exitCode: 1,
+        stdout: '',
+        stderr: `ERROR: HTTP Error 403 Forbidden. Cookie: xs=${fakeFbSecret}; c_user=${fakeUserSecret}`,
+      };
+    },
+  };
+  await assert.rejects(
+    readVideo(
+      { kind: 'link', url: 'https://www.facebook.com/share/v/1STZ92Y5yU/' },
+      { tools: TOOLS, outDir: path.join(dir, 'expired'), facebookCookiesPath: cookiePath, runner: expiredRunner, fetchImpl: redirect },
+    ),
+    (err: unknown) =>
+      err instanceof VideoReadError
+      && /nhóm|hết hạn/.test(err.message)
+      && !err.message.includes(fakeFbSecret)
+      && !err.detail.includes(fakeFbSecret)
+      && !err.detail.includes(fakeUserSecret),
+  );
+  assert.ok(failTempDir && !fs.existsSync(failTempDir));
+
+  // 5) Missing or invalid cookie file: clear error without crashing
+  const loginOnlyRunner: CommandRunner = {
+    async run() {
+      return { exitCode: 1, stdout: '', stderr: 'ERROR: registered users only; use --cookies' };
+    },
+  };
+  await assert.rejects(
+    readVideo(
+      { kind: 'link', url: 'https://www.facebook.com/share/v/1STZ92Y5yU/' },
+      { tools: TOOLS, outDir: path.join(dir, 'missing'), facebookCookiesPath: path.join(dir, 'nope.txt'), runner: loginOnlyRunner, fetchImpl: redirect },
+    ),
+    (err: unknown) => err instanceof VideoReadError && /không đọc được file cookie/.test(err.message),
+  );
+  const badCookiePath = path.join(dir, 'bad.txt');
+  fs.writeFileSync(badCookiePath, `[{"name":"xs","value":"${fakeFbSecret}"}]`);
+  await assert.rejects(
+    readVideo(
+      { kind: 'link', url: 'https://www.facebook.com/share/v/1STZ92Y5yU/' },
+      { tools: TOOLS, outDir: path.join(dir, 'bad'), facebookCookiesPath: badCookiePath, runner: loginOnlyRunner, fetchImpl: redirect },
+    ),
+    (err: unknown) =>
+      err instanceof VideoReadError
+      && /không đúng định dạng Netscape/.test(err.message)
+      && !err.detail.includes(fakeFbSecret),
+  );
+
+  // Error classifier helpers
+  assert.equal(isLoginRequiredError('This video is only available for registered users'), true);
+  assert.equal(isLoginRequiredError('Video unavailable'), false);
+  assert.match(explainFacebookCookieFailure('account checkpoint required'), /checkpoint/);
+  assert.match(explainFacebookCookieFailure('please log in'), /hết hạn/);
+  assert.match(explainFacebookCookieFailure('HTTP Error 403'), /không ở trong nhóm/);
+});
+
+test('Facebook direct page fallback runs before cookie retry even on login errors', async (t) => {
+  const dir = tempDir(t);
+  const fetchImpl = (async (input: string | URL) => {
+    const url = String(input);
+    if (url.includes('fbcdn.net')) return new Response('video');
+    return new Response('"browser_native_sd_url":"https:\\/\\/video.xx.fbcdn.net\\/v.mp4"');
+  }) as unknown as typeof fetch;
+
+  // Without cookies configured: still downloads directly when the page exposes browser_native_sd_url.
+  const noCookieOut = path.join(dir, 'no-cookie');
+  const first = fakeTools({ ytDlpError: 'ERROR: This video is only available for registered users. Use --cookies' });
+  const r1 = await readVideo(
+    { kind: 'link', url: 'https://www.facebook.com/watch/?v=1' },
+    { tools: TOOLS, outDir: noCookieOut, runner: first.runner, fetchImpl },
+  );
+  assert.equal(r1.videoPath, path.join(noCookieOut, 'media.mp4'));
+  assert.equal(r1.incomplete, true);
+
+  // Even when the configured cookie file is missing/broken, the direct fallback succeeds first.
+  const brokenCookieOut = path.join(dir, 'broken-cookie');
+  const second = fakeTools({ ytDlpError: 'ERROR: This video is only available for registered users. Use --cookies' });
+  const r2 = await readVideo(
+    { kind: 'link', url: 'https://www.facebook.com/watch/?v=1' },
+    {
+      tools: TOOLS,
+      outDir: brokenCookieOut,
+      facebookCookiesPath: path.join(dir, 'missing-cookies.txt'),
+      runner: second.runner,
+      fetchImpl,
+    },
+  );
+  assert.equal(r2.videoPath, path.join(brokenCookieOut, 'media.mp4'));
+  assert.equal(r2.incomplete, true);
+});
+
+test('loadFeatureConfig validates THE_ASSISTANT_FACEBOOK_COOKIES and set-facebook-cookies.sh never prints cookie values', (t) => {
+  assert.throws(
+    () => loadFeatureConfig({ THE_ASSISTANT_FACEBOOK_COOKIES: 'relative/cookies.txt' }),
+    /must be an absolute path/,
+  );
+  assert.equal(
+    loadFeatureConfig({ THE_ASSISTANT_FACEBOOK_COOKIES: '/etc/the-assistant/facebook-cookies.txt' }).facebookCookiesPath,
+    '/etc/the-assistant/facebook-cookies.txt',
+  );
+
+  const script = path.resolve('deploy/set-facebook-cookies.sh');
+  const syntax = spawnSync('bash', ['-n', script], { encoding: 'utf8' });
+  assert.equal(syntax.status, 0, syntax.stderr);
+
+  const dir = tempDir(t);
+  const fakeSecret = 'TOP_SECRET_COOKIE_VALUE_XYZ123';
+  const validFile = path.join(dir, 'valid.txt');
+  fs.writeFileSync(validFile, [
+    '# Netscape HTTP Cookie File',
+    '.facebook.com\tTRUE\t/\tTRUE\t2147483647\tc_user\t123456789',
+    `#HttpOnly_.facebook.com\tTRUE\t/\tTRUE\t2147483647\txs\t${fakeSecret}`,
+    '.other.example\tTRUE\t/\tTRUE\t2147483647\tsid\tOTHER_SECRET_999',
+  ].join('\n') + '\n');
+
+  const checkOk = spawnSync('bash', [script, '--check', validFile], { encoding: 'utf8' });
+  assert.equal(checkOk.status, 0, checkOk.stderr);
+  assert.match(checkOk.stdout, /kept 2 facebook\.com cookie\(s\), skipped 1 other-domain/);
+  assert.ok(!checkOk.stdout.includes(fakeSecret) && !checkOk.stderr.includes(fakeSecret));
+
+  if (typeof process.getuid === 'function' && process.getuid() !== 0) {
+    const noSudo = spawnSync('bash', [script, validFile], { encoding: 'utf8' });
+    assert.notEqual(noSudo.status, 0);
+    assert.match(noSudo.stderr, /sudo/);
+  }
+
+  const badJson = path.join(dir, 'bad.json');
+  fs.writeFileSync(badJson, `[{"name":"xs","value":"${fakeSecret}"}]`);
+  const checkBad = spawnSync('bash', [script, '--check', badJson], { encoding: 'utf8' });
+  assert.notEqual(checkBad.status, 0);
+  assert.ok(!checkBad.stdout.includes(fakeSecret) && !checkBad.stderr.includes(fakeSecret));
 });

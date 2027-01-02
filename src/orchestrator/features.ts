@@ -37,6 +37,8 @@ export interface FeatureConfig {
   videoTools?: VideoTools;
   /** Where read videos are kept; unset = next to the bot's database. */
   videoLibraryDir?: string;
+  /** Optional absolute path to a Netscape cookies.txt file for login-required Facebook videos. */
+  facebookCookiesPath?: string;
 }
 
 type Env = Record<string, string | undefined>;
@@ -84,6 +86,10 @@ export function loadFeatureConfig(env: Env): FeatureConfig {
     || (worktrees ? path.join(path.dirname(worktrees), '.videos') : undefined);
   if (videoLibraryDir && !path.isAbsolute(videoLibraryDir)) {
     throw new Error('THE_ASSISTANT_VIDEO_LIBRARY_DIR must be an absolute path.');
+  }
+  const facebookCookiesPath = env.THE_ASSISTANT_FACEBOOK_COOKIES?.trim() || undefined;
+  if (facebookCookiesPath && !path.isAbsolute(facebookCookiesPath)) {
+    throw new Error('THE_ASSISTANT_FACEBOOK_COOKIES must be an absolute path.');
   }
   const specFile = env.THE_ASSISTANT_CLI_ADAPTERS?.trim();
   return {
@@ -134,6 +140,7 @@ export function loadFeatureConfig(env: Env): FeatureConfig {
     ...(driveRemote ? { driveRemote } : {}),
     ...(videoTools ? { videoTools } : {}),
     ...(videoLibraryDir ? { videoLibraryDir } : {}),
+    ...(facebookCookiesPath ? { facebookCookiesPath } : {}),
   };
 }
 
