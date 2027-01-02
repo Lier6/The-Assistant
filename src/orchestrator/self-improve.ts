@@ -2,13 +2,10 @@
  * The bot improving its own code: finds the problems it logged and what the owner had to do by hand,
  * has a worker fix one in a worktree, and checks the result itself. It never merges or deploys; the owner does.
  */
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { buildSanitizedSubprocessEnv } from '../adapters/types.ts';
-import { redactSecrets } from '../policy/redact.ts';
 import type { WorkdirPolicy } from '../policy/workdir.ts';
+import { runIsolated } from '../review/isolated-run.ts';
 import { commitWorktree, git, gitOk, lines } from '../review/worktree-diff.ts';
 import type { AssistantStore, WorktreeRecord } from '../store/sqlite-store.ts';
 
@@ -275,50 +272,15 @@ export interface TestRun {
 
 /** Runs the repository's own tests without the bot's secrets or home folder. */
 export function runOwnTests(cwd: string, signal?: AbortSignal): Promise<TestRun> {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'self-improve-home-'));
-  const who = { NAME: 'self-improve', EMAIL: 'self-improve@example.com' };
-  const env = {
-    ...buildSanitizedSubprocessEnv(),
-    HOME: home,
-    GIT_AUTHOR_NAME: who.NAME, GIT_AUTHOR_EMAIL: who.EMAIL, GIT_COMMITTER_NAME: who.NAME, GIT_COMMITTER_EMAIL: who.EMAIL,
-  };
-  for (const key of ['XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME']) delete (env as NodeJS.ProcessEnv)[key];
-  return new Promise((resolve) => {
-    const posix = process.platform !== 'win32';
-    const child = spawn('npm', ['test'], { cwd, env, detached: posix, shell: !posix, stdio: ['ignore', 'pipe', 'pipe'] });
-    let out = '';
-    const keep = (chunk: Buffer) => { out = (out + chunk.toString('utf8')).slice(-400_000); };
-    child.stdout.on('data', keep);
-    child.stderr.on('data', keep);
-    let reason = '';
-    const stop = (why: string) => {
-      reason ||= why;
-      try {
-        // The whole group: test runners start workers of their own.
-        if (posix && child.pid) process.kill(-child.pid, 'SIGKILL');
-        else child.kill('SIGKILL');
-      } catch {
-        // Already gone.
-      }
-    };
-    const timer = setTimeout(() => stop('hết thời gian chạy test'), TEST_TIMEOUT_MS);
-    const onAbort = () => stop('đã dừng');
-    if (signal?.aborted) onAbort();
-    signal?.addEventListener('abort', onAbort, { once: true });
-    const finish = (code: number | null, error = '') => {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onAbort);
-      fs.rmSync(home, { recursive: true, force: true });
-      const names = [...out.matchAll(/^\s*(?:✖|not ok \d+ -) (.+?)(?: \([\d.]+m?s\))?$/gm)]
+  return runIsolated('npm', ['test'], { cwd, timeoutMs: TEST_TIMEOUT_MS, shell: process.platform === 'win32', ...(signal ? { signal } : {}) })
+    .then(({ code, output, stopped }) => {
+      const names = [...output.matchAll(/^\s*(?:✖|not ok \d+ -) (.+?)(?: \([\d.]+m?s\))?$/gm)]
         .map((m) => m[1]!.trim())
         .filter((name) => name !== 'failing tests:');
       const failed = [...new Set(names)];
-      const passed = code === 0 && !reason && !error;
-      resolve({ passed, failed: passed ? [] : failed.length > 0 && !reason ? failed : [reason || error || `npm test thoát với mã ${code}`] });
-    };
-    child.on('error', (err) => finish(null, redactSecrets(err.message)));
-    child.on('close', (code) => finish(code));
-  });
+      const passed = code === 0 && !stopped;
+      return { passed, failed: passed ? [] : failed.length > 0 && !stopped ? failed : [stopped || `npm test thoát với mã ${code}`] };
+    });
 }
 
 export interface SelfCheck {

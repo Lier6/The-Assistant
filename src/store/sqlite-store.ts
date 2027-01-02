@@ -154,6 +154,17 @@ export interface TaskStats {
   workers: Array<{ worker: string; finished: number; completed: number }>;
 }
 
+/** How the branches a model wrote did in checks: CI runs, or the checks before a merge or PR. */
+export interface CheckStats {
+  model: string;
+  source: 'local' | 'ci';
+  branches: number;
+  /** Branches whose first checked commit passed everything. */
+  firstPass: number;
+  /** Failing commits over all branches: each one cost a fix. */
+  failedCommits: number;
+}
+
 export interface ThreadUsageBucketDetail {
   bucket: string;
   usedPercentTotal: number;
@@ -4083,6 +4094,99 @@ export class AssistantStore {
         .map(([worker, w]) => ({ worker, ...w }))
         .sort((a, b) => b.finished - a.finished),
     };
+  }
+
+  /** The model that did most of a task, or its CLI when no usage was recorded. */
+  private getTaskModel(taskId: string | null): string {
+    if (!taskId) return 'unknown';
+    const row = this.db
+      .prepare(
+        `SELECT COALESCE(
+           (SELECT model FROM claude_usage_events WHERE task_id = ?1 GROUP BY model ORDER BY SUM(output_tokens) DESC LIMIT 1),
+           (SELECT model FROM project_usage_events WHERE task_id = ?1 AND model IS NOT NULL ORDER BY id DESC LIMIT 1),
+           (SELECT r.worker_name FROM task_queue t JOIN runs r ON r.id = t.run_id WHERE t.id = ?1),
+           'unknown') AS model`,
+      )
+      .get(taskId) as unknown as { model: string };
+    return row.model;
+  }
+
+  recordCheckResult(input: {
+    worktreeId: string;
+    source: 'local' | 'ci';
+    workflow: string;
+    headSha: string;
+    passed: boolean;
+    recordedAt?: string;
+  }): void {
+    const wt = this.getWorktree(input.worktreeId);
+    if (!wt || !input.headSha) return;
+    this.db
+      .prepare(
+        `INSERT INTO check_results (worktree_id, source, workflow, head_sha, passed, model, recorded_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(worktree_id, source, workflow, head_sha) DO UPDATE SET passed = excluded.passed`,
+      )
+      .run(
+        wt.id, input.source, input.workflow, input.headSha, input.passed ? 1 : 0,
+        this.getTaskModel(wt.taskQueueId), input.recordedAt ?? nowIso(),
+      );
+  }
+
+  /** Commits in a row, newest first, on which this workflow failed. */
+  countFailingCommits(worktreeId: string, workflow: string): number {
+    const rows = this.db
+      .prepare(
+        `SELECT passed FROM check_results
+          WHERE worktree_id = ? AND source = 'ci' AND workflow = ? ORDER BY recorded_at DESC, rowid DESC`,
+      )
+      .all(worktreeId, workflow) as unknown as Array<{ passed: number }>;
+    const lastPass = rows.findIndex((r) => r.passed === 1);
+    return lastPass < 0 ? rows.length : lastPass;
+  }
+
+  /** Check results by model, scoped to a thread, a project folder, or everything. */
+  getCheckStats(options: { threadId?: string; workdir?: string; period?: ProjectUsagePeriod; nowMs?: number } = {}): CheckStats[] {
+    const where = ['1 = 1'];
+    const params: string[] = [];
+    if (options.threadId) {
+      where.push('w.thread_id = ?');
+      params.push(options.threadId);
+    } else if (options.workdir) {
+      where.push('(w.repo_workdir = ? OR w.project_id IN (SELECT id FROM projects WHERE workdir = ?))');
+      params.push(options.workdir, options.workdir);
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT c.worktree_id AS worktreeId, c.source, c.head_sha AS sha, c.passed, c.model, c.recorded_at AS at
+           FROM check_results c JOIN worktrees w ON w.id = c.worktree_id
+          WHERE ${where.join(' AND ')} ORDER BY c.recorded_at, c.rowid`,
+      )
+      .all(...params) as unknown as Array<{
+        worktreeId: string; source: 'local' | 'ci'; sha: string; passed: number; model: string; at: string;
+      }>;
+    const branches = new Map<string, { model: string; source: 'local' | 'ci'; at: string; commits: Map<string, boolean> }>();
+    for (const row of rows) {
+      const key = `${row.source}:${row.worktreeId}`;
+      // The first commit decides which model gets the branch; a later fix may come from another one.
+      const branch = branches.get(key) ?? { model: row.model, source: row.source, at: row.at, commits: new Map<string, boolean>() };
+      branch.commits.set(row.sha, (branch.commits.get(row.sha) ?? true) && row.passed === 1);
+      branches.set(key, branch);
+    }
+    const spanMs = options.period === '24h' ? 24 * 3_600_000 : options.period === '7d' ? 7 * 24 * 3_600_000 : Infinity;
+    const sinceMs = (options.nowMs ?? Date.now()) - spanMs;
+    const stats = new Map<string, CheckStats>();
+    for (const branch of branches.values()) {
+      if (Date.parse(branch.at) < sinceMs) continue;
+      const key = `${branch.source}:${branch.model}`;
+      const entry = stats.get(key) ?? { model: branch.model, source: branch.source, branches: 0, firstPass: 0, failedCommits: 0 };
+      const results = [...branch.commits.values()];
+      entry.branches += 1;
+      entry.firstPass += results[0] ? 1 : 0;
+      entry.failedCommits += results.filter((ok) => !ok).length;
+      stats.set(key, entry);
+    }
+    return [...stats.values()].sort((a, b) => b.branches - a.branches);
   }
 
   /** Claude usage by model, scoped to a thread, a project, or everything. */
