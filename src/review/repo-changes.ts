@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { redactSecrets } from '../policy/redact.ts';
-import { MAX_DIFF_CHARS, git as gitIn, gitOk as gitOkIn, isSensitive, lines } from './worktree-diff.ts';
+import { MAX_REVIEWED_DIFF_CHARS, clipDiff, git as gitIn, gitOk as gitOkIn, isSensitive, lines } from './worktree-diff.ts';
 
 const MAX_REPOS = 40;
 const MAX_HASHED_BYTES = 5 * 1024 * 1024;
@@ -163,14 +163,13 @@ export async function readRepoChange(
     const hasHead = (await git(before, ['rev-parse', '--verify', '-q', 'HEAD'])).code === 0;
     await diffOf([hasHead ? 'HEAD' : EMPTY_TREE], files.filter((f) => !untracked.has(f)));
     for (const file of files.filter((f) => untracked.has(f))) {
-      if (parts.join('').length > MAX_DIFF_CHARS) break;
+      if (parts.reduce((sum, p) => sum + p.length, 0) > MAX_REVIEWED_DIFF_CHARS) break;
       // Exit code 1 only means "files differ" for --no-index.
       parts.push((await git(before, ['diff', '--no-ext-diff', '--no-textconv', '--no-index', '--', '/dev/null', file])).stdout);
     }
   }
 
-  let diff = parts.join('');
+  const diff = parts.join('');
   if (!diff.trim() && hidden.size === 0) return null;
-  if (diff.length > MAX_DIFF_CHARS) diff = `${diff.slice(0, MAX_DIFF_CHARS)}\n... (diff truncated)\n`;
-  return { repo, name: path.basename(repo), diff: redactSecrets(diff), hidden: [...hidden] };
+  return { repo, name: path.basename(repo), diff: redactSecrets(clipDiff(diff, MAX_REVIEWED_DIFF_CHARS)), hidden: [...hidden] };
 }

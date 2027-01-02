@@ -11,8 +11,9 @@ import type { AssistantStore, TaskQueueRecord, WorktreeRecord } from '../store/s
 import type { EditRequests } from './edit-requests.ts';
 import type { GithubTaskRequest, ReviewComment } from './review-server.ts';
 import { findRepos, readRepoChange, snapshotRepos, type RepoChange, type RepoSnapshot } from './repo-changes.ts';
-import { readTreeDiff, readWorktreeDiff, snapshotTree } from './worktree-diff.ts';
-import { readVerdict } from './verdict.ts';
+import { splitDiffs, uniqueFiles, type DiffPart, type ReviewedFile, type SourceDiff } from './diff-parts.ts';
+import { MAX_REVIEWED_DIFF_CHARS, clipDiff, isClipped, keepOlderFiles, readTreeDiff, readWorktreeDiff, snapshotTree } from './worktree-diff.ts';
+import { mergeReviews, readVerdict, type PartReview } from './verdict.ts';
 
 export interface ReviewTargetHint {
   model?: string;
@@ -98,14 +99,20 @@ function buildReviewCandidates(
   return preferred && ready(preferred) ? [preferred, ...ordered.filter((c) => c !== preferred)] : ordered;
 }
 
-/** Diff characters sent to the reviewer in one go. */
-const MAX_REVIEW_CHARS = 100_000;
+/** Diff characters one reviewer gets; a longer change is split over several. */
+const MAX_PART_CHARS = 100_000;
+/** What does not fit in this many parts waits for the next review. */
+const MAX_PARTS = 6;
+/** Reviewers at work at the same time for one change. */
+const PARALLEL_PARTS = 2;
 const MAX_REVIEW_REPLY_CHARS = 6_000;
+const MAX_MERGED_REPLY_CHARS = 10_000;
 /** FAIL verdicts in a row after which the owner is asked whether to go on. */
 const MAX_FAILURES = 2;
 
 /** Without a bar for FAIL a reviewer always finds one more thing, and "review, fix" never ends. */
-function reviewPrompt(round: { previous: boolean; onlyNew: boolean }): string {
+function reviewPrompt(round: { previous: boolean; onlyNew: boolean; part: number; parts: number }): string {
+  const split = round.parts > 1;
   return [
     'Review the diff in the untrusted input for correctness bugs, security problems and missing tests.',
     'Read-only: do not edit files or run commands. Read the changed files in the checkout when the diff alone does not settle a point.',
@@ -115,23 +122,37 @@ function reviewPrompt(round: { previous: boolean; onlyNew: boolean }): string {
     'and you must have followed that input through the current code. Anything else is a suggestion: missing tests, style,',
     'unlikely input, anything you could not confirm. For a heuristic (pattern list, parser, classifier), one more input it',
     'misses is a suggestion unless people type it in ordinary use.',
+    ...(split
+      ? [
+          '',
+          `The change is too long for one reviewer: the diff you get is part ${round.part} of ${round.parts}, and "all_changed_files" lists`,
+          'every file of the change. Others review the other parts, so report only problems in the files of your part;',
+          'open the other files where you need them to follow the code.',
+        ]
+      : []),
     ...(round.previous
       ? [
           '',
-          'This change was reviewed before; "previous_review" is that review. Check each blocking finding in it against the',
-          'current code and repeat those that still hold. Drop a finding that turns out to be wrong.',
+          'This change was reviewed before; "previous_review" is that review.',
+          ...(round.part === 1
+            ? [
+                'Check each blocking finding in it against the current code and repeat those that still hold.',
+                'Drop a finding that turns out to be wrong.',
+              ]
+            : ['Another reviewer checks its findings: do not repeat them.']),
           ...(round.onlyNew
             ? [
-                'The diff holds only what changed since. Besides the old findings, only problems these changes introduce can block;',
+                'The diff holds only what changed since or was left unread then. Besides the old findings, only problems these',
+                'changes introduce can block;',
                 'a new remark about older code is a suggestion, unless it loses data or leaks a secret.',
               ]
             : []),
         ]
       : []),
     '',
-    'Put the review in "reply", in Vietnamese, at most 8 bullets. Start it with "VERDICT: FAIL" if there is a blocking finding,',
+    `Put the review in "reply", in Vietnamese, at most ${split ? 6 : 8} bullets. Start it with "VERDICT: FAIL" if there is a blocking finding,`,
     'otherwise with "VERDICT: PASS", even when there are suggestions. Blocking findings come first and start with "[Chặn]";',
-    'then at most 3 others: "[Hiếm]" for a real problem that only rare input or circumstances reach, saying when it happens,',
+    `then at most ${split ? 2 : 3} others: "[Hiếm]" for a real problem that only rare input or circumstances reach, saying when it happens,`,
     'and "[Góp ý]" for the rest. End every finding with "→ Đáng sửa: có" or "→ Đáng sửa: không" and a reason of a few words,',
     'weighing how often it happens and how bad it is against the code the fix adds. A finding not worth fixing cannot block.',
     'Use "[Chặn]" only for findings that still hold, not for fixed ones.',
@@ -180,24 +201,12 @@ export function createWorktreeFollowup(deps: ReviewDeps & { linkFor?: (worktreeI
       ...input,
       reviewId: `${input.runId}-review`,
       cwd: wt.worktreePath,
-      diffs: [{ source: wt.branchName, diff: newDiff ?? (await readWorktreeDiff(wt)).diff }],
+      diffs: [{ source: wt.branchName, diff: newDiff ?? (await readWorktreeDiff(wt, MAX_REVIEWED_DIFF_CHARS)).diff }],
       subject,
-      ...(tree ? { tree } : {}),
+      ...(tree ? { snapshot: { tree, older: newDiff !== null ? reviewedTree! : wt.baseSha } } : {}),
       onlyNew: newDiff !== null,
     });
   };
-}
-
-/** Largest per-diff limit that keeps the total within budget; what short diffs leave goes to the long ones. */
-export function reviewCharLimit(lengths: readonly number[], budget = MAX_REVIEW_CHARS): number {
-  let left = budget;
-  const sorted = [...lengths].sort((a, b) => a - b);
-  for (const [i, length] of sorted.entries()) {
-    const share = Math.floor(left / (sorted.length - i));
-    if (length > share) return share;
-    left -= length;
-  }
-  return budget;
 }
 
 /** Agents end the branches they create in a folder of repositories with the id of their task. */
@@ -241,7 +250,7 @@ export function createRepoFollowup(deps: ReviewDeps & {
       if (changes.length === 0) return;
       deps.store.appendTaskReview(input.runId, `Diff: changes of this turn in ${changes.map((c) => c.repo).join(', ')}`);
       if (deps.linkFor) {
-        const links = changes.map((c) => `🔎 Review diff \`${c.name}\`: <${deps.linkFor!(c)}>`);
+        const links = changes.map((c) => `🔎 Review diff \`${c.name}\`: <${deps.linkFor!({ ...c, diff: clipDiff(c.diff) })}>`);
         await deps.send(input.channelId, links.join('\n').slice(0, 1900));
       }
       if (!deps.autoReview) return;
@@ -259,18 +268,109 @@ export function createRepoFollowup(deps: ReviewDeps & {
   };
 }
 
-async function reviewDiffs(
-  deps: ReviewDeps,
-  input: FollowupInput & {
-    reviewId: string;
-    cwd: string;
-    diffs: Array<{ source: string; diff: string }>;
-    /** What earlier reviews are looked up by; without it every review stands alone. */
-    subject?: string;
-    tree?: string;
-    onlyNew: boolean;
-  },
-): Promise<void> {
+interface ReviewInput extends FollowupInput {
+  reviewId: string;
+  cwd: string;
+  diffs: SourceDiff[];
+  /** What earlier reviews are looked up by; without it every review stands alone. */
+  subject?: string;
+  /** The files as they are now, and the older tree the diff was made against. */
+  snapshot?: { tree: string; older: string };
+  onlyNew: boolean;
+}
+
+/** Runs the reviewers of one change. A CLI that is out of quota is skipped for all later parts. */
+function createPartReviewer(deps: ReviewDeps, input: ReviewInput, previousReview: string | null, parts: readonly DiffPart[]) {
+  const candidates = buildReviewCandidates(deps, input.workerName, (deps.nowFn ?? Date.now)());
+  const outOfQuota: string[] = [];
+  const allFiles = uniqueFiles(parts.flatMap((p) => p.files)).map(fileLabel).join('\n');
+  let lastTried = candidates[0]!.key;
+
+  const review = async (part: DiffPart, index: number): Promise<WorkerExecutionResult> => {
+    const partId = parts.length > 1 ? `${input.reviewId}-p${index + 1}` : input.reviewId;
+    let lastErr: unknown;
+    for (const [i, candidate] of candidates.entries()) {
+      if (outOfQuota.includes(candidate.key)) continue;
+      lastTried = candidate.key;
+      let targetHint: ReviewTargetHint | undefined;
+      if (deps.resolveReviewTarget) {
+        try {
+          targetHint = await deps.resolveReviewTarget(candidate.key);
+        } catch {
+          targetHint = undefined;
+        }
+      }
+      try {
+        return await deps.adapterRegistry.resolve(candidate.resolveArg).execute({
+          runId: i === 0 ? partId : `${partId}-${candidate.key}`,
+          ...(targetHint?.model ? { model: targetHint.model } : {}),
+          ...(targetHint?.groupId ? { groupId: targetHint.groupId } : {}),
+          prompt: reviewPrompt({
+            previous: previousReview !== null, onlyNew: input.onlyNew, part: index + 1, parts: parts.length,
+          }),
+          cwd: input.cwd,
+          mode: 'plan',
+          allowEdits: false,
+          conversational: true,
+          allowPlainTextChatFallback: true,
+          untrustedInputs: [
+            ...part.diffs.map((d) => ({ label: 'worktree_diff', source: d.source, content: d.diff })),
+            ...(parts.length > 1 ? [{ label: 'all_changed_files', source: 'git', content: allFiles }] : []),
+            ...(previousReview !== null ? [{ label: 'previous_review', source: 'auto-review', content: previousReview }] : []),
+          ],
+        });
+      } catch (err) {
+        lastErr = err;
+        if (!isAutoReviewQuotaFailure(err)) break;
+        if (outOfQuota.includes(candidate.key)) continue;
+        outOfQuota.push(candidate.key);
+        const next = candidates.slice(i + 1).find((c) => !outOfQuota.includes(c.key));
+        if (next) {
+          deps.onLog?.(
+            'warn',
+            'auto_review_cli_failover',
+            `Auto-review on "${candidate.key}" hit quota/rate limit; trying next CLI "${next.key}".`,
+          );
+        }
+      }
+    }
+    throw lastErr ?? new Error(`Các CLI review đều hết quota: ${outOfQuota.join(', ')}`);
+  };
+  return { review, candidates, outOfQuota, lastTried: () => lastTried };
+}
+
+/** Like Promise.allSettled over `work`, with at most `limit` running at a time. */
+async function settleAll<T, R>(items: readonly T[], limit: number, work: (item: T, index: number) => Promise<R>): Promise<PromiseSettledResult<R>[]> {
+  const settled: PromiseSettledResult<R>[] = [];
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const index = next;
+      next += 1;
+      [settled[index]] = await Promise.allSettled([work(items[index]!, index)]);
+    }
+  }));
+  return settled;
+}
+
+const fileLabel = (f: ReviewedFile): string => `${f.source}: ${f.file ?? '(không rõ tên)'}`;
+
+/** What the next review may take as read; null when it has to start from the whole diff. */
+async function readSoFar(deps: ReviewDeps, input: ReviewInput, unread: readonly ReviewedFile[]): Promise<string | null> {
+  if (!input.snapshot || input.diffs.some((d) => isClipped(d.diff))) return null;
+  const { tree, older } = input.snapshot;
+  if (unread.length === 0) return tree;
+  if (unread.some((f) => f.file === null)) return null;
+  try {
+    return await keepOlderFiles(input.cwd, tree, older, unread.map((f) => f.file!));
+  } catch (err) {
+    const reason = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 300);
+    deps.onLog?.('warn', 'review_snapshot_failed', `Cannot record the unread files of run ${input.runId}: ${reason}`);
+    return null;
+  }
+}
+
+async function reviewDiffs(deps: ReviewDeps, input: ReviewInput): Promise<void> {
   const diffs = input.diffs.filter((d) => d.diff.trim());
   // Every review leaves one auto_review_* line, so a round that went wrong can be traced in the log.
   const about = `run=${input.runId} subject=${input.subject ?? 'none'}`;
@@ -278,119 +378,94 @@ async function reviewDiffs(
     deps.onLog?.('info', 'auto_review_skipped', `${about} reason=nothing_new`);
     return;
   }
-  const limit = reviewCharLimit(diffs.map((d) => d.diff.length));
-  const cut = diffs.filter((d) => d.diff.length > limit).map((d) => d.source);
-
   const previous = input.subject ? deps.store.getReviewState(input.subject) : null;
+  const { parts, unread: tooLong } = splitDiffs(diffs, MAX_PART_CHARS, MAX_PARTS);
+  const reviewer = createPartReviewer(deps, input, previous?.review ?? null, parts);
+  const startedAt = Date.now();
+  const settled = await settleAll(parts, PARALLEL_PARTS, reviewer.review);
+  const { outOfQuota } = reviewer;
 
-  const candidates = buildReviewCandidates(deps, input.workerName, (deps.nowFn ?? Date.now)());
-  const failedQuotaDrivers: string[] = [];
-  let result: WorkerExecutionResult | undefined;
-  let lastErr: unknown;
-  let lastCandidateKey = candidates[0]!.key;
-
-  for (let i = 0; i < candidates.length; i += 1) {
-    const candidate = candidates[i]!;
-    lastCandidateKey = candidate.key;
-
-    let targetHint: ReviewTargetHint | undefined;
-    if (deps.resolveReviewTarget) {
-      try {
-        targetHint = await deps.resolveReviewTarget(candidate.key);
-      } catch {
-        targetHint = undefined;
-      }
-    }
-
-    try {
-      result = await deps.adapterRegistry.resolve(candidate.resolveArg).execute({
-        runId: i === 0 ? input.reviewId : `${input.reviewId}-${candidate.key}`,
-        ...(targetHint?.model ? { model: targetHint.model } : {}),
-        ...(targetHint?.groupId ? { groupId: targetHint.groupId } : {}),
-        prompt: reviewPrompt({ previous: previous !== null, onlyNew: input.onlyNew }),
-        cwd: input.cwd,
-        mode: 'plan',
-        allowEdits: false,
-        conversational: true,
-        allowPlainTextChatFallback: true,
-        untrustedInputs: [
-          ...diffs.map((d) => ({ label: 'worktree_diff', source: d.source, content: d.diff.slice(0, limit) })),
-          ...(previous ? [{ label: 'previous_review', source: 'auto-review', content: previous.review }] : []),
-        ],
-      });
-      break;
-    } catch (err) {
-      lastErr = err;
-      const isQuota = isAutoReviewQuotaFailure(err);
-      const nextCandidate = candidates[i + 1];
-      if (isQuota) {
-        failedQuotaDrivers.push(candidate.key);
-        if (nextCandidate) {
-          deps.onLog?.(
-            'warn',
-            'auto_review_cli_failover',
-            `Auto-review on "${candidate.key}" hit quota/rate limit; trying next CLI "${nextCandidate.key}".`,
-          );
-          continue;
-        }
-      }
-      break;
-    }
-  }
-
-  if (!result) {
-    const reason = redactSecrets(lastErr instanceof Error ? lastErr.message : String(lastErr)).slice(0, 500);
+  const done = settled.flatMap((s) => (s.status === 'fulfilled' ? [s.value] : []));
+  const failed = settled.find((s) => s.status === 'rejected');
+  const failReason = failed
+    ? redactSecrets(failed.reason instanceof Error ? failed.reason.message : String(failed.reason)).slice(0, 500)
+    : '';
+  if (failed) {
     deps.onLog?.(
       'warn',
-      'auto_review_failed',
-      `${about} cli=${lastCandidateKey} outOfQuota=${failedQuotaDrivers.join(',') || 'none'} reason=${reason}`,
+      done.length === 0 ? 'auto_review_failed' : 'auto_review_part_failed',
+      `${about} cli=${reviewer.lastTried()} outOfQuota=${outOfQuota.join(',') || 'none'} reason=${failReason}`,
     );
-    if (failedQuotaDrivers.length > 1 && failedQuotaDrivers.length === candidates.length) {
+  }
+  if (failed && done.length === 0) {
+    if (outOfQuota.length > 1 && outOfQuota.length === reviewer.candidates.length) {
       await deps.send(
         input.channelId,
-        `⚠️ **Chưa auto-review được**, đã thử các CLI (${failedQuotaDrivers.join(' → ')}) nhưng đều hết quota/giới hạn: ${reason}`,
+        `⚠️ **Chưa auto-review được**, đã thử các CLI (${outOfQuota.join(' → ')}) nhưng đều hết quota/giới hạn: ${failReason}`,
       );
-    } else if (failedQuotaDrivers.length > 0 && lastCandidateKey !== failedQuotaDrivers[failedQuotaDrivers.length - 1]) {
+    } else if (outOfQuota.length > 0 && reviewer.lastTried() !== outOfQuota.at(-1)) {
       await deps.send(
         input.channelId,
-        `⚠️ **Chưa auto-review được**, diff này chưa ai soát (${lastCandidateKey} lỗi sau khi ${failedQuotaDrivers.join(', ')} hết quota): ${reason}`,
+        `⚠️ **Chưa auto-review được**, diff này chưa ai soát (${reviewer.lastTried()} lỗi sau khi ${outOfQuota.join(', ')} hết quota): ${failReason}`,
       );
     } else {
-      await deps.send(input.channelId, `⚠️ **Chưa auto-review được**, diff này chưa ai soát: ${reason}`);
+      await deps.send(input.channelId, `⚠️ **Chưa auto-review được**, diff này chưa ai soát: ${failReason}`);
     }
-    throw lastErr;
+    throw failed.reason;
   }
 
-  const review = redactSecrets((result.handoff.reply || result.handoff.summary).trim()).slice(0, MAX_REVIEW_REPLY_CHARS);
-  const { verdict, source, blocking, overruled } = readVerdict(result.handoff, review);
+  const partReviews = settled.map((s): PartReview => {
+    const handoff = s.status === 'fulfilled' ? s.value.handoff : null;
+    const text = handoff ? redactSecrets((handoff.reply || handoff.summary).trim()).slice(0, MAX_REVIEW_REPLY_CHARS) : '';
+    return { review: text, verdict: readVerdict(handoff ?? {}, text) };
+  });
+  const merged = partReviews.length === 1 ? partReviews[0]! : mergeReviews(partReviews);
+  const { verdict, source, blocking, overruled } = merged.verdict;
+  let review = merged.review.slice(0, MAX_MERGED_REPLY_CHARS);
+  // A part without a verdict was not reviewed, whatever the others say.
+  const unclear = parts.filter((_, i) => !partReviews[i]!.verdict.verdict);
+  const unread = uniqueFiles([...unclear.flatMap((p) => p.files), ...tooLong]);
+
   // An unclear review neither counts as a failure nor clears the earlier ones.
   const failures = verdict === 'PASS' ? 0 : (previous?.failures ?? 0) + (verdict === 'FAIL' ? 1 : 0);
-  if (input.subject && verdict) {
-    // A diff that was cut has unread parts, so the next review must get all of it again.
-    deps.store.saveReviewState(input.subject, { failures, review, reviewedTree: cut.length === 0 ? input.tree ?? null : null });
+  // The first part checks the earlier findings; until it has, they stand.
+  const keep = previous && !partReviews[0]!.verdict.verdict ? previous.review : null;
+  if (input.subject && unclear.length < parts.length) {
+    const reviewedTree = await readSoFar(deps, input, unread);
+    const kept = keep === null ? review : verdict ? `${review}\n${keep}` : keep;
+    deps.store.saveReviewState(input.subject, { failures, review: kept, reviewedTree });
   } else if (input.subject && !previous) {
     // Keep what it said; the diff does not count as reviewed. Earlier findings are never replaced by an unclear review.
     deps.store.saveReviewState(input.subject, { failures, review, reviewedTree: null });
   }
+  const reviewers = [...new Set(done.map((r) => r.adapter))].join(', ');
   deps.onLog?.(
     verdict && !overruled ? 'info' : 'warn',
     verdict ? 'auto_review_done' : 'auto_review_unclear',
-    `${about} cli=${result.adapter} verdict=${verdict ?? 'none'} source=${source} blocking=${blocking} failures=${failures}` +
-      ` previous=${previous ? 'yes' : 'no'} diffChars=${diffs.reduce((sum, d) => sum + d.diff.length, 0)} cut=${cut.length}` +
-      ` ms=${result.durationMs}${overruled ? ' overruled=PASS' : ''}` +
+    `${about} cli=${reviewers} verdict=${verdict ?? 'none'} source=${source} blocking=${blocking} failures=${failures}` +
+      ` previous=${previous ? 'yes' : 'no'} diffChars=${diffs.reduce((sum, d) => sum + d.diff.length, 0)}` +
+      ` parts=${parts.length} unread=${unread.length} ms=${Date.now() - startedAt}${overruled ? ' overruled=PASS' : ''}` +
       (verdict ? '' : ` reply=${JSON.stringify(review.slice(0, 300))}`),
   );
   const stop = verdict === 'FAIL' && failures >= MAX_FAILURES ? `\n${stopNote(failures)}` : '';
-  const via = failedQuotaDrivers.length > 0
-    ? ` *(${result.adapter} — tự chuyển sau khi ${failedQuotaDrivers.join(', ')} hết quota)*`
-    : ` *(${result.adapter})*`;
+  const via = outOfQuota.length > 0
+    ? ` *(${reviewers} — tự chuyển sau khi ${outOfQuota.join(', ')} hết quota)*`
+    : ` *(${reviewers})*`;
+  const names = unread.map((f) => `\`${f.file ?? f.source}\``);
+  const shownNames = names.slice(0, 12).join(', ') + (names.length > 12 ? ` và ${names.length - 12} file nữa` : '');
   const note = [
-    ...(cut.length > 0 ? [`\n⚠️ Diff dài, mới soát phần đầu của: ${cut.join(', ')}.`] : []),
+    ...(parts.length > 1 && unread.length === 0 ? [`\n📚 Diff dài, đã chia ${parts.length} phần và soát đủ mọi file.`] : []),
+    ...(parts.length > 1 && unread.length > 0
+      ? [`\n⚠️ Diff dài, **chưa soát**: ${shownNames}${failReason ? ` (${failReason.slice(0, 150)})` : ''}. ` +
+          (input.snapshot ? 'Lần review sau sẽ soát tiếp phần này.' : 'Bạn nhắn bot rà riêng các file này.')]
+      : []),
     ...(overruled ? ['\n⚠️ Reviewer ghi PASS nhưng vẫn nêu lỗi [Chặn], nên tính là FAIL.'] : []),
-    ...(verdict ? [] : ['\n⚠️ Reviewer không ghi rõ PASS hay FAIL, nên lần này không được tính. Bạn đọc nội dung bên dưới để quyết định.']),
+    ...(verdict ? [] : [parts.length > 1
+      ? '\n⚠️ Có phần chưa có kết luận, nên lần này chưa tính là PASS.'
+      : '\n⚠️ Reviewer không ghi rõ PASS hay FAIL, nên lần này không được tính. Bạn đọc nội dung bên dưới để quyết định.']),
   ].join('');
   // Before sending: a Discord error must not hide the findings from the next turn.
-  deps.store.appendTaskReview(input.runId, `Auto-review (${result.adapter}):${note}${stop}\n${review}`);
+  deps.store.appendTaskReview(input.runId, `Auto-review (${reviewers}):${note}${stop}\n${review}`);
   const text = `🧐 **Auto-review**${via}${note}\n${review}${stop}`;
   for (const part of splitDiscordMarkdown(text)) await deps.send(input.channelId, part);
 }

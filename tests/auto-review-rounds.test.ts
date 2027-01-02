@@ -8,6 +8,7 @@ import path from 'node:path';
 import { AdapterRegistry } from '../src/adapters/registry.ts';
 import type { WorkerExecutionResult, WorkerTaskInput } from '../src/adapters/types.ts';
 import { normalizeHandoffObject } from '../src/adapters/types.ts';
+import { splitDiffs } from '../src/review/diff-parts.ts';
 import { readVerdict } from '../src/review/verdict.ts';
 import { createRepoFollowup, createWorktreeFollowup } from '../src/review/worktree-followup.ts';
 import { AssistantStore } from '../src/store/sqlite-store.ts';
@@ -30,16 +31,19 @@ function fixture() {
   const asked: WorkerTaskInput[] = [];
   const sent: string[] = [];
   const logs: string[] = [];
-  let next: string | Error = 'VERDICT: PASS';
+  type Reply = string | Error;
+  let next: Reply | ((diff: string) => Reply) = 'VERDICT: PASS';
   const reviewer = {
     name: 'claude-code-cli',
     async execute(task: WorkerTaskInput): Promise<WorkerExecutionResult> {
       asked.push(task);
-      if (next instanceof Error) throw next;
+      const diff = task.untrustedInputs!.filter((u) => u.label === 'worktree_diff').map((u) => u.content).join('');
+      const reply = typeof next === 'function' ? next(diff) : next;
+      if (reply instanceof Error) throw reply;
       return {
         adapter: 'claude-code-cli', exitCode: 0, durationMs: 1,
         handoff: {
-          schemaVersion: 1, source: 'claude-code-cli', status: 'ok', summary: 'ok', reply: next,
+          schemaVersion: 1, source: 'claude-code-cli', status: 'ok', summary: 'ok', reply,
           touchedFiles: [], commands: [], actions: [], verifyStatus: 'SKIPPED',
         },
       };
@@ -56,7 +60,7 @@ function fixture() {
   let runs = 0;
   return {
     root, git, write, store, deps, asked, sent, logs,
-    review: async (reply: string | Error) => {
+    review: async (reply: Reply | ((diff: string) => Reply)) => {
       next = reply;
       await followup({ worktreeId: wt.id, channelId: 'c1', runId: `r${(runs += 1)}`, workerName: 'claude-cli' });
     },
@@ -123,17 +127,94 @@ test('changes a review did not cover are sent again', async () => {
     fx.write('b.txt', 'second\n');
     await fx.review('VERDICT: PASS');
     assert.match(fx.input('worktree_diff'), /\+first[\s\S]*\+second/, 'the failed review covered nothing');
-
-    fx.write('long.txt', 'long line\n'.repeat(12_000));
-    await fx.review('VERDICT: PASS');
-    assert.match(fx.sent.at(-1)!, /mới soát phần đầu/);
-    fx.write('long.txt', 'short\n');
-    await fx.review('VERDICT: PASS');
-    assert.match(fx.input('worktree_diff'), /\+first/, 'whole diff again after a cut one');
-    assert.doesNotMatch(fx.asked.at(-1)!.prompt, /only what changed since/);
   } finally {
     fx.cleanup();
   }
+});
+
+/** A file whose diff fills most of a part. */
+const long = (word: string) => `${word} line\n`.repeat(9_000);
+const filesIn = (task: WorkerTaskInput) =>
+  [...task.untrustedInputs!.filter((u) => u.label === 'worktree_diff').map((u) => u.content).join('').matchAll(/^diff --git a\/(\S+)/gm)].map((m) => m[1]);
+
+test('a long change is split so that every file is reviewed, and read only once', async () => {
+  const fx = fixture();
+  try {
+    for (const name of ['b', 'c', 'd']) fx.write(`${name}.txt`, long(name));
+    await fx.review((diff) => (diff.includes('+d line')
+      ? 'VERDICT: FAIL\n- [Góp ý] tên biến\n- [Chặn] d.txt crash → Đáng sửa: có'
+      : 'VERDICT: PASS\n- [Hiếm] ít gặp'));
+    assert.deepEqual(fx.asked.map(filesIn), [['b.txt'], ['c.txt'], ['d.txt']]);
+    assert.match(fx.asked[1]!.prompt, /part 2 of 3/);
+    assert.match(fx.input('all_changed_files'), /b\.txt\n.*c\.txt\n.*d\.txt/);
+    const message = fx.sent.join('\n');
+    assert.match(message, /chia 3 phần và soát đủ mọi file/);
+    assert.match(message, /VERDICT: FAIL\n- \[Chặn\] d\.txt crash[\s\S]*\[Hiếm\][\s\S]*\[Góp ý\] tên biến/, 'most serious first');
+    assert.match(fx.logs.at(-1)!, /auto_review_done .*verdict=FAIL .*blocking=1 failures=1 .*parts=3 unread=0/);
+
+    fx.write('d.txt', `${long('d')}fixed\n`);
+    await fx.review('VERDICT: PASS');
+    assert.equal(fx.asked.length, 4, 'only what changed since, in one go');
+    assert.match(fx.input('worktree_diff'), /\+fixed/);
+    assert.match(fx.input('previous_review'), /d\.txt crash/);
+    assert.doesNotMatch(fx.asked.at(-1)!.prompt, /too long for one reviewer/);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('a part that failed is no PASS, and only its files come back in the next review', async () => {
+  const fx = fixture();
+  try {
+    fx.write('a.txt', 'v1\n');
+    await fx.review('VERDICT: FAIL\n- [Chặn] lỗi cũ');
+    for (const name of ['b', 'c', 'd']) fx.write(`${name}.txt`, long(name));
+    await fx.review((diff) => (diff.includes('+b line') ? new Error('timed out') : 'VERDICT: PASS'));
+    assert.match(fx.sent.at(-1)!, /chưa soát\*\*: `b\.txt` \(timed out\)[\s\S]*chưa tính là PASS/);
+    assert.match(fx.logs.at(-1)!, /auto_review_unclear .*verdict=none .*failures=1 .*parts=3 unread=1/);
+
+    await fx.review('VERDICT: FAIL\n- [Chặn] lỗi mới');
+    assert.deepEqual(filesIn(fx.asked.at(-1)!), ['b.txt']);
+    assert.match(fx.input('previous_review'), /lỗi cũ/, 'the part that was to check the old finding failed');
+    assert.match(fx.sent.at(-1)!, /FAIL 2 lần liên tiếp/);
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('what is too long for all parts is reviewed the next time, generated files last', async () => {
+  const fx = fixture();
+  try {
+    fx.write('a.lock', long('lock'));
+    for (let i = 1; i <= 6; i += 1) fx.write(`f${i}.txt`, long(`f${i}`));
+    await fx.review('VERDICT: PASS');
+    assert.equal(fx.asked.length, 6);
+    assert.match(fx.sent.at(-1)!, /chưa soát\*\*: `a\.lock`\. Lần review sau sẽ soát tiếp/);
+    await fx.review('VERDICT: PASS');
+    assert.deepEqual(fx.asked.slice(6).map(filesIn), [['a.lock']]);
+    await fx.review('VERDICT: PASS');
+    assert.equal(fx.asked.length, 7, 'nothing left');
+  } finally {
+    fx.cleanup();
+  }
+});
+
+test('splitDiffs loses nothing and names the file of every piece', () => {
+  const file = (name: string, body: string) => `diff --git a/${name} b/${name}\n--- a/${name}\n+++ b/${name}\n@@ -1 +1,99 @@\n${body}`;
+  const body = Array.from({ length: 300 }, (_, i) => `+line ${i}\n`).join('');
+  const diff = file('small.ts', '+x\n') + file('big one.ts', body) + file('wide.js', `+${'w'.repeat(2_500)}\n`);
+  const { parts, unread } = splitDiffs([{ source: 'r', diff }], 1_000, 99);
+  const texts = parts.flatMap((p) => p.diffs.map((d) => d.diff));
+  assert.ok(texts.every((t) => t.length <= 1_000 && t.startsWith('diff --git ')));
+  const all = texts.join('');
+  for (let i = 0; i < 300; i += 1) assert.ok(all.includes(`+line ${i}\n`));
+  assert.equal(all.match(/w{20,}/g)!.join('').length, 2_500);
+  assert.deepEqual([...new Set(parts.flatMap((p) => p.files.map((f) => f.file)))], ['small.ts', 'big one.ts', 'wide.js']);
+  assert.deepEqual(unread, []);
+
+  const short = [{ source: 'x', diff: 'one' }, { source: 'y', diff: 'two' }];
+  assert.deepEqual(splitDiffs(short, 1_000, 99).parts.map((p) => p.diffs), [short], 'short diffs stay together');
+  assert.deepEqual(splitDiffs([{ source: 'r', diff }], 1_000, 1).unread.map((f) => f.file), ['big one.ts', 'wide.js']);
 });
 
 test('repositories edited outside a worktree keep their rounds per thread', async () => {

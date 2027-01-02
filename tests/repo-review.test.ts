@@ -15,7 +15,7 @@ import { PolicyGate } from '../src/policy/policy-gate.ts';
 import { loadWorkdirPolicy } from '../src/policy/workdir.ts';
 import { findRepos, readRepoChange, snapshotRepos } from '../src/review/repo-changes.ts';
 import { ReviewServer } from '../src/review/review-server.ts';
-import { createRepoFollowup, reviewCharLimit } from '../src/review/worktree-followup.ts';
+import { createRepoFollowup } from '../src/review/worktree-followup.ts';
 import { AssistantStore } from '../src/store/sqlite-store.ts';
 
 const gitIn = (dir: string) => (...args: string[]) =>
@@ -240,12 +240,6 @@ test('agy receives the diff of a review, once and only as untrusted data', async
   const contents = frames.filter(Boolean).map((f) => JSON.parse(f).message.content as string);
   assert.match(contents[0]!, /\[TRUSTED_TASK\]\nReview it[\s\S]*\n<UNTRUSTED_DATA_\w+> label="worktree_diff" source="one"\n\+changed line\n/);
   assert.equal(contents.at(-1), 'already wrapped');
-});
-
-test('short diffs leave their unused share to the long ones', () => {
-  assert.equal(reviewCharLimit([29_000, 60_000], 100_000), 100_000);
-  assert.equal(reviewCharLimit([10, 500], 100), 90);
-  assert.equal(reviewCharLimit([500, 500], 100), 50);
 });
 
 test('commits of a task running alongside are left to that task', async () => {
