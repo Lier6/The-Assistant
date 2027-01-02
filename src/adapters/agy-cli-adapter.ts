@@ -1,3 +1,4 @@
+import { toolTarget } from '../activity.ts';
 import { wrapWorkerPrompt } from '../orchestrator/prompt-envelope.ts';
 import { redactSecrets } from '../policy/redact.ts';
 import { gatedWorkerEnv } from '../policy/preexec-gate.ts';
@@ -294,6 +295,12 @@ export function detectUnsupportedCliFlag(
     return '--effort';
   }
   return null;
+}
+
+/** The command or file of a tool step in the agy stream, when it gives one. */
+function streamToolTarget(line: string): string {
+  const rec = JSON.parse(line) as { step_update?: { tool_info?: unknown }; tool_call?: unknown; input?: unknown; args?: unknown };
+  return toolTarget(rec.step_update?.tool_info ?? rec.tool_call ?? rec.input ?? rec.args);
 }
 
 export function extractStreamProgressDetail(line: string): string | null {
@@ -1156,7 +1163,7 @@ export class AgyCliAdapter implements WorkerAdapter {
             onStdoutLine: (line: string) => {
               const detail = extractStreamProgressDetail(line);
               if (detail) {
-                task.onProgress!(detail);
+                task.onProgress!(detail, `[agy] ${detail} ${streamToolTarget(line)}`);
               }
             },
           }

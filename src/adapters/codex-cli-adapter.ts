@@ -1,3 +1,4 @@
+import { toolTarget } from '../activity.ts';
 import { wrapWorkerPrompt } from '../orchestrator/prompt-envelope.ts';
 import { gatedWorkerEnv } from '../policy/preexec-gate.ts';
 import { redactSecrets } from '../policy/redact.ts';
@@ -67,7 +68,7 @@ function parseCodexJsonlLine(
     turnFailed: boolean;
     errorObjects: unknown[];
   },
-  onProgress?: (detail: string) => void,
+  onProgress?: (detail: string, full?: string) => void,
 ): void {
   const trimmed = line.trim();
   if (!trimmed.startsWith('{')) return;
@@ -91,7 +92,7 @@ function parseCodexJsonlLine(
     const item = event.item as { type?: unknown } | undefined;
     const itemType = typeof item?.type === 'string' ? item.type : '';
     if (itemType === 'command_execution' || itemType === 'file_change' || itemType === 'mcp_tool_call') {
-      onProgress?.(`[codex] ${itemType}`);
+      onProgress?.(`[codex] ${itemType}`, `[codex] ${itemType}: ${toolTarget(item)}`);
     }
     return;
   }

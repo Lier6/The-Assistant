@@ -118,7 +118,7 @@ export interface ExecuteTaskInput {
   untrustedInputs?: readonly UntrustedTaskInput[];
   conversational?: boolean;
   allowPlainTextChatFallback?: boolean;
-  onProgress?: (detail: string) => void;
+  onProgress?: (detail: string, full?: string) => void;
   notifyChannelId?: string;
   dryRun?: boolean;
   signal?: AbortSignal;

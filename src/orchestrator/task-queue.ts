@@ -125,6 +125,7 @@ import {
 } from '../context/index.ts';
 import { normalizeClaudeModel } from '../adapters/claude-code-cli-adapter.ts';
 import type { RadarSandboxManager } from '../policy/radar-sandbox.ts';
+import { logActivity } from '../activity.ts';
 import { redactSecrets } from '../policy/redact.ts';
 import { isPathInsideRoot, resolveContainedWorkdir, type WorkdirPolicy } from '../policy/workdir.ts';
 import {
@@ -384,6 +385,7 @@ interface PendingFollowupTarget {
 }
 
 interface ActiveTaskState {
+  lastLoggedStep?: string;
   taskId: string;
   threadId: string | null;
   channelId: string | null;
@@ -957,8 +959,12 @@ export class SingleFlightTaskQueue {
     void approved;
   }
 
-  reportTaskProgress(taskId: string, detail: string): void {
+  reportTaskProgress(taskId: string, detail: string, full = detail): void {
     const active = this.activeTasks.get(taskId);
+    if (active?.lastLoggedStep !== full) {
+      logActivity('task_step', `${taskId} ${full}`);
+      if (active) active.lastLoggedStep = full;
+    }
     if (!active || active.finalized) return;
     if (!active.progressMessageId || !this.notifier?.editChannelMessage) return;
     const targetChannelId = active.threadId ?? active.channelId;
@@ -2687,12 +2693,15 @@ export class SingleFlightTaskQueue {
     }
   }
 
-  /** Saves what needs no approval, puts the rest on a review card, and says nothing when there is neither. */
+  /**
+   * Saves what needs no approval, puts the rest on a review card, and says nothing in the thread when
+   * there is neither. Returns what it did, for the log and `/learn auto:status`.
+   */
   private async finishAutoLearn(
     task: TaskQueueRecord,
     project: ProjectRecord,
     found: { memoryItems: string[]; userItems: string[]; lessonItems: LearnBundleLessonItem[] },
-  ): Promise<void> {
+  ): Promise<string> {
     const record: AutoLearnRecord = {
       id: `auto_${crypto.randomBytes(6).toString('hex')}`,
       projectId: project.id,
@@ -2766,13 +2775,34 @@ export class SingleFlightTaskQueue {
         this.skillProposals.scheduleAutoSkillProposeIfEligible({ verifiedSavedCount: savedLessons, fallbackChannelId: channelId });
       }
     }
-    if (pendingNotes.length + found.userItems.length + pendingLessons.length > 0) {
+    const pending = pendingNotes.length + found.userItems.length + pendingLessons.length;
+    if (pending > 0) {
       await this.postLearnBundle(task, project, channelId, {
         memoryItems: pendingNotes,
         userItems: found.userItems,
         lessonItems: pendingLessons,
       });
     }
+    const saved = record.notes.length + savedLessons;
+    const proposed = found.memoryItems.length + found.userItems.length + found.lessonItems.length;
+    if (proposed === 0) return 'không có gì mới đáng lưu';
+    return [
+      `lưu ${record.notes.length} ghi chú, ${savedLessons} bài học`,
+      ...(pending > 0 ? [`${pending} mục chờ duyệt`] : []),
+      ...(proposed > saved + pending ? [`${proposed - saved - pending} mục đã có sẵn hoặc không lưu được`] : []),
+    ].join('; ');
+  }
+
+  /** The automatic /learn runs of the last day, newest first, each with its result. */
+  private describeAutoLearns(): string {
+    const nowMs = this.nowFn();
+    const runs = this.store.listTasksSince(new Date(nowMs - 24 * 3_600_000).toISOString()).filter((task) => this.isAutoLearn(task));
+    const icon: Partial<Record<TaskQueueRecord['status'], string>> = { completed: '✅', failed: '❌', cancelled: '⏹️' };
+    return runs.map((task) => {
+      const result = task.status === 'completed' ? task.resultSummary : task.lastError;
+      const at = Math.floor(Date.parse(task.createdAt) / 1000);
+      return `${icon[task.status] ?? '⏳'} <t:${at}:t> <#${task.threadId}>: ${truncate(redactSecrets(result ?? task.status).replace(/\s+/g, ' '), 200)}`;
+    }).join('\n');
   }
 
   private async postLearnBundle(
@@ -3487,7 +3517,7 @@ export class SingleFlightTaskQueue {
         }
         if (auto !== 'status') setAutoLearnEnabled(this.store, auto === 'on');
         return {
-          content: `🎓 Tự học đang **${isAutoLearnEnabled(this.store) ? 'bật' : 'tắt'}**. Đã chạy ${countAutoLearns(this.store, this.nowFn())}/${AUTO_LEARN_DAILY_LIMIT} lượt trong 24 giờ qua.`,
+          content: `🎓 Tự học đang **${isAutoLearnEnabled(this.store) ? 'bật' : 'tắt'}**. Đã chạy ${countAutoLearns(this.store, this.nowFn())}/${AUTO_LEARN_DAILY_LIMIT} lượt trong 24 giờ qua.${auto === 'status' ? `\n${this.describeAutoLearns()}` : ''}`.trimEnd(),
           ephemeral: true,
         };
       }
@@ -6339,8 +6369,8 @@ export class SingleFlightTaskQueue {
           ...(task.source === 'discord:learn' ? { deferLessonPersistence: true } : {}),
           conversational: isThreadChat,
           allowPlainTextChatFallback: isThreadChat,
-          onProgress: (detail) => {
-            this.reportTaskProgress(task.id, detail);
+          onProgress: (detail, full) => {
+            this.reportTaskProgress(task.id, detail, full);
           },
           ...(targetChannelId ? { notifyChannelId: targetChannelId } : {}),
           signal: controller.signal,
@@ -6596,9 +6626,11 @@ export class SingleFlightTaskQueue {
               ...(l.scope?.trim().toLowerCase() === 'global' ? { scope: 'global' } : {}),
             }));
             if (this.isAutoLearn(task)) {
-              if (projectRecord && task.threadId) {
-                await this.finishAutoLearn(task, projectRecord, { memoryItems, userItems, lessonItems });
-              }
+              const learned = projectRecord && task.threadId
+                ? await this.finishAutoLearn(task, projectRecord, { memoryItems, userItems, lessonItems })
+                : 'thread không còn thuộc project nào';
+              this.store.updateTaskStatus(task.id, 'completed', { resultSummary: learned });
+              this.onLog('info', 'auto_learn_done', `Task ${task.id} in thread ${task.threadId}: ${learned}`);
               return;
             }
             await this.finalizeProgressCard(active, 'completed', '🎓 Đã rút trích đề xuất học từ phiên.', undefined, worktreeCard);

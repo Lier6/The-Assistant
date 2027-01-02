@@ -22,7 +22,7 @@ Every feature and setting in detail. `THE_ASSISTANT_*` settings go in the env fi
 - **One session per CLI in each thread:** whether the bot picks the model or you pin one for a turn, the CLI that runs resumes its own session in that thread. A CLI new to the thread gets the full context and the earlier turns. When an old session is gone (its worktree was cleaned up, the CLI deleted it), the bot starts a new one within the same turn.
 - **Per-project memory:** notes from finished tasks go to `projects/<project-id>/MEMORY.md` beside the shared `MEMORY.md` (6,000 characters each), so cleaning up a worktree never loses them. Each note carries the date it was saved, so the newer one wins; preferences that hold in every project still go to the shared file. When the file is full, the oldest notes move to `MEMORY.archive.md`. Each new session gets its project's notes and the lessons saved in the core; past 2,500 characters of notes, only rules, the newest notes and the relevant ones are sent (archived ones included), with the file paths so the CLI can read the rest. A note starting with `[rule]` is always sent, even when the request does not mention it (up to 1,200 characters, newest first). When a thread continues, its running session also gets notes it has not seen: ones another thread just saved, or ones that match the new message.
 - **Self-tuning memory:** the CLI reports which notes helped with a task, and the bot keeps that request with the note (`MEMORY.usage.json`), so the note is found again when a later request uses other words (only your own words are kept, four or more; attachment, file and video blocks are dropped). After every 15 new notes, a tidy task merges notes that repeat or update each other and retires expired ones. The bot skips changes that add unknown numbers, touch rules, retire a note that has helped, or make a note harder to find for earlier requests. Originals always stay in `MEMORY.retired.md`; tidy right away with `/memory maintain action:tidy`, revert with `action:untidy`.
-- **Learns by itself (`/learn` on its own):** once a thread has rested for about an hour with nothing running or waiting, and something went wrong in it since its last `/learn` (you pressed Stop or undid an edit, tests failed, an auto-review failed, a merge or PR was held by its checks), the bot runs `/learn` there on the `low` tier. Switching models and `/compact` do not count, and neither does anything older than 14 days. It reads only the part of the thread after the last `/learn`, runs at most 6 times in 24 hours for the whole bot, and gives way as soon as you have a task. It never opens an approval card for commands; a run that fails is tried again after 24 hours. Project notes and verified lessons are saved right away with a one-line notice and an **Undo** button that removes only what that run added (merged or edited items stay). Habits, `[global]` notes and unverified lessons wait on a card. With nothing to save, the bot stays silent. On by default; `/learn auto:off` turns it off, `auto:status` shows it.
+- **Learns by itself (`/learn` on its own):** once a thread has rested for about an hour with nothing running or waiting, and something went wrong in it since its last `/learn` (you pressed Stop or undid an edit, tests failed, an auto-review failed, a merge or PR was held by its checks), the bot runs `/learn` there on the `low` tier. Switching models and `/compact` do not count, and neither does anything older than 14 days. It reads only the part of the thread after the last `/learn`, runs at most 6 times in 24 hours for the whole bot, and gives way as soon as you have a task. It never opens an approval card for commands; a run that fails is tried again after 24 hours. Project notes and verified lessons are saved right away with a one-line notice and an **Undo** button that removes only what that run added (merged or edited items stay). Habits, `[global]` notes and unverified lessons wait on a card. With nothing to save, the bot stays silent. On by default; `/learn auto:off` turns it off, `auto:status` shows the result of each run of the last 24 hours.
 - **Improves its own code (`/improve`):** the bot gathers its own errors and what you had to do by hand in the last 14 days (pressing Stop or Undo, running `/compact`, tasks that ended with failing tests, failed auto-reviews, merges held by their checks), picks one point worth fixing (or what you name in `focus`), fixes it in a worktree of its own repository, then **runs the whole test suite itself**. A change is held back when tests fail, when it brings no new test, edits existing tests, or touches command approval, safety or deployment code. The bot never merges or deploys: it sends you the description and the branch to merge. With `action:auto-on` it does this by itself when idle, at most once every 7 days and only when an error or a manual step was seen 3 times or more; `action:status` lists them and how much each merged change reduced its own.
 - **Lightweight and private:** Node.js 24 with **0 npm packages**, outbound-only connection to Discord (no open ports unless you opt in to the GitHub webhook), your own `agy` / `claude` / `codex` accounts, and mobile-friendly rules in `config/SOUL.example.md` (each step in its own `Bước 1: …` card, each command in its own code block with a **📋 Copy** button that returns the raw command, plus a 1-line Context & Quota Guard).
 
@@ -259,6 +259,27 @@ Then restart the bot: `systemctl --user restart the-assistant`, or `sudo systemc
 - **Links inside code** (between `` ` `` marks) are not opened. Later messages in the same thread wait while a short video is read.
 
 ---
+
+## Activity log
+
+Everything the bot does goes to the service log, one JSON line each (`ts`, `level`, `eventType`, `message`, sometimes `runId`). Secrets, Discord tokens and the signature of review links are masked; long text is cut.
+
+| `eventType` | What it records |
+| --- | --- |
+| `owner_message`, `owner_command`, `owner_button`, `owner_approval`, `owner_proposal`, `owner_stop` | what you asked for; the `…_done` / `…_failed` line holds the result |
+| `task_status`, `run_status`, `run_result` | a task changing state and why; the files a run touched, its commands and tests |
+| `task_step` | each step of the CLI, with the command or file name |
+| `program_run` | programs the bot starts (CLIs, core, git…): exit code and time |
+| `discord_call` | messages and cards sent or edited, with the result; calls that failed |
+| `approval`, `proposal`, `worktree`, `project`, `thread`, `state`, `model_cooldown`, `lesson_project`, `memory_file` | approval cards, proposals, worktrees, settings, sessions, resting models, lessons, memory files |
+
+```bash
+journalctl --user -u the-assistant --since today -o cat
+journalctl --user -u the-assistant -o cat | grep task_1a2b3c            # one task from start to end
+journalctl --user -u the-assistant -f -o cat | grep -E 'owner_|task_status'  # live
+```
+
+Drop `--user` for the system service. What a CLI prints is not in the log, and neither are messages in channels the bot does not serve.
 
 ## VS Code and Terminal
 
