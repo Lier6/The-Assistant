@@ -4,6 +4,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { redactSecrets } from '../policy/redact.ts';
 import type { WorkdirPolicy } from '../policy/workdir.ts';
 import { runIsolated } from '../review/isolated-run.ts';
 import { commitWorktree, git, gitOk, lines } from '../review/worktree-diff.ts';
@@ -138,8 +139,8 @@ function mostFrequent(found: Map<string, Problem>): Problem[] {
 
 /**
  * What the owner had to do or put up with although nothing was logged as an error: stopping a task,
- * compacting a thread, failed tests and reviews. Picking the model is left out: alternating models
- * to check each other's work is a way of working, not a problem.
+ * compacting a thread, undoing an edit, failed tests, reviews and checks before a merge. Picking the
+ * model is left out: alternating models to check each other's work is a way of working, not a problem.
  */
 export function listOwnerSignals(store: AssistantStore, sinceMs: number): Problem[] {
   const since = new Date(sinceMs).toISOString();
@@ -174,6 +175,15 @@ export function listOwnerSignals(store: AssistantStore, sinceMs: number): Proble
     } else {
       add('tests_failed: task xong nhưng test hỏng', log.createdAt, byRun.get(log.runId ?? '')?.prompt);
     }
+  }
+  for (const log of store.listLogsByType(['checkpoint_undo'], since)) {
+    const id = /\bcp_[0-9a-f]+/.exec(log.message)?.[0];
+    const raw = id && store.getDaemonState(`checkpoint:${id}`);
+    const taskId = raw ? (JSON.parse(raw) as { taskId?: string }).taskId : undefined;
+    add('owner_undid: bạn bấm Hoàn tác phần bot vừa sửa', log.createdAt, taskId && store.getTask(taskId)?.prompt);
+  }
+  for (const log of store.listLogsByType(['review_merge_held', 'review_pr_held'], since)) {
+    add('checks_failed: bị dừng ở bước kiểm tra trước khi merge/PR', log.createdAt);
   }
   return mostFrequent(found);
 }
@@ -225,7 +235,7 @@ export function buildSelfImprovePrompt(focus: string): string {
     focus
       ? `The owner asks for this improvement: ${focus}`
       : 'Pick the ONE problem from the "own_problems" data that costs the owner most and that this code can fix. Skip problems caused by settings, quota or the network, and ones already fixed in the code or in "earlier_changes". An earlier change that did not reduce its problem needs another cause, not the same fix again.',
-    'The owner_*, review_failed and tests_failed problems are not errors: they count what the owner had to do by hand or got back unfinished. Ask why it was needed and remove that reason. Never lower such a count by hiding the signal, logging less or making the action harder, and never make a costlier model the default: that is the owner\'s choice.',
+    'The owner_*, review_failed, tests_failed and checks_failed problems are not errors: they count what the owner had to do by hand or got back unfinished. Ask why it was needed and remove that reason. Never lower such a count by hiding the signal, logging less or making the action harder, and never make a costlier model the default: that is the owner\'s choice.',
     'The examples quote private requests: never copy them into code, tests, docs or commit messages.',
     'Find the root cause in the code before changing anything. Make the smallest change that fixes it; no refactoring, renaming or extra features.',
     'Add a test that fails without the change. Never delete or loosen an existing test.',

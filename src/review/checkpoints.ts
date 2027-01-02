@@ -35,6 +35,8 @@ interface TurnRecord {
   files: number;
   skipped: number;
   status: 'done' | 'undone';
+  /** The task that made the edit; /improve looks at what was undone. */
+  taskId?: string;
   kept?: string[];
 }
 
@@ -124,7 +126,7 @@ export class Checkpoints {
     const files = (await this.changed(before.dir, before.tree, after.tree)).length;
     const rec: TurnRecord = {
       id: `cp_${crypto.randomBytes(6).toString('hex')}`,
-      dir: before.dir, before: before.tree, after: after.tree, files, skipped: after.skipped, status: 'done',
+      dir: before.dir, before: before.tree, after: after.tree, files, skipped: after.skipped, status: 'done', taskId,
     };
     // Refs keep the trees from being collected; the time sorts them.
     const ref = `refs/turns/${String(Date.now()).padStart(15, '0')}-${rec.id}`;
