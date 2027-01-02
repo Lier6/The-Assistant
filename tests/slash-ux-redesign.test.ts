@@ -21,6 +21,7 @@ import {
 import { TheAssistantOrchestrator } from '../src/orchestrator/orchestrator.ts';
 import { TaskExecutionEngine } from '../src/orchestrator/execution-engine.ts';
 import { resolveProjectMemoryPath } from '../src/context/index.ts';
+import { projectMemoryScope } from '../src/orchestrator/project-origin.ts';
 import { SingleFlightTaskQueue } from '../src/orchestrator/task-queue.ts';
 import { buildThreadHistory } from '../src/orchestrator/thread-history.ts';
 import { PolicyGate } from '../src/policy/policy-gate.ts';
@@ -567,6 +568,13 @@ test('/compact saves checkpoint & resets session, buildThreadHistory injects che
                 tags: ['discord', 'ux'],
                 verified: true,
               },
+              {
+                title: 'zlib needs maxOutputLength of at least 1',
+                content: 'inflateRawSync throws when maxOutputLength is 0, so keep the limit at 1 for empty zip entries.',
+                tags: ['nodejs'],
+                verified: true,
+                scope: 'global',
+              },
             ],
           },
         };
@@ -660,6 +668,13 @@ test('/compact saves checkpoint & resets session, buildThreadHistory injects che
       JSON.stringify(m.payload).includes('panel:learn:approve_all:'),
     );
     assert.ok(learnCardMsg, 'Expected /learn review card to be posted');
+    const learnCardText = JSON.stringify(learnCardMsg.payload);
+    assert.match(learnCardText, /Bài học code \(2\)/);
+    assert.match(learnCardText, /subcommands\*\* \(📁 chỉ Demo\)/);
+    assert.match(learnCardText, /at least 1\*\* \(🌐 mọi project\)/);
+    assert.doesNotMatch(learnCardText, /Bài học Core/);
+    const learnTask = store.listTasks(10).find((t) => t.source === 'discord:learn')!;
+    assert.match(learnTask.prompt, /"scope": "global"/);
     const approveBtn = (learnCardMsg.payload as DiscordMessagePayload).components[0].components[0] as { custom_id: string };
     const bundleId = parsePanelCustomId(approveBtn.custom_id)!.target!;
 
@@ -675,7 +690,11 @@ test('/compact saves checkpoint & resets session, buildThreadHistory injects che
     });
     assert.equal(approveRes.accepted, true);
     assert.ok(fs.readFileSync(resolveProjectMemoryPath(store.listProjects()[0]!.id, memoryPath), 'utf8').includes('table tiếng Việt'));
-    assert.equal(recordedLessons.length, 1);
+    assert.deepEqual(
+      recordedLessons.map((l) => l.scope),
+      [projectMemoryScope(store.listProjects()[0]!), 'global'],
+    );
+    assert.match(JSON.stringify(approveRes.updatedCard), /bài học code \(1 cho mọi project, 1 chỉ Demo\)/);
 
     // 3. /run workflow:grill stays plan mode, /run workflow:goal uses bound project mode
     await queue.handleSlashCommand({

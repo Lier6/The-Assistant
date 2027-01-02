@@ -3473,7 +3473,7 @@ export interface LearnReviewCardInput {
   projectName?: string | null;
   memoryItems: readonly string[];
   userItems: readonly string[];
-  lessonItems: ReadonlyArray<{ title: string; content: string; tags: readonly string[]; verified: boolean }>;
+  lessonItems: ReadonlyArray<{ title: string; content: string; tags: readonly string[]; verified: boolean; scope?: string }>;
   status?: 'pending' | 'applied' | 'rejected';
   decidedBy?: string | null;
   summaryNote?: string | null;
@@ -3499,10 +3499,15 @@ export function buildLearnReviewCardPayload(input: LearnReviewCardInput): Discor
   }
   if (input.lessonItems.length > 0) {
     fields.push({
-      name: `📘 Bài học Core (${input.lessonItems.length})`,
+      name: `📘 Bài học code (${input.lessonItems.length})`,
       value: truncate(
         input.lessonItems
-          .map((l) => `• **${redactSecrets(l.title)}**: ${truncate(redactSecrets(l.content), 220)}`)
+          .map((l) => {
+            const where = l.scope === 'global' || !input.projectName
+              ? '🌐 mọi project'
+              : `📁 chỉ ${truncate(redactSecrets(input.projectName), 60)}`;
+            return `• **${redactSecrets(l.title)}** (${where}): ${truncate(redactSecrets(l.content), 220)}`;
+          })
           .join('\n'),
         950,
       ),
@@ -3554,7 +3559,7 @@ export function buildLearnReviewCardPayload(input: LearnReviewCardInput): Discor
               {
                 type: 2,
                 style: 1,
-                label: '📘 Chỉ lưu Lesson',
+                label: '📘 Chỉ lưu bài học',
                 custom_id: buildPanelCustomId('learn', 'approve_lessons', input.bundleId),
                 disabled: lessonCount === 0,
               },

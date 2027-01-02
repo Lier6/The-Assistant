@@ -3213,7 +3213,8 @@ export class SingleFlightTaskQueue {
         'Rà soát lại các lượt hội thoại gần đây trong `thread_history` của phiên này để rút trích các quy ước, sửa lỗi hoặc bài học tái sử dụng được:',
         '- Đặt quyết định kèm lý do, quy tắc, lệnh đã chạy được và cách đã thử nhưng hỏng của project (<= 280 chars, tối đa 3 mục, đọc riêng vẫn hiểu) vào `memoryProposals`; quy tắc phải luôn tuân theo thì bắt đầu bằng `[rule] `, mục chủ máy nói áp dụng cho mọi project thì bắt đầu bằng `[global] `.',
         '- Đặt các thói quen lâu dài của chủ máy (nếu có rõ ràng) vào `habitProposals`.',
-        '- Đặt các bài học kỹ thuật / engineering patterns đã kiểm chứng (tối đa 2 mục gồm `title`, `content`, `tags`, `verified`) vào `lessonProposals`.',
+        '- Đặt các bài học kỹ thuật / engineering patterns đã kiểm chứng (tối đa 2 mục gồm `title`, `content`, `tags`, `verified`) vào `lessonProposals`. Bài học về ngôn ngữ, thư viện, framework hay công cụ mà project khác cũng dùng được thì thêm `"scope": "global"` và viết không kèm tên file, tên hàm của project này.',
+        '- Điều chỉ đúng với project này (nghiệp vụ, file, quy ước riêng) thì ghi vào `memoryProposals`, không đưa vào `lessonProposals`. Mỗi ý chỉ nằm ở một chỗ; không có bài học code nào thì để `lessonProposals` rỗng.',
         ...(focus ? [`Tập trung rút trích về: ${focus}`] : []),
         'Không sửa file, không tự ghi nhớ — hệ thống sẽ gửi thẻ duyệt lên Discord. Nếu không có gì mới đáng lưu, trả mảng rỗng và giải thích ngắn trong `reply`.',
       ].join('\n');
@@ -6276,6 +6277,7 @@ export class SingleFlightTaskQueue {
               content: l.content,
               tags: [...(l.tags ?? [])],
               verified: Boolean(l.verified),
+              ...(l.scope?.trim().toLowerCase() === 'global' ? { scope: 'global' } : {}),
             }));
             await this.finalizeProgressCard(active, 'completed', '🎓 Đã rút trích đề xuất học từ phiên.', undefined, worktreeCard);
             const totalItems = memoryItems.length + userItems.length + lessonItems.length;
@@ -7763,6 +7765,7 @@ export class SingleFlightTaskQueue {
       let savedMem = 0;
       let savedUser = 0;
       let savedLessons = 0;
+      let savedShared = 0;
 
       if (saveMem) {
         const memoryProject = bundle.projectId ? this.store.getProject(bundle.projectId) : null;
@@ -7796,18 +7799,20 @@ export class SingleFlightTaskQueue {
         } else {
           const project = bundle.projectId ? this.store.getProject(bundle.projectId) : null;
           for (const lesson of bundle.lessonItems) {
+            const shared = lesson.scope === 'global';
             try {
               const saved = await this.coreAdapter.recordLearning({
                 title: lesson.title,
                 content: lesson.content,
                 tags: lesson.tags,
                 verified: lesson.verified,
-                ...(project ? { scope: projectMemoryScope(project) } : {}),
+                ...(shared ? { scope: 'global' } : project ? { scope: projectMemoryScope(project) } : {}),
               });
-              if (project && saved.saved !== false && saved.entry?.id) {
+              if (project && !shared && saved.saved !== false && saved.entry?.id) {
                 this.store.setLessonProject(saved.entry.id, project.id);
               }
               savedLessons += 1;
+              if (shared || !project) savedShared += 1;
             } catch (err) {
               notes.push(`Lesson "${lesson.title}" lỗi: ${redactSecrets(err instanceof Error ? err.message : String(err))}`);
             }
@@ -7816,7 +7821,7 @@ export class SingleFlightTaskQueue {
       }
 
       const summaryNote = [
-        `Đã lưu: **${savedMem}** MEMORY.md • **${savedUser}** USER.md • **${savedLessons}** bài học Core.`,
+        `Đã lưu: **${savedMem}** MEMORY.md • **${savedUser}** USER.md • **${savedLessons}** bài học code${savedLessons > 0 ? ` (${savedShared} cho mọi project, ${savedLessons - savedShared} chỉ ${redactSecrets(projectName ?? 'project này')})` : ''}.`,
         ...notes.slice(0, 3),
       ].join('\n');
       this.store.updateLearnBundleStatus(bundleId, 'applied', {

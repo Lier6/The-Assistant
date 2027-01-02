@@ -57,7 +57,7 @@ Xóa worktree còn file chưa commit, file bị ignore (như `.env`) hoặc comm
 
 | Lệnh | Tác dụng |
 | --- | --- |
-| `/learn [focus]` | rút trích ghi chú cá nhân, thói quen và bài học kỹ thuật từ thread thành thẻ bấm duyệt trước khi lưu. |
+| `/learn [focus]` | rút trích ghi chú cá nhân, thói quen và bài học kỹ thuật từ thread thành thẻ bấm duyệt trước khi lưu. Bài học code dùng được ở mọi project; điều riêng của project nằm lại trong project. |
 | `/improve [run\|status\|auto-on\|auto-off] [focus]` | bot tìm và sửa một lỗi trong code của chính nó trên nhánh riêng; bạn duyệt và triển khai. |
 | `/memory <view\|add\|edit\|find\|profile\|maintain>` | quản lý `MEMORY.md`, tìm hội thoại cũ (`find`), hồ sơ `USER.md` (`profile`), và bảo trì bài học của **the Core** (`maintain`). |
 | `/skills <list\|audit\|candidates\|propose\|review\|preview\|decide>` | xem và duyệt các hướng dẫn kỹ năng (skill) tái sử dụng. `audit` liệt kê skill trùng hoặc nên chuyển về project (chỉ đọc); `decide` có `scope:project\|shared`. |

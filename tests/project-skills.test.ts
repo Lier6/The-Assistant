@@ -273,6 +273,12 @@ test('Origin: worker cannot claim another project scope when no projectId is bou
   await orch.recordSessionLessons(run1.id, [
     { title: 'Scratch lesson', content: 'Keep local scratch note.', verified: true, scope: 'project:weather' },
     { title: 'Global lesson', content: 'Applies everywhere.', verified: true, scope: 'GLOBAL' },
+  ] as never, { projectScope: 'project:scratch', projectId: s.webshop.id });
+  assert.deepEqual([...s.store.getLessonProjects(['l_1', 'l_2']).keys()], ['l_1'], 'a shared lesson belongs to no project');
+
+  const run3 = s.store.createRun({ taskTitle: 'unverified global', workerName: 'agy-cli' });
+  await orch.recordSessionLessons(run3.id, [
+    { title: 'Guess', content: 'Maybe true everywhere.', verified: false, scope: 'global' },
   ] as never, { projectScope: 'project:scratch' });
 
   const run2 = s.store.createRun({ taskTitle: 'unbound no scope', workerName: 'agy-cli' });
@@ -283,6 +289,7 @@ test('Origin: worker cannot claim another project scope when no projectId is bou
   assert.deepEqual(recorded, [
     { title: 'Scratch lesson', scope: 'project:scratch' },
     { title: 'Global lesson', scope: 'global' },
+    { title: 'Guess', scope: 'project:scratch' },
     { title: 'Unscoped lesson', scope: undefined },
   ]);
   assert.equal(resolveCandidateOrigin(s.store, { scope: 'project:scratch' }).project, null);
