@@ -9,8 +9,7 @@ const KV_SECRET_RE = /\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|PRIVATE_KEY)
 const NON_SECRET_KV_KEY_RE = /^(?:token_?(?:count|budget|limit|usage)s?|(?:max|min|prompt|completion|input|output|total)_?tokens?)$/i;
 const PRIVATE_KEY_BLOCK_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
 const EXTRA_SECRET_PREFIX_RE = /\b(?:pk|ghu|ghs|glpat|xoxb|xoxp)[-_A-Za-z0-9]{12,}\b/g;
-const COOKIE_HEADER_RE = /\b(Cookie|Set-Cookie)\s*:\s*[^\r\n]+/gi;
-const FB_COOKIE_KV_RE = /\b(c_user|xs|datr|fr|sb|i_user)\s*=\s*[^;\s"'`,]+/gi;
+const COOKIE_HEADER_RE = /\b(Cookie|Set-Cookie):[ \t]+([A-Za-z0-9_.-]+=[^;\r\n"'`]+(?:;[ \t]*[^;\r\n"'`]+)*)/gi;
 
 function hasSecretKvAssignment(input: string): boolean {
   KV_SECRET_RE.lastIndex = 0;
@@ -87,8 +86,7 @@ export function redactSecrets(input: string): string {
     .replace(KV_SECRET_RE, (full, key: string, sep: string) =>
       NON_SECRET_KV_KEY_RE.test(key) ? full : `${key}${sep}[REDACTED]`,
     )
-    .replace(COOKIE_HEADER_RE, '$1: [REDACTED]')
-    .replace(FB_COOKIE_KV_RE, '$1=[REDACTED]');
+    .replace(COOKIE_HEADER_RE, '$1: [REDACTED]');
   return redactHomePath(scrubbed);
 }
 

@@ -786,6 +786,41 @@ test('Facebook cookie fallback: tries without cookies first, isolates temp 0600 
   assert.match(explainFacebookCookieFailure('HTTP Error 403'), /không ở trong nhóm/);
 });
 
+test('Facebook direct page fallback runs before cookie retry even on login errors', async (t) => {
+  const dir = tempDir(t);
+  const fetchImpl = (async (input: string | URL) => {
+    const url = String(input);
+    if (url.includes('fbcdn.net')) return new Response('video');
+    return new Response('"browser_native_sd_url":"https:\\/\\/video.xx.fbcdn.net\\/v.mp4"');
+  }) as unknown as typeof fetch;
+
+  // Without cookies configured: still downloads directly when the page exposes browser_native_sd_url.
+  const noCookieOut = path.join(dir, 'no-cookie');
+  const first = fakeTools({ ytDlpError: 'ERROR: This video is only available for registered users. Use --cookies' });
+  const r1 = await readVideo(
+    { kind: 'link', url: 'https://www.facebook.com/watch/?v=1' },
+    { tools: TOOLS, outDir: noCookieOut, runner: first.runner, fetchImpl },
+  );
+  assert.equal(r1.videoPath, path.join(noCookieOut, 'media.mp4'));
+  assert.equal(r1.incomplete, true);
+
+  // Even when the configured cookie file is missing/broken, the direct fallback succeeds first.
+  const brokenCookieOut = path.join(dir, 'broken-cookie');
+  const second = fakeTools({ ytDlpError: 'ERROR: This video is only available for registered users. Use --cookies' });
+  const r2 = await readVideo(
+    { kind: 'link', url: 'https://www.facebook.com/watch/?v=1' },
+    {
+      tools: TOOLS,
+      outDir: brokenCookieOut,
+      facebookCookiesPath: path.join(dir, 'missing-cookies.txt'),
+      runner: second.runner,
+      fetchImpl,
+    },
+  );
+  assert.equal(r2.videoPath, path.join(brokenCookieOut, 'media.mp4'));
+  assert.equal(r2.incomplete, true);
+});
+
 test('loadFeatureConfig validates THE_ASSISTANT_FACEBOOK_COOKIES and set-facebook-cookies.sh never prints cookie values', (t) => {
   assert.throws(
     () => loadFeatureConfig({ THE_ASSISTANT_FACEBOOK_COOKIES: 'relative/cookies.txt' }),

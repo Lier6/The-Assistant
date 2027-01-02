@@ -156,6 +156,22 @@ test('redactSecrets masks Discord tokens, auth headers, secret assignments, and 
   // Non-secret telemetry metrics like tokenCount:0.25 must not be redacted.
   const metricLine = 'signals=technicalTerms:0.33,tokenCount:0.25,maxTokens=4096';
   assert.equal(redactSecrets(metricLine), metricLine);
+
+  // Ordinary code and commands with sb/xs/fr/cookie identifiers must stay intact.
+  for (const snippet of [
+    'const sb = createClient(url, key)',
+    'xs = [1, 2, 3]',
+    'fr = open(path)',
+    '{ cookie: req.headers.cookie }',
+  ]) {
+    assert.equal(redactSecrets(snippet), snippet);
+  }
+  assert.equal(redactSecrets('Cookie: xs=secret123; c_user=999'), 'Cookie: [REDACTED]');
+  assert.equal(redactSecrets('Set-Cookie: session=abc123; Path=/; HttpOnly'), 'Set-Cookie: [REDACTED]');
+  assert.equal(
+    redactSecrets("curl -H 'Cookie: c_user=123; xs=secret' https://example.com"),
+    "curl -H 'Cookie: [REDACTED]' https://example.com",
+  );
 });
 
 test('buildSanitizedSubprocessEnv strips DISCORD_BOT_TOKEN and secrets while preserving PATH/HOME', () => {

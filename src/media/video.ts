@@ -185,20 +185,21 @@ class VideoReader {
         info = await this.fetchInfo(url, workTmpDir);
       } catch (err) {
         const isFacebook = videoSite(new URL(url)) === 'facebook';
+        const direct = isFacebook ? await this.downloadFacebookDirect(url) : null;
+        if (direct) {
+          const reading = await this.readFile(link, direct);
+          reading.incomplete = true;
+          reading.notes.push('Title and captions are unavailable for this link.');
+          return reading;
+        }
         const needsLogin = err instanceof VideoReadError && isLoginRequiredError(err.detail);
-        if (isFacebook && needsLogin) {
-          if (!this.facebookCookiesPath) throw err;
+        if (isFacebook && needsLogin && this.facebookCookiesPath) {
           const prepared = prepareTempFacebookCookies(this.facebookCookiesPath, workTmpDir);
           this.cookieSecrets = prepared.secrets;
           activeCookieFile = prepared.cookieFile;
           info = await this.fetchInfo(url, workTmpDir, activeCookieFile);
         } else {
-          const direct = isFacebook ? await this.downloadFacebookDirect(url) : null;
-          if (!direct) throw err;
-          const reading = await this.readFile(link, direct);
-          reading.incomplete = true;
-          reading.notes.push('Title and captions are unavailable for this link.');
-          return reading;
+          throw err;
         }
       }
 
