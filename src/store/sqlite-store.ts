@@ -1049,6 +1049,8 @@ function mapSessionRecallRow(row: SessionRecallRow): SessionRecallRecord {
 }
 
 export interface ThreadTurnRecord {
+  /** Worker that ran the turn. */
+  worker?: string | null;
   prompt: string;
   status: string;
   conversationId: string | null;
@@ -1763,6 +1765,7 @@ export class AssistantStore {
     const rows = this.db
       .prepare(
         `SELECT t.prompt, t.status, t.conversation_id, t.last_error, t.review,
+           (SELECT r.worker_name FROM runs r WHERE r.id = t.run_id) AS worker,
            (SELECT h.payload_json FROM handoffs h WHERE h.run_id = t.run_id ORDER BY h.step_index DESC LIMIT 1) AS payload_json
          FROM task_queue t
          WHERE ${clauses.join(' AND ')}
@@ -1775,6 +1778,7 @@ export class AssistantStore {
         last_error: string | null;
         review: string | null;
         payload_json: string | null;
+        worker: string | null;
       }>;
     return rows.map((row) => {
       let reply: string | null = null;
@@ -1794,8 +1798,40 @@ export class AssistantStore {
         reply,
         handoff,
         review: row.review,
+        worker: row.worker,
       };
     });
+  }
+
+  /** Open tasks of a thread, when it was last active, when its last finished /learn started and its last failed one ended. */
+  getThreadActivity(threadId: string): {
+    open: number;
+    lastAt: string | null;
+    learnedAt: string | null;
+    learnFailedAt: string | null;
+  } {
+    const row = this.db
+      .prepare(
+        `SELECT COALESCE(SUM(status IN ('queued', 'running', 'waiting_hitl')), 0) AS open,
+                MAX(COALESCE(finished_at, updated_at)) AS lastAt,
+                MAX(CASE WHEN source = 'discord:learn' AND status = 'completed' THEN started_at END) AS learnedAt,
+                MAX(CASE WHEN source = 'discord:learn' AND status = 'failed' THEN finished_at END) AS learnFailedAt
+           FROM task_queue WHERE thread_id = ?`,
+      )
+      .get(threadId) as unknown as {
+        open: number;
+        lastAt: string | null;
+        learnedAt: string | null;
+        learnFailedAt: string | null;
+      };
+    return { ...row, open: Number(row.open) };
+  }
+
+  countTasksBy(source: string, requestedBy: string, sinceIso: string): number {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS n FROM task_queue WHERE source = ? AND requested_by = ? AND created_at >= ?')
+      .get(source, requestedBy, sinceIso) as unknown as { n: number };
+    return Number(row.n);
   }
 
   listTasks(limit = 50): TaskQueueRecord[] {
