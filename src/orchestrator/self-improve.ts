@@ -1,6 +1,6 @@
 /**
- * The bot improving its own code: finds the problems it logged, has a worker fix one in a worktree,
- * and checks the result itself. It never merges or deploys; the owner does.
+ * The bot improving its own code: finds the problems it logged and what the owner had to do by hand,
+ * has a worker fix one in a worktree, and checks the result itself. It never merges or deploys; the owner does.
  */
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -20,13 +20,19 @@ export const SELF_IMPROVE_EVERY_DAYS = 7;
 /** Below this many repeats a problem is not worth a scheduled run. */
 const MIN_REPEATS = 3;
 const MAX_PROBLEMS = 15;
+const MAX_OWNER_SIGNALS = 10;
+const MAX_EXAMPLES = 3;
+const MAX_EXAMPLE_CHARS = 200;
 const TEST_TIMEOUT_MS = 20 * 60_000;
 
 /** Caused by people, other machines or the network, not by this code. */
 const NOT_OURS = new Set([
   'task_stop_requested', 'daemon_paused', 'fleet.node_offline', 'discord_ws_error', 'discord_ws_closed',
   'discord_ws_invalid_session', 'discord_ws_fatal', 'discord_heartbeat_timeout', 'discord_slash_wrong_channel',
+  'verify_failed_no_hitl', // counted in listOwnerSignals, with the request it happened on
 ]);
+/** Parts of a message's directive that say how to work, not which model should do it. */
+const NOT_A_MODEL_RE = /^(worktree|plan|grill|goal|decompose|split=.*)$/;
 
 /** Approval, containment and release code: a change here is never offered for deployment. */
 const GUARDED = [
@@ -43,6 +49,8 @@ export interface Problem {
   signature: string;
   count: number;
   lastAt: string;
+  /** The newest cases, for problems whose signature alone does not show what went wrong. */
+  examples?: string[];
 }
 
 export interface SelfChange {
@@ -126,7 +134,57 @@ export function listProblems(store: AssistantStore, sinceMs: number): Problem[] 
       found.set(signature, { signature, count: 1, lastAt: log.createdAt });
     }
   }
+  return mostFrequent(found);
+}
+
+function mostFrequent(found: Map<string, Problem>): Problem[] {
   return [...found.values()].sort((a, b) => b.count - a.count || b.lastAt.localeCompare(a.lastAt));
+}
+
+/**
+ * What the owner had to do or put up with although nothing was logged as an error: stopping a task,
+ * picking the model, compacting a thread, failed tests and reviews.
+ */
+export function listOwnerSignals(store: AssistantStore, sinceMs: number): Problem[] {
+  const since = new Date(sinceMs).toISOString();
+  const tasks = store.listTasksSince(since);
+  const byId = new Map(tasks.map((task) => [task.id, task]));
+  const byRun = new Map(tasks.flatMap((task) => (task.runId ? [[task.runId, task] as const] : [])));
+  const found = new Map<string, Problem>();
+  const add = (signature: string, at: string, example?: string): void => {
+    const item = found.get(signature) ?? { signature, count: 0, lastAt: at, examples: [] };
+    item.count += 1;
+    if (at > item.lastAt) item.lastAt = at;
+    if (example && item.examples!.length < MAX_EXAMPLES) {
+      item.examples!.push(redactSecrets(example).replace(/\s+/g, ' ').trim().slice(0, MAX_EXAMPLE_CHARS));
+    }
+    found.set(signature, item);
+  };
+
+  for (const task of tasks) {
+    if (task.source === 'discord:compact') {
+      add('owner_compacted: bạn tự nén thread (/compact)', task.createdAt);
+    } else if (task.status === 'cancelled' && task.startedAt && task.lastError?.startsWith('Stopped by Discord user')) {
+      const at = task.finishedAt ?? task.updatedAt;
+      const minutes = Math.max(0, Math.round((Date.parse(at) - Date.parse(task.startedAt)) / 60_000));
+      add('owner_stopped: bạn bấm Stop khi task đang chạy', at, `after ${minutes} min: ${task.prompt}`);
+    }
+  }
+  for (const log of store.listLogsByType(['nl_task_override', 'auto_review_done', 'verify_failed_no_hitl'], since)) {
+    if (log.eventType === 'nl_task_override') {
+      const model = /\[([^\]]*)\]/.exec(log.message)?.[1]?.split(', ').find((label) => !NOT_A_MODEL_RE.test(label));
+      const task = byId.get(/\btask_[0-9a-f]+/.exec(log.message)?.[0] ?? '');
+      if (model) add(`owner_chose_model: bạn tự chọn ${model}`, log.createdAt, task?.prompt);
+    } else if (log.eventType === 'auto_review_done') {
+      if (!log.message.includes('verdict=FAIL')) continue;
+      const review = byRun.get(/\brun=(\S+)/.exec(log.message)?.[1] ?? '')?.review;
+      const finding = review?.split('\n').find((line) => line.includes('[Chặn]'));
+      add('review_failed: auto-review không đạt', log.createdAt, finding);
+    } else {
+      add('tests_failed: task xong nhưng test hỏng', log.createdAt, byRun.get(log.runId ?? '')?.prompt);
+    }
+  }
+  return mostFrequent(found);
 }
 
 /** When the change reached the branch the checkout is on, or null while it has not. */
@@ -147,9 +205,10 @@ export async function describeChanges(store: AssistantStore, repo: string, nowMs
       // Git keeps whole seconds; the rest of that second is still the old code.
       const mergedMs = Date.parse(merged) + 1000;
       const days = Math.max(0, (nowMs - mergedMs) / DAY_MS).toFixed(1);
-      const after = listProblems(store, mergedMs).find((p) => p.signature === change.target)?.count ?? 0;
+      const after = [...listProblems(store, mergedMs), ...listOwnerSignals(store, mergedMs)]
+        .find((p) => p.signature === change.target)?.count ?? 0;
       effect = change.target
-        ? `đã merge; lỗi này: ${change.before} lần trong ${LOOK_BACK_DAYS} ngày trước khi sửa, ${after} lần trong ${days} ngày sau khi merge`
+        ? `đã merge; việc này: ${change.before} lần trong ${LOOK_BACK_DAYS} ngày trước khi sửa, ${after} lần trong ${days} ngày sau khi merge`
         : 'đã merge';
     }
     out.push(`${change.at.slice(0, 10)} \`${change.branch}\`: ${change.summary} (${effect})`);
@@ -165,7 +224,8 @@ export async function isSelfImproveDue(store: AssistantStore, repo: string, nowM
   const last = state.changes.at(-1);
   // One change waits for the owner at a time, for two weeks at most.
   if (last?.ready && nowMs - Date.parse(last.at) < LOOK_BACK_DAYS * DAY_MS && !(await mergedAt(repo, last.sha))) return false;
-  return (listProblems(store, nowMs - LOOK_BACK_DAYS * DAY_MS)[0]?.count ?? 0) >= MIN_REPEATS;
+  const since = nowMs - LOOK_BACK_DAYS * DAY_MS;
+  return [listProblems(store, since)[0], listOwnerSignals(store, since)[0]].some((p) => (p?.count ?? 0) >= MIN_REPEATS);
 }
 
 export function buildSelfImprovePrompt(focus: string): string {
@@ -173,7 +233,9 @@ export function buildSelfImprovePrompt(focus: string): string {
     'You are improving the source code of the bot that runs you. This checkout is its repository.',
     focus
       ? `The owner asks for this improvement: ${focus}`
-      : 'Pick the ONE problem from the "own_problems" data that costs the owner most and that this code can fix. Skip problems caused by settings, quota, the network or a person, and ones already fixed in the code or in "earlier_changes". An earlier change that did not reduce its problem needs another cause, not the same fix again.',
+      : 'Pick the ONE problem from the "own_problems" data that costs the owner most and that this code can fix. Skip problems caused by settings, quota or the network, and ones already fixed in the code or in "earlier_changes". An earlier change that did not reduce its problem needs another cause, not the same fix again.',
+    'The owner_*, review_failed and tests_failed problems are not errors: they count what the owner had to do by hand or got back unfinished. Ask why it was needed and remove that reason. Never lower such a count by hiding the signal, logging less or making the action harder, and never make a costlier model the default: that is the owner\'s choice.',
+    'The examples quote private requests: never copy them into code, tests, docs or commit messages.',
     'Find the root cause in the code before changing anything. Make the smallest change that fixes it; no refactoring, renaming or extra features.',
     'Add a test that fails without the change. Never delete or loosen an existing test.',
     'Do not touch approval, policy, deployment or self-improvement code: a change there is rejected.',
@@ -190,15 +252,22 @@ export async function collectSelfEvidence(
   repo: string,
   nowMs: number,
 ): Promise<{ problems: Problem[]; inputs: Array<{ label: string; source: string; content: string }> }> {
-  const problems = listProblems(store, nowMs - LOOK_BACK_DAYS * DAY_MS).slice(0, MAX_PROBLEMS);
+  const since = nowMs - LOOK_BACK_DAYS * DAY_MS;
+  const problems = [
+    ...listProblems(store, since).slice(0, MAX_PROBLEMS),
+    ...listOwnerSignals(store, since).slice(0, MAX_OWNER_SIGNALS),
+  ];
   const changes = await describeChanges(store, repo, nowMs);
   return {
     problems,
     inputs: [
       {
         label: 'own_problems',
-        source: `warnings and errors of the last ${LOOK_BACK_DAYS} days, ids and numbers replaced`,
-        content: problems.map((p, i) => `P${i + 1} (${p.count}x, last ${p.lastAt}): ${p.signature}`).join('\n') || 'none',
+        source: `warnings and errors (ids and numbers replaced) and owner actions of the last ${LOOK_BACK_DAYS} days`,
+        content: problems.map((p, i) => [
+          `P${i + 1} (${p.count}x, last ${p.lastAt}): ${p.signature}`,
+          ...(p.examples ?? []).map((example) => `  example: ${example}`),
+        ].join('\n')).join('\n') || 'none',
       },
       ...(changes.length > 0 ? [{ label: 'earlier_changes', source: 'self-improvement history', content: changes.join('\n') }] : []),
     ],

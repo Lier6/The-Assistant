@@ -6,8 +6,10 @@ import path from 'node:path';
 import test from 'node:test';
 import {
   checkSelfChange,
+  collectSelfEvidence,
   findSelfRepo,
   isSelfImproveDue,
+  listOwnerSignals,
   listProblems,
   loadSelfImproveState,
   readTarget,
@@ -74,6 +76,55 @@ test('Repeated problems are grouped, and ones the code did not cause are left ou
   assert.equal(readTarget('TARGET: P2\nĐã sửa.', problems).target, problems[1]);
   assert.deepEqual(readTarget('**TARGET:** none\nĐã sửa.', problems), { target: null, text: 'Đã sửa.' });
   assert.deepEqual(readTarget('Không có dòng đầu.', problems), { target: null, text: 'Không có dòng đầu.' });
+});
+
+test('What the owner had to do by hand is offered next to the errors', async (t) => {
+  const { store, repo } = setup(t);
+  const add = (prompt: string, source = 'discord:thread') => store.enqueueTask({ prompt, workdir: repo, source, requestedBy: 'u' });
+  const stop = (lastError: string) => {
+    const task = add('Vẽ lại trang chủ token=sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789');
+    store.claimNextQueuedTask(task.id);
+    store.updateTaskStatus(task.id, 'cancelled', { lastError });
+  };
+  stop('Stopped by Discord user 42.');
+  stop('Stopped by Discord user 42.');
+  stop('Daemon shutting down.');
+  add('compact prompt of the bot', 'discord:compact');
+
+  const log = (eventType: string, message: string, runId?: string) => store.appendLog({ level: 'info', eventType, message, runId });
+  const chosen = add('sửa giỏ hàng');
+  log('nl_task_override', `Applied NL override [worktree, claude • opus, split=single] on task ${chosen.id} in thread 1.`);
+  log('nl_task_override', `Applied NL override [worktree] on task ${chosen.id} in thread 1.`);
+  const run = store.createRun({ taskTitle: 'x', workerName: 'w' });
+  store.attachTaskRun(chosen.id, run.id);
+  store.appendTaskReview(run.id, 'VERDICT: FAIL\n- [Chặn] src/a.ts: quên kiểm tra rỗng');
+  log('auto_review_done', `run=${run.id} subject=none cli=x verdict=FAIL source=json`);
+  log('auto_review_done', `run=${run.id} subject=none cli=x verdict=PASS source=json`);
+  store.appendLog({ level: 'warn', eventType: 'verify_failed_no_hitl', message: 'Worker reported FAIL', runId: run.id });
+
+  const signals = listOwnerSignals(store, Date.now() - DAY);
+  const byKind = new Map(signals.map((s) => [s.signature.split(':')[0], s]));
+  assert.deepEqual([...byKind].map(([kind, s]) => [kind, s.count]).sort(), [
+    ['owner_chose_model', 1], ['owner_compacted', 1], ['owner_stopped', 2], ['review_failed', 1], ['tests_failed', 1],
+  ]);
+  assert.match(byKind.get('owner_chose_model')!.signature, /claude • opus$/);
+  assert.deepEqual(byKind.get('owner_chose_model')!.examples, ['sửa giỏ hàng']);
+  assert.deepEqual(byKind.get('tests_failed')!.examples, ['sửa giỏ hàng']);
+  assert.match(byKind.get('review_failed')!.examples![0]!, /quên kiểm tra rỗng/);
+  assert.match(byKind.get('owner_stopped')!.examples![0]!, /^after 0 min: Vẽ lại trang chủ/);
+  assert.doesNotMatch(JSON.stringify(signals), /abcdefghijklmnop/, 'secrets in a request are masked');
+  assert.deepEqual(listProblems(store, Date.now() - DAY), [], 'not counted twice');
+  assert.deepEqual(listOwnerSignals(store, Date.now() + DAY), []);
+
+  store.appendLog({ level: 'error', eventType: 'boom', message: 'x' });
+  const { problems, inputs } = await collectSelfEvidence(store, repo, Date.now());
+  assert.match(inputs[0]!.content, /^P1 \(1x[^\n]+boom: x\nP2 \(2x[^\n]+owner_stopped[^\n]+\n  example: after 0 min/);
+  assert.equal(readTarget('TARGET: P2\nok', problems).target?.signature, signals[0]!.signature);
+
+  saveSelfImproveState(store, { ...loadSelfImproveState(store), autoChannelId: '1' });
+  assert.equal(await isSelfImproveDue(store, repo, Date.now()), false);
+  stop('Stopped by Discord user 42.');
+  assert.equal(await isSelfImproveDue(store, repo, Date.now()), true, 'repeated handwork is worth a run without any error');
 });
 
 test('The bot runs the tests itself, without its secrets', async (t) => {
