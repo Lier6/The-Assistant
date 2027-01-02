@@ -58,6 +58,7 @@ import {
   buildStatusPanelComponents,
   buildWorktreeDetailPayload,
   buildWorktreeListPayload,
+  buildWorktreeRanConfirmCard,
   buildTaskProgressCardPayload,
   buildTaskProgressFinishedPayload,
   buildTaskStatsEmbed,
@@ -66,6 +67,7 @@ import {
   buildReplyMessagePayload,
   splitDiscordReply,
   truncate,
+  unframeCommand,
   type DiscordEmbedField,
   type DiscordMessagePayload,
   type RunUsageItem,
@@ -127,6 +129,8 @@ import { isPathInsideRoot, resolveContainedWorkdir, type WorkdirPolicy } from '.
 import {
   WorktreeError,
   ensureContainedWorktreeRoot,
+  isWorktreeDoneCommand,
+  matchWorktreesForCommand,
   parseIsolationMode,
   type IsolationMode,
 } from '../policy/worktree.ts';
@@ -493,6 +497,13 @@ export class SingleFlightTaskQueue {
   private readonly abortReasons = new Map<string, string>();
   // Kept strictly in memory — never persist Discord interaction tokens in SQLite.
   private readonly pendingFollowups = new Map<string, PendingFollowupTarget>();
+  private readonly pendingRanConfirm = new Map<string, {
+    targets: Array<{ id: string; token: string }>;
+    commandChannelId: string;
+    commandMessageId?: string;
+    command: string;
+    createdAt: number;
+  }>();
   private readonly taskAttachmentDirs = new Map<string, string>();
   private readonly memoryTidyNotes: number;
   /** Project notes each thread's CLI session already has. Lost on restart, which only resends them once. */
@@ -2720,8 +2731,21 @@ export class SingleFlightTaskQueue {
     const sentPaths = new Set<string>();
     const sanitizedText = sanitizeDiscordMarkdownLinks(stripFileMarkers(rawText));
     const chunks = splitDiscordReply(sanitizedText, 1900);
+    let activeWorktrees: ReturnType<AssistantStore['listWorktrees']> | null = null;
+    if (this.worktreeManager && chunks.some((c) => c.copyOnly && isWorktreeDoneCommand(c.content))) {
+      await this.worktreeManager.adoptWorktrees().catch(() => {});
+      activeWorktrees = this.store.listWorktrees({ status: 'active', limit: 200 });
+    }
     for (let i = 0; i < chunks.length; i += 1) {
-      const chunk = buildReplyMessagePayload(chunks[i]!);
+      const piece = chunks[i]!;
+      const hasWorktreeTarget = activeWorktrees !== null
+        && piece.copyOnly
+        && isWorktreeDoneCommand(piece.content)
+        && matchWorktreesForCommand(piece.content, activeWorktrees, channelId).length > 0;
+      const chunk = buildReplyMessagePayload(
+        piece,
+        hasWorktreeTarget ? { worktreeConfirm: 'ready' } : undefined,
+      );
       const filesForChunk = i === chunks.length - 1 && outboundImages.length > 0
         ? outboundImages
         : undefined;
@@ -6966,10 +6990,309 @@ export class SingleFlightTaskQueue {
     });
   }
 
+  private prunePendingRanConfirm(): void {
+    const cutoff = this.nowFn() - 600_000;
+    for (const [key, entry] of this.pendingRanConfirm) {
+      if (entry.createdAt < cutoff) this.pendingRanConfirm.delete(key);
+    }
+    while (this.pendingRanConfirm.size >= 200) {
+      const oldest = this.pendingRanConfirm.keys().next().value;
+      if (oldest === undefined) break;
+      this.pendingRanConfirm.delete(oldest);
+    }
+  }
+
+  private async countOtherDoneWorktrees(
+    manager: WorktreeManager,
+    removedRepos: ReadonlySet<string>,
+    excludeIds: ReadonlySet<string>,
+  ): Promise<number> {
+    if (removedRepos.size === 0) return 0;
+    let count = 0;
+    const others = this.store.listWorktrees({ status: 'active', limit: 200 });
+    for (const rec of others) {
+      if (excludeIds.has(rec.id) || !removedRepos.has(rec.repoWorkdir)) continue;
+      const status = await manager.readStatus(rec);
+      if (status.state !== 'done') continue;
+      if (await manager.hasNoLocalFiles(rec.worktreePath)) count += 1;
+    }
+    return count;
+  }
+
+  private notifyOldThreadWorktreeRemoved(
+    threadId: string | null,
+    commandChannelId: string,
+    branch: string,
+  ): void {
+    if (!threadId || threadId === commandChannelId || !this.notifier?.sendMessageToChannel) return;
+    void this.notifier
+      .sendMessageToChannel(
+        threadId,
+        redactSecrets(`🧹 Đã xóa worktree \`${branch}\` sau khi xác nhận đã chạy lệnh ở <#${commandChannelId}>.`),
+      )
+      .catch(() => {});
+  }
+
+  private describeWorktreeRanReason(
+    branchName: string,
+    entry: WorktreeStatusEntry,
+    noLocalFiles: boolean,
+  ): string {
+    if (entry.state === 'error') {
+      return 'không đọc được trạng thái git (có thể mất file chưa commit/file bị ignore)';
+    }
+    const parts: string[] = [];
+    if (entry.state === 'dirty') {
+      parts.push(`còn ${entry.changedFiles} file chưa lưu`);
+    }
+    if (entry.detachedHead && !entry.headMerged) {
+      parts.push(`detached HEAD có ${entry.unmergedCommits} commit chưa merge`);
+    } else if (entry.switchedBranch && !entry.headMerged) {
+      parts.push(`đang ở nhánh \`${entry.switchedBranch}\` (khác \`${branchName}\`) có ${entry.unmergedCommits} commit chưa merge`);
+    } else if (entry.unmergedCommits > 0) {
+      parts.push(`chưa merge ${entry.unmergedCommits} commit`);
+    }
+    if (!noLocalFiles) {
+      parts.push('còn file local bị ignore (vd `.env`, `data/`)');
+    }
+    return parts.length > 0 ? parts.join(', ') : 'cần xác nhận xóa cưỡng bức';
+  }
+
+  private async handleWorktreeRan(
+    manager: WorktreeManager,
+    event: PanelActionEvent,
+  ): Promise<PanelActionOutcome> {
+    await manager.adoptWorktrees();
+    const command = unframeCommand(event.messageContent);
+    if (!command) {
+      return { accepted: false, message: 'Không đọc được lệnh trong tin nhắn này.' };
+    }
+    const activeWorktrees = this.store.listWorktrees({ status: 'active', limit: 200 });
+    const targets = matchWorktreesForCommand(command, activeWorktrees, event.channelId);
+    if (targets.length === 0) {
+      return {
+        accepted: true,
+        updatedCard: buildReplyMessagePayload({ content: command, copyOnly: true }, { worktreeConfirm: 'done' }) as Record<string, unknown>,
+        message: 'Không còn worktree nào đang mở cho lệnh này (có thể đã được xóa trước đó).',
+      };
+    }
+
+    const running: typeof targets = [];
+    const safe: typeof targets = [];
+    const needsConfirm: Array<{ rec: (typeof targets)[number]; entry: WorktreeStatusEntry; noLocalFiles: boolean }> = [];
+    for (const rec of targets) {
+      const entry = await manager.readStatus(rec);
+      if (entry.state === 'running') {
+        running.push(rec);
+        continue;
+      }
+      const noLocalFiles = entry.state !== 'error' && await manager.hasNoLocalFiles(rec.worktreePath);
+      if (entry.state === 'done' && noLocalFiles) {
+        safe.push(rec);
+      } else {
+        needsConfirm.push({ rec, entry, noLocalFiles });
+      }
+    }
+
+    const removedLabels: string[] = [];
+    const removedRepos = new Set<string>();
+    const excludedIds = new Set<string>(targets.map((t) => t.id));
+    const removeErrors: string[] = [];
+    for (const rec of safe) {
+      try {
+        const removed = await manager.removeWorktree({ target: rec.id, force: false });
+        removedRepos.add(rec.repoWorkdir);
+        removedLabels.push(`\`${path.basename(rec.repoWorkdir)}:${removed.branch}\`${removed.branchDeleted ? '' : ' (giữ nhánh)'}`);
+        this.notifyOldThreadWorktreeRemoved(rec.threadId, event.channelId, removed.branch);
+      } catch (err) {
+        removeErrors.push(`\`${rec.branchName}\`: ${redactSecrets(err instanceof Error ? err.message : String(err))}`);
+      }
+    }
+
+    const otherDoneCount = await this.countOtherDoneWorktrees(manager, removedRepos, excludedIds);
+    const hint = otherDoneCount > 0
+      ? `\n💡 Cùng repo còn ${otherDoneCount} worktree cũ đã xong — mở \`/worktree list\` để dọn thêm.`
+      : '';
+
+    if (running.length === 0 && needsConfirm.length === 0 && removeErrors.length === 0) {
+      return {
+        accepted: true,
+        updatedCard: buildReplyMessagePayload({ content: command, copyOnly: true }, { worktreeConfirm: 'done' }) as Record<string, unknown>,
+        message: redactSecrets(`✅ Đã xóa ${removedLabels.length} worktree: ${removedLabels.join(', ')}.${hint}`),
+      };
+    }
+
+    const lines: string[] = [];
+    if (removedLabels.length > 0) {
+      lines.push(`✅ Đã xóa ${removedLabels.length} worktree sạch: ${removedLabels.join(', ')}.`);
+    }
+    if (running.length > 0) {
+      lines.push(
+        ...running.map((rec) => `🔵 Đang có task chạy, không thể xóa: \`${path.basename(rec.repoWorkdir)}:${rec.branchName}\`.`),
+      );
+    }
+    if (removeErrors.length > 0) {
+      lines.push(...removeErrors.map((msg) => `❌ Lỗi khi xóa ${msg}`));
+    }
+
+    if (needsConfirm.length === 0) {
+      return {
+        accepted: true,
+        ephemeralCard: buildWorktreeRanConfirmCard({ lines, blocked: true }),
+      };
+    }
+
+    const confirmTargets: Array<{ id: string; token: string }> = [];
+    let unverified = false;
+    for (const { rec, entry, noLocalFiles } of needsConfirm) {
+      const reason = this.describeWorktreeRanReason(rec.branchName, entry, noLocalFiles);
+      lines.push(`⚠️ \`${path.basename(rec.repoWorkdir)}:${rec.branchName}\`: ${reason}.`);
+      const token = await manager.computeConfirmFingerprint(rec, entry);
+      if (token === null) {
+        unverified = true;
+        lines.push(`Không xác minh được trạng thái git để xóa từ nút — dùng \`/worktree remove target:${rec.id} confirm:${rec.id}\`.`);
+      } else {
+        confirmTargets.push({ id: rec.id, token });
+      }
+    }
+
+    if (unverified) {
+      return {
+        accepted: true,
+        ephemeralCard: buildWorktreeRanConfirmCard({ lines, blocked: true }),
+      };
+    }
+
+    lines.push('Bấm nút dưới đây nếu bạn vẫn muốn xóa (nhánh chưa merge vẫn được giữ; file chưa lưu/file bị ignore sẽ bị mất).');
+    this.prunePendingRanConfirm();
+    const confirmKey = crypto.randomBytes(8).toString('hex');
+    this.pendingRanConfirm.set(confirmKey, {
+      targets: confirmTargets,
+      commandChannelId: event.channelId,
+      ...(event.messageId ? { commandMessageId: event.messageId } : {}),
+      command,
+      createdAt: this.nowFn(),
+    });
+    return {
+      accepted: true,
+      ephemeralCard: buildWorktreeRanConfirmCard({ lines, confirmKey }),
+    };
+  }
+
+  private async handleWorktreeRanForce(
+    manager: WorktreeManager,
+    event: PanelActionEvent,
+  ): Promise<PanelActionOutcome> {
+    const expiredCutoff = this.nowFn() - 600_000;
+    for (const [key, entry] of this.pendingRanConfirm) {
+      if (entry.createdAt < expiredCutoff) this.pendingRanConfirm.delete(key);
+    }
+    const confirmKey = (event.target ?? '').trim();
+    const pending = confirmKey ? this.pendingRanConfirm.get(confirmKey) : undefined;
+    if (!pending) {
+      return {
+        accepted: true,
+        updatedCard: {
+          content: '⏱️ Xác nhận đã hết hạn. Hãy bấm lại `✅ Đã chạy — Xóa worktree` trên tin nhắn lệnh.',
+          components: [],
+          allowed_mentions: { parse: [] },
+        },
+      };
+    }
+    this.pendingRanConfirm.delete(confirmKey);
+
+    const verified: Array<{ rec: NonNullable<ReturnType<AssistantStore['getWorktree']>> }> = [];
+    for (const item of pending.targets) {
+      const rec = this.store.getWorktree(item.id);
+      if (!rec || rec.status !== 'active') continue;
+      const entry = await manager.readStatus(rec);
+      if (entry.state === 'running') {
+        return {
+          accepted: true,
+          updatedCard: {
+            content: redactSecrets(`🔵 Worktree \`${path.basename(rec.repoWorkdir)}:${rec.branchName}\` đang có task chạy — đã hủy xóa.`),
+            components: [],
+            allowed_mentions: { parse: [] },
+          },
+        };
+      }
+      const currentToken = await manager.computeConfirmFingerprint(rec, entry);
+      if (currentToken === null || currentToken !== item.token) {
+        return {
+          accepted: true,
+          updatedCard: {
+            content: '⚠️ Trạng thái worktree đã thay đổi kể từ lần cảnh báo trước — chưa xóa. Hãy bấm lại `✅ Đã chạy — Xóa worktree` để kiểm tra lại.',
+            components: [],
+            allowed_mentions: { parse: [] },
+          },
+        };
+      }
+      verified.push({ rec });
+    }
+
+    const removedLabels: string[] = [];
+    const removedRepos = new Set<string>();
+    const excludedIds = new Set<string>(pending.targets.map((t) => t.id));
+    const errors: string[] = [];
+    for (const { rec } of verified) {
+      try {
+        const removed = await manager.removeWorktree({ target: rec.id, force: true });
+        removedRepos.add(rec.repoWorkdir);
+        removedLabels.push(`\`${path.basename(rec.repoWorkdir)}:${removed.branch}\`${removed.branchDeleted ? ' (đã xóa nhánh đã merge)' : ' (giữ nhánh)'}`);
+        this.notifyOldThreadWorktreeRemoved(rec.threadId, pending.commandChannelId, removed.branch);
+      } catch (err) {
+        errors.push(`\`${rec.branchName}\`: ${redactSecrets(err instanceof Error ? err.message : String(err))}`);
+      }
+    }
+
+    const remainingTargets = matchWorktreesForCommand(
+      pending.command,
+      this.store.listWorktrees({ status: 'active', limit: 200 }),
+      pending.commandChannelId,
+    );
+    if (errors.length === 0 && remainingTargets.length === 0 && pending.commandMessageId && this.notifier?.editChannelMessage) {
+      await this.notifier
+        .editChannelMessage(
+          pending.commandChannelId,
+          pending.commandMessageId,
+          buildReplyMessagePayload({ content: pending.command, copyOnly: true }, { worktreeConfirm: 'done' }) as Record<string, unknown>,
+        )
+        .catch(() => {});
+    }
+
+    const otherDoneCount = await this.countOtherDoneWorktrees(manager, removedRepos, excludedIds);
+    const hint = otherDoneCount > 0
+      ? `\n💡 Cùng repo còn ${otherDoneCount} worktree cũ đã xong — mở \`/worktree list\` để dọn thêm.`
+      : '';
+    const summaryLines: string[] = [];
+    if (removedLabels.length > 0) {
+      summaryLines.push(`✅ Đã xóa ${removedLabels.length} worktree: ${removedLabels.join(', ')}.`);
+    } else if (errors.length === 0) {
+      summaryLines.push('Không còn worktree nào cần xóa (có thể đã được xóa trước đó).');
+    }
+    if (errors.length > 0) {
+      summaryLines.push(...errors.map((e) => `❌ Lỗi khi xóa ${e}`));
+    }
+    return {
+      accepted: true,
+      updatedCard: {
+        content: redactSecrets(`${summaryLines.join('\n')}${hint}`),
+        components: [],
+        allowed_mentions: { parse: [] },
+      },
+    };
+  }
+
   private async handleWorktreePanel(event: PanelActionEvent): Promise<PanelActionOutcome> {
     const manager = this.worktreeManager;
     if (!manager) return { accepted: false, message: 'Worktree chưa được cấu hình.' };
     try {
+      if (event.action === 'ran') {
+        return await this.handleWorktreeRan(manager, event);
+      }
+      if (event.action === 'ran_force') {
+        return await this.handleWorktreeRanForce(manager, event);
+      }
       if (event.action === 'refresh') {
         return { accepted: true, updatedCard: await this.buildWorktreeList() };
       }

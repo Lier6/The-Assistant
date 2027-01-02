@@ -91,7 +91,7 @@ sudo bash ~/apps/the-assistant/deploy/install-linux.sh
 | `/project <config\|bind\|forum\|kanban>` | chỉnh cấu hình dự án (`mode`, `isolation`, `busy`), gắn kênh (`bind`), tạo forum (`forum`), hoặc xem bảng Kanban (`kanban`). |
 | `/worktree <list\|inspect\|cleanup\|remove\|prune>` | xem và dọn các nhánh git worktree cô lập. `list` mở bảng theo project với trạng thái đọc trực tiếp từ git (đang chạy, chưa lưu, chưa merge, xong, lỗi), menu chọn để xem/xóa, nút **Làm mới** và **Dọn cái đã xong** (chỉ mục nghỉ từ 1 giờ, không còn file riêng). `inspect`/`remove` bỏ trống `target` thì lấy worktree của thread hiện tại nếu chỉ có 1 mục; nếu thread có nhiều worktree thì hỏi rõ `target:<id>`. |
 
-Xóa worktree còn file chưa commit, file bị ignore (như `.env`) hoặc commit chưa merge luôn cần xác nhận lần hai (`confirm:<id>` hoặc nút **Xác nhận xóa** gắn với trạng thái đã cảnh báo). Commit trên detached HEAD cũng bị giữ lại như chưa merge. Nếu nhánh được giữ lại hoặc thư mục bị mất, task sau trong cùng thread mở lại đúng nhánh đó.
+Xóa worktree còn file chưa commit, file bị ignore (như `.env`) hoặc commit chưa merge luôn cần xác nhận lần hai (`confirm:<id>` hoặc nút **Xác nhận xóa** gắn với trạng thái đã cảnh báo). Commit trên detached HEAD cũng bị giữ lại như chưa merge. Nếu nhánh được giữ lại hoặc thư mục bị mất, task sau trong cùng thread mở lại đúng nhánh đó. Các khung lệnh merge/push/deploy/restart khớp với worktree đang mở còn có nút **✅ Đã chạy — Xóa worktree** cạnh **📋 Copy**: bền qua restart bot, bỏ qua mốc nghỉ 1 giờ, xóa được worktree khớp ở repo/thread cũ (kèm báo 1 dòng vào thread cũ), và hiện thẻ xác nhận 2 bước kèm kiểm tra fingerprint nếu còn commit chưa merge, file chưa lưu hoặc file ignore.
 
 **Ghi nhớ & Tự học**
 

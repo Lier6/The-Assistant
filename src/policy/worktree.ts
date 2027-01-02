@@ -409,3 +409,236 @@ export function buildWorktreeBranchName(
   const safeScope = sanitizeWorktreeSegment(scopeId, 'run', 24);
   return validateGitBranchName(`assistant/${safeProject}/${scopePrefix}-${safeScope}`);
 }
+
+const WORKTREE_DONE_SCRIPT_RE = /(?:^|[\s/"'`])(?:deploy|merge|release)[\w.-]*\.sh(?=$|[\s"'`;&|])/i;
+const WORKTREE_DONE_SCRIPT_TOKEN_RE = /(?:^|\/)(?:deploy|merge|release)[\w.-]*\.sh$/i;
+const WORKTREE_DONE_GIT_RE = /\bgit\b[^\n]*\b(?:merge|cherry-pick|rebase|push)\b/;
+const WORKTREE_DONE_SYSTEMCTL_RE = /\bsystemctl\s+(?:restart|reload)\b/;
+const IGNORED_BRANCH_TOKENS = new Set([
+  'main',
+  'master',
+  'HEAD',
+  'FETCH_HEAD',
+  'ORIG_HEAD',
+  'origin/main',
+  'origin/master',
+]);
+const GIT_GLOBAL_VALUE_FLAGS = new Set([
+  '-C',
+  '-c',
+  '--git-dir',
+  '--work-tree',
+  '--namespace',
+  '--super-prefix',
+  '--exec-path',
+]);
+const GIT_MERGE_VALUE_FLAGS = new Set([
+  '-m',
+  '-F',
+  '-s',
+  '-X',
+  '-S',
+  '--strategy',
+  '--strategy-option',
+  '--file',
+  '--cleanup',
+  '--mainline',
+]);
+
+function splitShellSegments(command: string): string[] {
+  const segments: string[] = [];
+  let current = '';
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]!;
+    if (quote) {
+      current += ch;
+      if (ch === '\\' && quote === '"' && i + 1 < command.length) {
+        current += command[i + 1]!;
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < command.length) {
+      current += ch + command[i + 1]!;
+      i += 1;
+      continue;
+    }
+    if (ch === '\n' || ch === ';' || ch === '|') {
+      if (current.trim()) segments.push(current.trim());
+      current = '';
+      if (ch === '|' && command[i + 1] === '|') i += 1;
+      continue;
+    }
+    if (ch === '&' && command[i + 1] === '&') {
+      if (current.trim()) segments.push(current.trim());
+      current = '';
+      i += 1;
+      continue;
+    }
+    current += ch;
+  }
+  if (current.trim()) segments.push(current.trim());
+  return segments;
+}
+
+function tokenizeShellSegment(segment: string): string[] {
+  const tokens: string[] = [];
+  let current = '';
+  let inToken = false;
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i]!;
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < segment.length) {
+        current += segment[i + 1]!;
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      inToken = true;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < segment.length) {
+      current += segment[i + 1]!;
+      i += 1;
+      inToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        tokens.push(current);
+        current = '';
+        inToken = false;
+      }
+      continue;
+    }
+    current += ch;
+    inToken = true;
+  }
+  if (inToken) tokens.push(current);
+  return tokens;
+}
+
+function stripBranchToken(raw: string): string {
+  const unquoted = raw.trim().replace(/^[`'"]+|[`'"]+$/g, '');
+  return unquoted.startsWith('refs/heads/') ? unquoted.slice('refs/heads/'.length) : unquoted;
+}
+
+function isBranchCandidate(token: string): boolean {
+  if (!token || IGNORED_BRANCH_TOKENS.has(token)) return false;
+  if (token.startsWith('-') || token.startsWith('/')) return false;
+  if (token.includes('=')) return false;
+  return true;
+}
+
+export function isWorktreeDoneCommand(command: string): boolean {
+  if (!command || !command.trim()) return false;
+  return (
+    WORKTREE_DONE_SCRIPT_RE.test(command)
+    || WORKTREE_DONE_GIT_RE.test(command)
+    || WORKTREE_DONE_SYSTEMCTL_RE.test(command)
+  );
+}
+
+export function extractExplicitBranchTokens(command: string): string[] {
+  const found: string[] = [];
+  const seen = new Set<string>();
+  const push = (raw: string): void => {
+    const clean = stripBranchToken(raw);
+    if (!isBranchCandidate(clean) || seen.has(clean)) return;
+    seen.add(clean);
+    found.push(clean);
+  };
+
+  for (const segment of splitShellSegments(command)) {
+    const tokens = tokenizeShellSegment(segment);
+    if (tokens.length === 0) continue;
+
+    const scriptIdx = tokens.findIndex((t) => WORKTREE_DONE_SCRIPT_TOKEN_RE.test(t));
+    if (scriptIdx >= 0) {
+      for (let i = scriptIdx + 1; i < tokens.length; i += 1) {
+        const tok = tokens[i]!;
+        if (tok === '--') continue;
+        if (tok.startsWith('-')) continue;
+        push(tok);
+      }
+      continue;
+    }
+
+    const gitIdx = tokens.findIndex((t) => t === 'git' || t.endsWith('/git'));
+    if (gitIdx < 0) continue;
+    let i = gitIdx + 1;
+    while (i < tokens.length) {
+      const tok = tokens[i]!;
+      if (GIT_GLOBAL_VALUE_FLAGS.has(tok)) {
+        i += 2;
+        continue;
+      }
+      if (tok.startsWith('-')) {
+        i += 1;
+        continue;
+      }
+      break;
+    }
+    const subcommand = tokens[i];
+    if (subcommand !== 'merge' && subcommand !== 'cherry-pick') continue;
+    for (let j = i + 1; j < tokens.length; j += 1) {
+      const tok = tokens[j]!;
+      if (GIT_MERGE_VALUE_FLAGS.has(tok)) {
+        j += 1;
+        continue;
+      }
+      if (tok.startsWith('-')) continue;
+      push(tok);
+    }
+  }
+  return found;
+}
+
+export function matchWorktreesForCommand<
+  T extends { id: string; branchName: string; threadId: string | null },
+>(
+  command: string,
+  activeWorktrees: readonly T[],
+  channelId: string,
+): T[] {
+  const tokenSet = new Set<string>();
+  for (const segment of splitShellSegments(command)) {
+    for (const raw of tokenizeShellSegment(segment)) {
+      const stripped = raw.trim().replace(/^[`'"]+|[`'"]+$/g, '');
+      if (stripped) tokenSet.add(stripped);
+      const branch = stripBranchToken(stripped);
+      if (branch) tokenSet.add(branch);
+    }
+  }
+
+  const matched: T[] = [];
+  const seenIds = new Set<string>();
+  for (const wt of activeWorktrees) {
+    if (wt.branchName === 'main' || wt.branchName === 'master') continue;
+    if (tokenSet.has(wt.branchName) || tokenSet.has(`refs/heads/${wt.branchName}`)) {
+      if (!seenIds.has(wt.id)) {
+        seenIds.add(wt.id);
+        matched.push(wt);
+      }
+    }
+  }
+  if (matched.length > 0) return matched;
+  if (extractExplicitBranchTokens(command).length > 0) return [];
+  return activeWorktrees.filter((wt) => wt.threadId === channelId);
+}
