@@ -1,5 +1,5 @@
 import { redactSecrets } from '../policy/redact.ts';
-import type { ClaudeProjectUsageRow, ClaudeUsageSummaryRow, ProjectUsageAnalytics, TaskStats, ThreadUsageAnalytics } from '../store/sqlite-store.ts';
+import type { CheckStats, ClaudeProjectUsageRow, ClaudeUsageSummaryRow, ProjectUsageAnalytics, TaskStats, ThreadUsageAnalytics } from '../store/sqlite-store.ts';
 import {
   SKILL_RECOMMENDATION_BUTTON_LABELS_VI,
   type AiSkillImpactReview,
@@ -41,8 +41,8 @@ export const HITL_CUSTOM_ID_PREFIX = 'hitl';
 export const PROPOSAL_CUSTOM_ID_PREFIX = 'proposal';
 export const TASK_STOP_CUSTOM_ID_PREFIX = 'task:stop:';
 export const PANEL_CUSTOM_ID_PREFIX = 'panel';
-export type PanelScope = 'model' | 'status' | 'project' | 'learn' | 'decompose' | 'feedback' | 'radar' | 'worktree';
-const VALID_PANEL_SCOPES = new Set<PanelScope>(['model', 'status', 'project', 'learn', 'decompose', 'feedback', 'radar', 'worktree']);
+export type PanelScope = 'model' | 'status' | 'project' | 'learn' | 'decompose' | 'feedback' | 'radar' | 'worktree' | 'checkpoint';
+const VALID_PANEL_SCOPES = new Set<PanelScope>(['model', 'status', 'project', 'learn', 'decompose', 'feedback', 'radar', 'worktree', 'checkpoint']);
 export const DISCORD_CUSTOM_ID_MAX_LEN = 100;
 export const DISCORD_EMBED_FOOTER_MAX_LEN = 2048;
 export const DISCORD_MESSAGE_CONTENT_MAX_LEN = 2000;
@@ -153,6 +153,10 @@ export interface HotRepoProposalCardInput {
   installScriptOnly?: boolean;
   safetyWarnings?: readonly string[];
   pushedAt?: string | null;
+  createdAt?: string | null;
+  ownerType?: 'Organization' | 'User' | null;
+  /** New repo with unusually many stars per day (an estimate). */
+  fastStars?: boolean;
   /** Card language (default Vietnamese); any other tag gets English labels. */
   lang?: string;
   /** Project cards: which part of the project the repo may help. */
@@ -1290,6 +1294,17 @@ export function buildHotRepoProposalCardPayload(input: HotRepoProposalCardInput)
   const learningsText = input.learnings.length > 0
     ? input.learnings.slice(0, 4).map((l) => `• ${l}`).join('\n')
     : t('• Cần đọc thêm README để rút ra điểm đáng học.', '• Read the README to see what is worth learning.');
+  const unknownText = t('Chưa rõ', 'Unknown');
+  const ownerText = input.ownerType === 'Organization'
+    ? t('Tổ chức', 'Organization')
+    : input.ownerType === 'User' ? t('Cá nhân', 'Individual') : unknownText;
+  const originText = [
+    `${t('Chủ repo', 'Owner')}: **${ownerText}**`,
+    `${t('Tạo ngày', 'Created')}: **${input.createdAt?.slice(0, 10) || unknownText}**`,
+    ...(input.fastStars
+      ? [t('⚠️ Repo mới mà sao tăng rất nhanh (ước lượng)', '⚠️ New repo gaining stars very fast (estimate)')]
+      : []),
+  ].join('\n');
   const safetyText = input.safetyPassed
     ? t('PASS — Chỉ đọc, 0 tự động cài/sửa', 'PASS — Read-only, nothing is installed or changed')
     : input.installScriptOnly
@@ -1315,6 +1330,7 @@ export function buildHotRepoProposalCardPayload(input: HotRepoProposalCardInput)
           { name: t('Chỉ số', 'Stats'), value: truncate(`${starsText} • ${forksText}\n${t('Ngôn ngữ', 'Language')}: **${langText}**\nLicense: **${licenseText}**\n${t('Cập nhật cuối', 'Last update')}: **${input.pushedAt?.slice(0, 10) || t('Chưa rõ', 'Unknown')}**`, 240), inline: true },
           { name: t('Chủ đề khớp', 'Matched topics'), value: truncate(profilesText, 240), inline: true },
           { name: t('An toàn', 'Safety'), value: truncate(safetyText, 260), inline: true },
+          { name: t('Nguồn gốc', 'Origin'), value: truncate(originText, 240), inline: true },
           ...(input.helps ? [{ name: t('Giúp được gì', 'How it may help'), value: truncate(input.helps, 500) }] : []),
           { name: t('Điểm đáng học', 'Worth learning'), value: truncate(learningsText, 950) },
           { name: t('Tín hiệu kỹ thuật', 'Technical signals'), value: truncate(signalsText, 400), inline: true },
@@ -2430,7 +2446,7 @@ export function buildHelpEmbed(topic?: string, brandLabel = 'the Assistant'): Re
   };
 }
 
-export function buildTaskStatsEmbed(title: string, stats: TaskStats): Record<string, unknown> {
+export function buildTaskStatsEmbed(title: string, stats: TaskStats, checks: readonly CheckStats[] = []): Record<string, unknown> {
   const pct = (part: number, total: number): string => (total > 0 ? `${Math.round((part / total) * 100)}%` : '–');
   const time = (ms: number): string => {
     const sec = Math.round(ms / 1000);
@@ -2465,6 +2481,18 @@ export function buildTaskStatsEmbed(title: string, stats: TaskStats): Record<str
           1024,
         ),
       },
+      ...(checks.length > 0
+        ? [{
+            name: 'Test và CI theo model',
+            value: truncate(
+              checks.slice(0, 8)
+                .map((c) => `\`${redactSecrets(c.model)}\` (${c.source === 'ci' ? 'CI' : 'test trước khi merge/PR'}): xanh ngay lần đầu `
+                  + `${c.firstPass}/${c.branches} nhánh (${pct(c.firstPass, c.branches)}) • ${(c.failedCommits / c.branches).toFixed(1)} lần đỏ/nhánh`)
+                .join('\n'),
+              1024,
+            ),
+          }]
+        : []),
     ],
     footer: { text: '"Xong" là AI chạy hết lượt, chưa chắc đã đúng. Một việc = một thread.' },
   };

@@ -2,13 +2,11 @@
  * The bot improving its own code: finds the problems it logged and what the owner had to do by hand,
  * has a worker fix one in a worktree, and checks the result itself. It never merges or deploys; the owner does.
  */
-import { spawn } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { buildSanitizedSubprocessEnv } from '../adapters/types.ts';
 import { redactSecrets } from '../policy/redact.ts';
 import type { WorkdirPolicy } from '../policy/workdir.ts';
+import { runIsolated } from '../review/isolated-run.ts';
 import { commitWorktree, git, gitOk, lines } from '../review/worktree-diff.ts';
 import type { AssistantStore, WorktreeRecord } from '../store/sqlite-store.ts';
 
@@ -141,8 +139,8 @@ function mostFrequent(found: Map<string, Problem>): Problem[] {
 
 /**
  * What the owner had to do or put up with although nothing was logged as an error: stopping a task,
- * compacting a thread, failed tests and reviews. Picking the model is left out: alternating models
- * to check each other's work is a way of working, not a problem.
+ * compacting a thread, undoing an edit, failed tests, reviews and checks before a merge. Picking the
+ * model is left out: alternating models to check each other's work is a way of working, not a problem.
  */
 export function listOwnerSignals(store: AssistantStore, sinceMs: number): Problem[] {
   const since = new Date(sinceMs).toISOString();
@@ -177,6 +175,15 @@ export function listOwnerSignals(store: AssistantStore, sinceMs: number): Proble
     } else {
       add('tests_failed: task xong nhưng test hỏng', log.createdAt, byRun.get(log.runId ?? '')?.prompt);
     }
+  }
+  for (const log of store.listLogsByType(['checkpoint_undo'], since)) {
+    const id = /\bcp_[0-9a-f]+/.exec(log.message)?.[0];
+    const raw = id && store.getDaemonState(`checkpoint:${id}`);
+    const taskId = raw ? (JSON.parse(raw) as { taskId?: string }).taskId : undefined;
+    add('owner_undid: bạn bấm Hoàn tác phần bot vừa sửa', log.createdAt, taskId && store.getTask(taskId)?.prompt);
+  }
+  for (const log of store.listLogsByType(['review_merge_held', 'review_pr_held'], since)) {
+    add('checks_failed: bị dừng ở bước kiểm tra trước khi merge/PR', log.createdAt);
   }
   return mostFrequent(found);
 }
@@ -228,7 +235,7 @@ export function buildSelfImprovePrompt(focus: string): string {
     focus
       ? `The owner asks for this improvement: ${focus}`
       : 'Pick the ONE problem from the "own_problems" data that costs the owner most and that this code can fix. Skip problems caused by settings, quota or the network, and ones already fixed in the code or in "earlier_changes". An earlier change that did not reduce its problem needs another cause, not the same fix again.',
-    'The owner_*, review_failed and tests_failed problems are not errors: they count what the owner had to do by hand or got back unfinished. Ask why it was needed and remove that reason. Never lower such a count by hiding the signal, logging less or making the action harder, and never make a costlier model the default: that is the owner\'s choice.',
+    'The owner_*, review_failed, tests_failed and checks_failed problems are not errors: they count what the owner had to do by hand or got back unfinished. Ask why it was needed and remove that reason. Never lower such a count by hiding the signal, logging less or making the action harder, and never make a costlier model the default: that is the owner\'s choice.',
     'The examples quote private requests: never copy them into code, tests, docs or commit messages.',
     'Find the root cause in the code before changing anything. Make the smallest change that fixes it; no refactoring, renaming or extra features.',
     'Add a test that fails without the change. Never delete or loosen an existing test.',
@@ -275,50 +282,15 @@ export interface TestRun {
 
 /** Runs the repository's own tests without the bot's secrets or home folder. */
 export function runOwnTests(cwd: string, signal?: AbortSignal): Promise<TestRun> {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'self-improve-home-'));
-  const who = { NAME: 'self-improve', EMAIL: 'self-improve@example.com' };
-  const env = {
-    ...buildSanitizedSubprocessEnv(),
-    HOME: home,
-    GIT_AUTHOR_NAME: who.NAME, GIT_AUTHOR_EMAIL: who.EMAIL, GIT_COMMITTER_NAME: who.NAME, GIT_COMMITTER_EMAIL: who.EMAIL,
-  };
-  for (const key of ['XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME']) delete (env as NodeJS.ProcessEnv)[key];
-  return new Promise((resolve) => {
-    const posix = process.platform !== 'win32';
-    const child = spawn('npm', ['test'], { cwd, env, detached: posix, shell: !posix, stdio: ['ignore', 'pipe', 'pipe'] });
-    let out = '';
-    const keep = (chunk: Buffer) => { out = (out + chunk.toString('utf8')).slice(-400_000); };
-    child.stdout.on('data', keep);
-    child.stderr.on('data', keep);
-    let reason = '';
-    const stop = (why: string) => {
-      reason ||= why;
-      try {
-        // The whole group: test runners start workers of their own.
-        if (posix && child.pid) process.kill(-child.pid, 'SIGKILL');
-        else child.kill('SIGKILL');
-      } catch {
-        // Already gone.
-      }
-    };
-    const timer = setTimeout(() => stop('hết thời gian chạy test'), TEST_TIMEOUT_MS);
-    const onAbort = () => stop('đã dừng');
-    if (signal?.aborted) onAbort();
-    signal?.addEventListener('abort', onAbort, { once: true });
-    const finish = (code: number | null, error = '') => {
-      clearTimeout(timer);
-      signal?.removeEventListener('abort', onAbort);
-      fs.rmSync(home, { recursive: true, force: true });
-      const names = [...out.matchAll(/^\s*(?:✖|not ok \d+ -) (.+?)(?: \([\d.]+m?s\))?$/gm)]
+  return runIsolated('npm', ['test'], { cwd, timeoutMs: TEST_TIMEOUT_MS, shell: process.platform === 'win32', ...(signal ? { signal } : {}) })
+    .then(({ code, output, stopped }) => {
+      const names = [...output.matchAll(/^\s*(?:✖|not ok \d+ -) (.+?)(?: \([\d.]+m?s\))?$/gm)]
         .map((m) => m[1]!.trim())
         .filter((name) => name !== 'failing tests:');
       const failed = [...new Set(names)];
-      const passed = code === 0 && !reason && !error;
-      resolve({ passed, failed: passed ? [] : failed.length > 0 && !reason ? failed : [reason || error || `npm test thoát với mã ${code}`] });
-    };
-    child.on('error', (err) => finish(null, redactSecrets(err.message)));
-    child.on('close', (code) => finish(code));
-  });
+      const passed = code === 0 && !stopped;
+      return { passed, failed: passed ? [] : failed.length > 0 && !stopped ? failed : [stopped || `npm test thoát với mã ${code}`] };
+    });
 }
 
 export interface SelfCheck {

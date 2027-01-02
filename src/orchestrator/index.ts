@@ -46,6 +46,7 @@ export {
 } from './radar-scheduler.ts';
 export {
   SingleFlightTaskQueue,
+  formatTaskNotificationRef,
   type QueueNotifier,
   type SingleFlightTaskQueueOptions,
 } from './task-queue.ts';

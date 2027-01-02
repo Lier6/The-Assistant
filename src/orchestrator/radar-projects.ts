@@ -376,10 +376,14 @@ export async function scanWithProfile(input: {
     lang,
     // Excluded before the core picks its top repos, so old cards and rejects don't crowd out new ones.
     excludeRepos: [...new Set([...base.excludeRepos, ...input.skipRepos])].filter((r) => REPO_NAME_RE.test(r)),
+    // Rank by fit before the core cuts its top repos. Keywords stay local: only topics are searched.
+    rankBy: 'relevance',
+    avoidTerms: input.profile.avoid,
     profiles: input.profile.topics.map((t, i) => ({
       id: `t${i + 1}`,
       label: t.term,
       topics: [t.term],
+      keywords: input.profile.keywords,
     })),
   };
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ca-radar-profile-'));

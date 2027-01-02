@@ -78,7 +78,7 @@ function writeProject(dir: string, pkgName: string): void {
     '## Storage',
     'SQLite database with FTS5. SQLite everywhere.',
     '## Bot',
-    'A Discord bot; Discord slash commands. secretcustomer data.',
+    'A Discord bot in Node.js; Discord slash commands. secretcustomer data.',
   ].join('\n'));
 }
 
@@ -185,6 +185,18 @@ test('install-script repos are shown with a warning only when nothing else is wr
   }));
   assert.match(card('vi'), /CẢNH BÁO — README có lệnh tải script/);
   assert.match(card('en'), /WARNING — The README pipes/);
+});
+
+test('radar cards show where a repo comes from, or say it is unknown', () => {
+  const card = (extra: Partial<CoreRadarItem>, lang = 'vi') => JSON.stringify(buildHotRepoProposalCardPayload({
+    ...item('a/b', extra), lang, proposalId: 'p1', safetyPassed: true,
+  }));
+  const full = card({ createdAt: '2026-12-01T00:00:00Z', ownerType: 'Organization', fastStars: true });
+  assert.match(full, /Chủ repo: \*\*Tổ chức\*\*.*Tạo ngày: \*\*2026-12-01\*\*.*sao tăng rất nhanh/);
+  assert.match(card({ ownerType: 'User' }, 'en'), /Owner: \*\*Individual\*\*.*Created: \*\*Unknown\*\*/);
+  const bare = card({});
+  assert.match(bare, /Chủ repo: \*\*Chưa rõ\*\*.*Tạo ngày: \*\*Chưa rõ\*\*/);
+  assert.doesNotMatch(bare, /sao tăng/);
 });
 
 test('short private names are blocked as segments without blocking public vocabulary', () => {
@@ -398,6 +410,13 @@ test('per-project radar: approval, opt-in, private config, own forum, dedupe, si
     assert.ok((scans[0].config.profiles as unknown[]).length <= 3);
     assert.equal(scans[0].config.maxResults, 5);
     assert.doesNotMatch(JSON.stringify(scans[0].config), /languages/);
+    assert.equal(scans[0].config.rankBy, 'relevance');
+    assert.ok((scans[0].config.avoidTerms as string[]).includes('awesome'));
+    const approvedKeywords = loadProjectRadarState(store, alpha.id).approved!.keywords;
+    assert.ok(approvedKeywords.length > 0);
+    for (const p of scans[0].config.profiles as Array<{ keywords: string[] }>) {
+      assert.deepEqual(p.keywords, approvedKeywords);
+    }
     // The summary is translated in one read-only call; the lone reply that is not JSON keeps the original.
     assert.equal(translations.length, 1);
     assert.match(translations[0], /into Vietnamese \(vi\)/);

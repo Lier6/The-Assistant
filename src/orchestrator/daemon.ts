@@ -38,11 +38,13 @@ import { TheAssistantOrchestrator } from './orchestrator.ts';
 import { HotRepoRadarScheduler, type RadarSchedulerConfig } from './radar-scheduler.ts';
 import { SingleFlightTaskQueue } from './task-queue.ts';
 import type { FeatureConfig } from './features.ts';
+import { Checkpoints } from '../review/checkpoints.ts';
 import { EditRequests } from '../review/edit-requests.ts';
 import { GithubFeedbackRouter } from '../review/github-feedback.ts';
 import {
   createRepoFollowup,
   createWorktreeFollowup,
+  reportPublishChecks,
   enqueueGithubTask,
   enqueueWorktreeEdit,
   submitReviewComments,
@@ -219,7 +221,11 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
     onHitlDecision: async (event) => orchestrator.handleHitlDecision(event),
     onProposalDecision: async (event) => taskQueue.handleProposalDecision(event),
     onPanelAction: async (event) =>
-      event.scope === 'feedback' ? editRequests.decide(event) : taskQueue.handlePanelAction(event),
+      event.scope === 'feedback'
+        ? editRequests.decide(event)
+        : event.scope === 'checkpoint'
+          ? checkpoints?.decide(event) ?? { accepted: false, message: 'Hoàn tác đang tắt.' }
+          : taskQueue.handlePanelAction(event),
     ...(options.discordConfig.slashCommandsEnabled
       ? { onSlashCommand: async (event) => taskQueue.handleSlashCommand(event) }
       : {}),
@@ -338,10 +344,24 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
     mentionUserIds: [...options.discordConfig.allowedUserIds],
   });
 
+  const checkpoints = features?.checkpoints && options.dbPath !== ':memory:'
+    ? new Checkpoints({
+        store,
+        root: path.join(path.dirname(path.resolve(options.dbPath)), 'checkpoints'),
+        withLock: (dir, fn) => taskQueue.withCheckoutLock(
+          { id: `checkpoint:${dir}`, taskQueueId: null, threadId: null, repoWorkdir: dir }, fn,
+        ),
+        onLog: emitLog,
+      })
+    : undefined;
+
   const githubFeedback = features?.github?.followup
     ? new GithubFeedbackRouter({
         store,
         submit: (wt, request) => editRequests.submit(wt, request),
+        notify: async (wt, text) => {
+          if (wt.threadId) await sendPlain(wt.threadId, text);
+        },
         onLog: emitLog,
       })
     : undefined;
@@ -356,6 +376,7 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
         onComments: (wt, comments) => submitReviewComments(editRequests, wt, comments),
         onPullRequest: (wt, prNumber) => store.updateWorktree(wt.id, { prNumber }),
         withPublishLock: (wt, publish) => taskQueue.withCheckoutLock(wt, publish),
+        onChecked: (wt, report) => reportPublishChecks(store, editRequests, wt, report),
         ...(features.github
           ? {
               github: {
@@ -423,6 +444,7 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
       : {}),
     ...(worktreeFollowup ? { onWorktreeResult: worktreeFollowup } : {}),
     ...(repoFollowup ? { repoFollowup } : {}),
+    ...(checkpoints ? { checkpoints } : {}),
     store,
     engine,
     workdirPolicy: options.workdirPolicy,

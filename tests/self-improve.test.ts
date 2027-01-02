@@ -101,12 +101,17 @@ test('What the owner had to do by hand is offered next to the errors', async (t)
   log('auto_review_done', `run=${run.id} subject=none cli=x verdict=PASS source=json`);
   store.appendLog({ level: 'warn', eventType: 'verify_failed_no_hitl', message: 'Worker reported FAIL', runId: run.id });
 
+  store.setDaemonState('checkpoint:cp_0123456789ab', JSON.stringify({ id: 'cp_0123456789ab', taskId: chosen.id }));
+  log('checkpoint_undo', 'cp_0123456789ab: 3 file(s) restored, 0 kept.');
+  log('review_merge_held', 'merge for worktree wt_1 stopped by its checks');
+
   const signals = listOwnerSignals(store, Date.now() - DAY);
   const byKind = new Map(signals.map((s) => [s.signature.split(':')[0], s]));
   assert.deepEqual([...byKind].map(([kind, s]) => [kind, s.count]).sort(), [
-    ['owner_compacted', 1], ['owner_stopped', 2], ['review_failed', 1], ['tests_failed', 1],
+    ['checks_failed', 1], ['owner_compacted', 1], ['owner_stopped', 2], ['owner_undid', 1], ['review_failed', 1], ['tests_failed', 1],
   ]);
   assert.deepEqual(byKind.get('tests_failed')!.examples, ['sửa giỏ hàng']);
+  assert.deepEqual(byKind.get('owner_undid')!.examples, ['sửa giỏ hàng']);
   assert.match(byKind.get('review_failed')!.examples![0]!, /quên kiểm tra rỗng/);
   assert.match(byKind.get('owner_stopped')!.examples![0]!, /^after 0 min: Vẽ lại trang chủ/);
   assert.doesNotMatch(JSON.stringify(signals), /abcdefghijklmnop/, 'secrets in a request are masked');

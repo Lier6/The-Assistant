@@ -277,6 +277,18 @@ CREATE TABLE IF NOT EXISTS review_state (
   updated_at TEXT NOT NULL
 );
 
+-- One row per commit and workflow; a rerun replaces the result, not the time it was first seen.
+CREATE TABLE IF NOT EXISTS check_results (
+  worktree_id TEXT NOT NULL REFERENCES worktrees(id) ON DELETE CASCADE,
+  source TEXT NOT NULL CHECK (source IN ('local', 'ci')),
+  workflow TEXT NOT NULL,
+  head_sha TEXT NOT NULL,
+  passed INTEGER NOT NULL,
+  model TEXT NOT NULL,
+  recorded_at TEXT NOT NULL,
+  PRIMARY KEY (worktree_id, source, workflow, head_sha)
+);
+
 CREATE INDEX IF NOT EXISTS idx_handoffs_run_id ON handoffs(run_id, step_index);
 CREATE INDEX IF NOT EXISTS idx_hitl_status ON hitl_queue(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_event_logs_run_id ON event_logs(run_id, id);

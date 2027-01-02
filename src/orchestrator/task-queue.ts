@@ -171,6 +171,7 @@ import {
 } from './nl-intent.ts';
 import { AdapterError } from '../adapters/types.ts';
 import { MAX_QUOTA_RESUMES, planQuotaResume } from './quota-resume.ts';
+import type { Checkpoints, Snapshot } from '../review/checkpoints.ts';
 import type { createRepoFollowup } from '../review/worktree-followup.ts';
 import { buildTaskLock, locksConflict, overlaps, type TaskLock } from './task-locks.ts';
 import {
@@ -355,6 +356,8 @@ export interface SingleFlightTaskQueueOptions {
   }) => Promise<void>;
   /** Reviews edits a task made outside its worktree, in any repository of the workspace. */
   repoFollowup?: ReturnType<typeof createRepoFollowup>;
+  /** Undo for tasks that edit a folder in place. */
+  checkpoints?: Pick<Checkpoints, 'snapshot' | 'finish'>;
   /** Discord user IDs to mention when waiting for approvals or input. */
   notifyUserIds?: readonly string[];
   onLog?: (level: 'info' | 'warn' | 'error', eventType: string, message: string) => void;
@@ -455,6 +458,36 @@ function holdsGitRepos(dir: string): boolean {
 /** A video message is picked up again after at most this many restarts. */
 const MAX_VIDEO_RESUMES = 3;
 
+export function formatTaskNotificationRef(input: {
+  taskId: string;
+  threadId?: string | null;
+  channelId?: string | null;
+  progressMessageId?: string | null;
+  hasFollowup?: boolean;
+  defaultChannelId?: string | null;
+  guildId?: string | null;
+}): string {
+  const threadId = input.threadId?.trim() || null;
+  const channelId = input.channelId?.trim() || null;
+  const defaultChannelId = input.defaultChannelId?.trim() || null;
+  const progressMessageId = input.progressMessageId?.trim() || null;
+  const guildId = input.guildId?.trim() || null;
+
+  if (threadId) {
+    return `<#${threadId}>`;
+  }
+  if (!input.hasFollowup && channelId && channelId !== defaultChannelId) {
+    const taskRef = guildId && progressMessageId
+      ? `[${input.taskId}](https://discord.com/channels/${guildId}/${channelId}/${progressMessageId})`
+      : `\`${input.taskId}\``;
+    return `<#${channelId}> (${taskRef})`;
+  }
+  if (guildId && channelId && progressMessageId) {
+    return `[${input.taskId}](https://discord.com/channels/${guildId}/${channelId}/${progressMessageId})`;
+  }
+  return `\`${input.taskId}\``;
+}
+
 export class SingleFlightTaskQueue {
   private readonly store: AssistantStore;
   private readonly engine: TaskExecutionEngine;
@@ -492,6 +525,7 @@ export class SingleFlightTaskQueue {
   private kickPending = false;
   private readonly turboRequiresWorktree: boolean | 'auto';
   private readonly repoFollowup?: SingleFlightTaskQueueOptions['repoFollowup'];
+  private readonly checkpoints?: SingleFlightTaskQueueOptions['checkpoints'];
   private readonly onWorktreeResult?: SingleFlightTaskQueueOptions['onWorktreeResult'];
   private readonly notifyUserIds: readonly string[];
   private readonly preExecMessages = new Map<string, { channelId: string; messageId: string }>();
@@ -560,6 +594,7 @@ export class SingleFlightTaskQueue {
     this.memoryTidyNotes = Math.max(0, options.memoryTidyNotes ?? 0);
     this.quotaResumeMaxWaitMs = Math.max(0, options.quotaResumeMaxWaitMs ?? 0);
     this.repoFollowup = options.repoFollowup;
+    this.checkpoints = options.checkpoints;
     this.onWorktreeResult = options.onWorktreeResult;
     this.driveRemote = options.driveRemote;
     this.videoTools = options.videoTools;
@@ -809,6 +844,21 @@ export class SingleFlightTaskQueue {
     });
   }
 
+  private checkpointFailed(taskId: string, err: unknown): undefined {
+    const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err)).slice(0, 300);
+    this.onLog('warn', 'checkpoint_failed', `Task ${taskId} cannot be undone: ${safeMsg}`);
+    return undefined;
+  }
+
+  private async offerUndo(before: Snapshot, taskId: string, channelId: string): Promise<void> {
+    try {
+      const card = await this.checkpoints!.finish(before, taskId);
+      if (card) await this.notifier?.sendMessageToChannel?.(channelId, card);
+    } catch (err) {
+      this.checkpointFailed(taskId, err);
+    }
+  }
+
   /** Run `fn` (merge/PR) only while no task holds this worktree's thread or main checkout. */
   async withCheckoutLock<T>(
     wt: { id: string; taskQueueId: string | null; threadId: string | null; repoWorkdir: string },
@@ -1029,7 +1079,11 @@ export class SingleFlightTaskQueue {
           ...(active.worktreeLabel ? { worktreeLabel: active.worktreeLabel } : {}),
         }));
       }
-      await this.notifyResult(followup, task.threadId, `Task \`${task.id}\`: ${detail}`);
+      await this.notifyResult(
+        followup,
+        task.threadId,
+        `Task ${this.taskNotificationRef(task, followup, active.progressMessageId)}: ${detail}`,
+      );
     } catch (err) {
       const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
       this.onLog('warn', 'task_parked_notify_failed', `Could not announce parked task ${task.id}: ${safeMsg}`);
@@ -3624,18 +3678,19 @@ export class SingleFlightTaskQueue {
           const statsThread = rawTarget === 'current' && event.channelId
             ? resolvedThread ?? this.store.getThread(event.channelId)
             : null;
-          const stats = this.store.getTaskStats({
+          const statsScope = {
             ...(statsThread ? { threadId: statsThread.threadId } : channelProj ? { workdir: channelProj.workdir } : {}),
             period: rawPeriod as ProjectUsagePeriod,
             nowMs: this.nowFn(),
-          });
+          };
+          const stats = this.store.getTaskStats(statsScope);
           const label = statsThread ? (statsThread.title || 'Current Thread') : (channelProj?.name ?? 'All Projects');
           if (stats.finished === 0) {
             return { content: `No finished tasks for **${redactSecrets(label)}** (${rawPeriod}).`, ephemeral: true };
           }
           return {
             content: '',
-            embeds: [buildTaskStatsEmbed(`Task Outcomes (${label} • ${rawPeriod})`, stats)],
+            embeds: [buildTaskStatsEmbed(`Task Outcomes (${label} • ${rawPeriod})`, stats, this.store.getCheckStats(statsScope))],
             ephemeral: true,
           };
         }
@@ -4650,17 +4705,23 @@ export class SingleFlightTaskQueue {
           ? projectPath
           : memoryPath;
         if (action === 'view') {
+          // A bare ``` inside a note would open a code block in Discord; only the display is changed.
+          const line = (e: string) => `- ${e.replace(/```/g, '`\u200b`\u200b`')}`;
+          const nearCapLine = (health: { nearCap: boolean; usedPercent: number }) => health.nearCap
+            ? `\n⚠️ Sắp đầy trần (${health.usedPercent}%). Nên chạy \`/memory action:compact\` hoặc \`/memory action:audit\` để dọn.`
+            : '';
           const snapshot = loadPersonalMemory(memoryPath);
           const own = projectPath ? loadPersonalMemory(projectPath) : null;
           if (project && own && own.entries.length > 0) {
-            const shared = snapshot?.entries.map((e) => `- ${e}`).join('\n') || '- (trống)';
+            const shared = snapshot?.entries.map(line).join('\n') || '- (trống)';
+            const sharedHealth = inspectPersonalMemoryHealth(memoryPath);
             return {
               split: true,
               content: redactSecrets([
                 `**Memory của ${project.name}** (${own.charCount}/${own.maxChars} chars • ${countHelpfulNotes(projectPath!)} mục đã giúp task)`,
-                ...own.entries.map((e) => `- ${e}`),
-                `**MEMORY.md dùng chung** (${snapshot?.charCount ?? 0}/${MAX_PERSONAL_MEMORY_CHARS} chars)`,
-                shared,
+                ...own.entries.map(line),
+                `**MEMORY.md dùng chung** (${snapshot?.charCount ?? 0}/${MAX_PERSONAL_MEMORY_CHARS} chars • ${sharedHealth.usedPercent}%)`,
+                `${shared}${nearCapLine(sharedHealth)}`,
               ].join('\n')),
               ephemeral: true,
             };
@@ -4672,14 +4733,11 @@ export class SingleFlightTaskQueue {
             };
           }
           const health = inspectPersonalMemoryHealth(memoryPath);
-          const body = snapshot.entries.map((e) => `- ${e}`).join('\n');
-          const warnLine = health.nearCap
-            ? `\n⚠️ Sắp đầy trần (${health.usedPercent}%). Nên chạy \`/memory action:compact\` hoặc \`/memory action:audit\` để dọn.`
-            : '';
+          const body = snapshot.entries.map(line).join('\n');
           return {
             split: true,
             content: redactSecrets(
-              `**Personal MEMORY.md** (${snapshot.charCount}/${snapshot.maxChars} chars • ${health.usedPercent}%)\n${body}${warnLine}`,
+              `**Personal MEMORY.md** (${snapshot.charCount}/${snapshot.maxChars} chars • ${health.usedPercent}%)\n${body}${nearCapLine(health)}`,
             ),
             ephemeral: true,
           };
@@ -5983,6 +6041,10 @@ export class SingleFlightTaskQueue {
               return undefined;
             })
           : undefined;
+        // A worktree is its own undo; this is for edits made straight in the folder.
+        const checkpoint = effectiveAllowEditsForTask && effectiveIsolationForTask !== 'worktree' && targetChannelId
+          ? await this.checkpoints?.snapshot(effectiveWorkdir).catch((err) => this.checkpointFailed(task.id, err))
+          : undefined;
         const selfEvidence = task.source === SELF_IMPROVE_SOURCE
           ? await collectSelfEvidence(this.store, task.workdir, this.nowFn())
           : undefined;
@@ -6063,6 +6125,8 @@ export class SingleFlightTaskQueue {
           },
         });
         } finally {
+          // Also after a failure or a stop: a half-finished edit is what one most wants to undo.
+          if (checkpoint) await this.offerUndo(checkpoint, task.id, targetChannelId!);
           const isAgyWorker = (name?: string): boolean => name === 'agy-cli' || name === 'agy';
           // A run can mix CLIs (failover, phased split), so look at every step, not the last one.
           const lastAgyStep = usageSteps.filter((step) => isAgyWorker(step.worker)).at(-1);
@@ -6192,7 +6256,11 @@ export class SingleFlightTaskQueue {
           this.store.updateTaskStatus(task.id, 'failed', { lastError: errMsg });
           this.store.updateKanbanTaskStatusByQueueId(task.id, 'blocked');
           await this.finalizeProgressCard(active, 'failed', errMsg, undefined, worktreeCard);
-          await this.notifyResult(followup, task.threadId, `Task \`${task.id}\` failed: no execution outcome.`);
+          await this.notifyResult(
+            followup,
+            task.threadId,
+            `Task ${this.taskNotificationRef(task, followup, active.progressMessageId)} failed: no execution outcome.`,
+          );
           return;
         }
 
@@ -6608,7 +6676,11 @@ export class SingleFlightTaskQueue {
                   `[Bước 1A/2 — Sandbox 1] Đã trích xuất **${repoFullName}**. Đang tự động chạy bước 1B (\`${compareTask.id}\`) để đối chiếu với mã nguồn project nội bộ...`,
                   targets.primaryWorkdir,
                 );
-                await this.notifyResult(followup, task.threadId, `Task \`${task.id}\` **completed**: ${summary}`);
+                await this.notifyResult(
+                  followup,
+                  task.threadId,
+                  `Task ${this.taskNotificationRef(task, followup, active.progressMessageId)} **completed**: ${summary}`,
+                );
                 return;
               }
               this.store.updateTaskStatus(compareTask.id, 'cancelled', {
@@ -6877,7 +6949,11 @@ export class SingleFlightTaskQueue {
               await this.sendMarkdownToChannel(task.channelId, `⚠️ Không kiểm tra được bản tự sửa (task \`${task.id}\`): ${safeMsg}`);
             });
           }
-          await this.notifyResult(followup, task.threadId, `Task \`${task.id}\` **completed**: ${summary}`);
+          await this.notifyResult(
+            followup,
+            task.threadId,
+            `Task ${this.taskNotificationRef(task, followup, active.progressMessageId)} **completed**: ${summary}`,
+          );
         } else if (outcome.outcome === 'hitl_required') {
           const currentHitl = this.store.getHitlItem(outcome.hitlId);
           if (currentHitl && currentHitl.status !== 'pending') {
@@ -6893,7 +6969,7 @@ export class SingleFlightTaskQueue {
               await this.notifyResult(
                 followup,
                 task.threadId,
-                `Task \`${task.id}\` HITL \`${outcome.hitlId}\` approved; re-queued for execution.`,
+                `Task ${this.taskNotificationRef(task, followup, active.progressMessageId)} HITL \`${outcome.hitlId}\` approved; re-queued for execution.`,
               );
             }
             // Decided before the reply went out: still deliver it, unless the task runs again.
@@ -6928,7 +7004,7 @@ export class SingleFlightTaskQueue {
           await this.notifyResult(
             followup,
             task.threadId,
-            `Task \`${task.id}\` **paused for HITL** (\`${outcome.hitlId}\`). Approve/Reject/Pause on the card in this channel.`,
+            `Task ${this.taskNotificationRef(task, followup, active.progressMessageId)} **paused for HITL** (\`${outcome.hitlId}\`). Approve/Reject/Pause on the card in this channel.`,
           );
           // The dispatcher stops claiming while a HITL gate is open.
           return;
@@ -6940,7 +7016,11 @@ export class SingleFlightTaskQueue {
           if (task.source === 'hot_repo_compare') {
             await this.postHotRepoCompareFallback(task, targetChannelId, reason);
           }
-          await this.notifyResult(followup, task.threadId, `Task \`${task.id}\` **cancelled**: ${reason}`);
+          await this.notifyResult(
+            followup,
+            task.threadId,
+            `Task ${this.taskNotificationRef(task, followup, active.progressMessageId)} **cancelled**: ${reason}`,
+          );
         } else if (
           this.store.getActiveCooldownGroups(this.nowFn()).some((c) => c.groupId === result?.routeDecision.groupId)
           && await this.parkForQuota(task, active, effectiveHarness, editStepStarted, outcome.error, followup)
@@ -6956,7 +7036,7 @@ export class SingleFlightTaskQueue {
           await this.notifyResult(
             followup,
             task.threadId,
-            `Task \`${task.id}\` **failed** (${outcome.consecutiveErrors} error(s)): ${outcome.error}`,
+            `Task ${this.taskNotificationRef(task, followup, active.progressMessageId)} **failed** (${outcome.consecutiveErrors} error(s)): ${outcome.error}`,
           );
         }
       } catch (err) {
@@ -6968,7 +7048,11 @@ export class SingleFlightTaskQueue {
           if (task.source === 'hot_repo_compare') {
             await this.postHotRepoCompareFallback(task, targetChannelId, reason);
           }
-          await this.notifyResult(followup, task.threadId, `Task \`${task.id}\` **cancelled**: ${reason}`);
+          await this.notifyResult(
+            followup,
+            task.threadId,
+            `Task ${this.taskNotificationRef(task, followup, active.progressMessageId)} **cancelled**: ${reason}`,
+          );
         } else if (
           err instanceof AdapterError
           && err.code === 'QUOTA_EXHAUSTED'
@@ -6984,7 +7068,11 @@ export class SingleFlightTaskQueue {
           if (task.source === 'hot_repo_compare') {
             await this.postHotRepoCompareFallback(task, targetChannelId, safeMsg);
           }
-          await this.notifyResult(followup, task.threadId, `Task \`${task.id}\` **failed**: ${safeMsg}`);
+          await this.notifyResult(
+            followup,
+            task.threadId,
+            `Task ${this.taskNotificationRef(task, followup, active.progressMessageId)} **failed**: ${safeMsg}`,
+          );
         }
       } finally {
         active.finalized = true;
@@ -8442,6 +8530,9 @@ export class SingleFlightTaskQueue {
         learnings: item.learnings,
         suggestedSkillSlug: item.suggestedSkillSlug,
         pushedAt: item.pushedAt,
+        createdAt: item.createdAt,
+        ownerType: item.ownerType,
+        fastStars: item.fastStars,
         safetyPassed: Boolean(item.safety?.passed),
         installScriptOnly: item.safety?.installScriptOnly === true,
         safetyWarnings: item.safety?.warnings,
@@ -8493,6 +8584,22 @@ export class SingleFlightTaskQueue {
       repoNames,
       warnings,
     };
+  }
+
+  private taskNotificationRef(
+    task: Pick<TaskQueueRecord, 'id' | 'threadId' | 'channelId' | 'progressMessageId'>,
+    followup: PendingFollowupTarget | undefined,
+    progressMessageId?: string | null,
+  ): string {
+    return formatTaskNotificationRef({
+      taskId: task.id,
+      threadId: task.threadId,
+      channelId: task.channelId,
+      progressMessageId: progressMessageId ?? task.progressMessageId,
+      hasFollowup: Boolean(followup),
+      defaultChannelId: this.defaultChannelId,
+      guildId: this.guildId,
+    });
   }
 
   private async notifyResult(

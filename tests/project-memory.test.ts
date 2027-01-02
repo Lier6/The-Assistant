@@ -190,9 +190,14 @@ test('A finished task saves to its project even when the shared file is full, an
   assert.match(view.content!, /Memory của alpha[\s\S]*Alpha builds with make[\s\S]*dùng chung/);
   assert.equal(view.split, true, 'long memory is sent in parts, not cut');
   assert.ok(view.content!.includes('Shared 22:'));
+  assert.match(view.content!, /dùng chung\*\* \(\d+\/\d+ chars • [\d.]+%\)[\s\S]*Sắp đầy trần/);
   await queue.handleSlashCommand({ ...event, options: { action: 'remove', match: 'alpha builds' } } as never);
   assert.equal(loadPersonalMemory(resolveProjectMemoryPath(alpha.id, memPath))?.entries.length, 0);
   assert.equal(fs.readFileSync(memPath, 'utf8'), sharedAfter);
+  fs.appendFileSync(resolveProjectMemoryPath(alpha.id, memPath), '- Use ```bash blocks.\n');
+  const fenced = await queue.handleSlashCommand({ ...event, options: { action: 'view' } } as never);
+  assert.ok(!fenced.content!.includes('```') && fenced.content!.includes('`\u200b`\u200b`bash'));
+  assert.ok(fs.readFileSync(resolveProjectMemoryPath(alpha.id, memPath), 'utf8').includes('```bash'), 'the saved note is unchanged');
 });
 
 test('A continued thread is told about notes saved since its session started, once', async (t) => {
@@ -267,6 +272,27 @@ test('A note that helped is found again for requests worded differently', (t) =>
   assert.match(selectProjectNotes(file, 'bản đồ bị trắng')!, /Leaflet/);
   assert.doesNotMatch(selectProjectNotes(file, 'bản đồ bị trắng')!, /Receipts/);
   assert.doesNotMatch(selectProjectNotes(file, 'giúp mình sửa')!, /Leaflet|Receipts/, 'chat filler teaches nothing');
+});
+
+test('Attachment blocks and short requests are not kept as what a note helped with', (t) => {
+  const file = resolveProjectMemoryPath('proj_a', path.join(tmpDir(t), 'MEMORY.md'));
+  addProjectMemoryEntry('Receipts go to port 9100 on the counter.', file);
+  const usageFile = path.join(path.dirname(file), 'MEMORY.usage.json');
+  const asks = () => Object.values<{ uses: number; asks: string[] }>(JSON.parse(fs.readFileSync(usageFile, 'utf8')).notes)[0]!;
+  const quote = ['Receipts go to port 9100'];
+  for (const block of ['VIDEOS', 'DISCORD_IMAGE_ATTACHMENTS', 'DISCORD_FILE_ATTACHMENTS', 'SKIPPED_DISCORD_ATTACHMENTS']) {
+    recordNoteUse(file, `fix the crooked receipt print\n\n[${block}]\nThe user attached the following files.`, quote);
+  }
+  recordNoteUse(file, '[DISCORD_IMAGE_ATTACHMENTS]\nThe user attached the following files.', quote);
+  recordNoteUse(file, 'Hãy xem và phân tích hình ảnh đính kèm.\n\n[DISCORD_IMAGE_ATTACHMENTS]\nThe user attached the following files.', quote);
+  assert.deepEqual(asks(), { uses: 6, asks: ['fix the crooked receipt print'] });
+
+  // Saved by an earlier version: cleaned when read back.
+  const raw = JSON.parse(fs.readFileSync(usageFile, 'utf8'));
+  Object.values<{ asks: string[] }>(raw.notes)[0]!.asks = ['look [DISCORD_IMAGE_ATTACHMENTS] The user attached', 'print the daily sales report [VIDEOS] The user shared'];
+  fs.writeFileSync(usageFile, JSON.stringify(raw));
+  recordNoteUse(file, 'ok', quote);
+  assert.deepEqual(asks().asks, ['print the daily sales report']);
 });
 
 function tidyFixture(t: { after: (fn: () => void) => void }): { file: string; prompt: string; id: (text: string) => number } {
