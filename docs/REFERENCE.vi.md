@@ -298,6 +298,7 @@ Bỏ `--user` với dịch vụ hệ thống. Nội dung CLI in ra không nằm 
 - **Phiên của thread:** mỗi thread giữ một phiên riêng cho từng CLI. Dù bot tự chọn hay bạn ghim model cho một lượt, CLI nào chạy thì nối tiếp phiên của CLI đó; CLI mới vào thread nhận đủ ngữ cảnh và các lượt trước. Phiên cũ không còn (worktree đã dọn, CLI đã xóa) thì bot mở phiên mới ngay trong lượt đó.
 - **Lịch sử thread & Claude:** khi được phép sửa, route Opus lập kế hoạch rồi giao Sonnet/Haiku thi công (trừ khi ghim `strict`/`split:single`). Lượt mới trong thread kèm tối đa 8 lượt gần nhất / 8000 ký tự dưới dạng dữ liệu không tin cậy. Mỗi lượt còn kèm một dòng `Result:` dạng JSON (kết quả test, file đã sửa, lệnh, việc còn lại), vị trí diff và nội dung auto-review, nên chỉ cần nhắn `fix` trong thread là bot biết phải sửa gì.
 - **Kiểm thử:** `npm test` chạy toàn bộ (`node:test`). Khi đang sửa một mảng, chạy nhanh `npm run test:radar`, `test:discord` hoặc `test:policy`; trước khi commit vẫn chạy `npm test`.
+- **Chạy thử bot trên máy:** `node .claude/skills/run-the-assistant/driver.mjs --smoke` bật bot thật với Discord giả và agent giả trong thư mục tạm, không cần token và không chạm bot đang chạy. Cách gõ lệnh cho bot: [`SKILL.md`](../.claude/skills/run-the-assistant/SKILL.md).
 
 <details>
 <summary><b>Module (`src/`)</b></summary>

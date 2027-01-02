@@ -297,6 +297,7 @@ Drop `--user` for the system service. What a CLI prints is not in the log, and n
 - **Note on `.env`:** `bin/the-assistant.ts` does not auto-load `.env` files. Pass `node --env-file=/path/to/the-assistant.env bin/the-assistant.ts ...` when running manually, or let `deploy/systemd/the-assistant.service` load it via `EnvironmentFile=`.
 - **Claude & thread history:** when edits are allowed, Opus plans first and delegates edits to Sonnet/Haiku (unless `strict` or `split:single` is pinned). Thread turns carry recent history (up to 8 turns / 8000 chars) as untrusted data across CLI switches. Each turn also carries a JSON `Result:` line (test outcome, touched files, commands, what is left), its diff location and auto-review, so replying `fix` in the thread is enough to act on the findings.
 - **Verification:** `npm test` runs the whole suite (`node:test`). While working on one area, `npm run test:radar`, `test:discord` or `test:policy` run a quick subset; still run `npm test` before committing.
+- **Try the bot locally:** `node .claude/skills/run-the-assistant/driver.mjs --smoke` starts the real bot with a fake Discord and a fake agent in a temp folder. It needs no token and does not touch a running bot. How to send it commands: [`SKILL.md`](../.claude/skills/run-the-assistant/SKILL.md).
 
 <details>
 <summary><b>Modules (`src/`)</b></summary>
