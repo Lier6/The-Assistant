@@ -586,7 +586,9 @@ export class TheAssistantOrchestrator {
           ? (rawLesson as { scope?: string }).scope!.trim()
           : '';
       // A worker may mark a lesson global, but cannot assign it to another project.
-      const resolvedScope = claimedScope.toLowerCase() === 'global'
+      // Nobody approves these, so one that was not verified stays with its project.
+      const shared = claimedScope.toLowerCase() === 'global' && effectiveVerified;
+      const resolvedScope = shared
         ? 'global'
         : (opts.projectScope?.trim() || undefined);
       try {
@@ -634,7 +636,7 @@ export class TheAssistantOrchestrator {
           }
           if (typeof res.entry?.id === 'string' && res.entry.id.trim()) {
             recordedIds.push(res.entry.id.trim());
-            if (opts.projectId) this.store.setLessonProject(res.entry.id, opts.projectId);
+            if (opts.projectId && !shared) this.store.setLessonProject(res.entry.id, opts.projectId);
           }
           remainingBudget -= 1;
           this.logEvent(

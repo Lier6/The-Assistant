@@ -304,6 +304,8 @@ export interface LearnBundleLessonItem {
   content: string;
   tags: string[];
   verified: boolean;
+  /** `global`: code knowledge for every project. Anything else stays with the bundle's project. */
+  scope?: string;
 }
 
 export interface LearnBundleRecord {
