@@ -7,7 +7,7 @@
   </style>
   <rect width="1130" height="516" rx="16" fill="#0d1117"/>
   <text x="40" y="48" class="t">Tạo bot Discord: chỉ 3 việc</text>
-  <text x="40" y="74" class="m">Không cần copy ID, không cần tự chọn quyền: lệnh setup lo phần đó.</text>
+  <text x="40" y="74" class="m">Không cần copy ID, không cần tự chọn quyền: lệnh cài lo phần đó.</text>
   <rect x="40" y="100" width="330" height="360" rx="12" fill="#161b22" stroke="#30363d"/>
   <circle cx="72" cy="132" r="15" fill="#5865f2"/>
   <text x="72" y="137" class="b" text-anchor="middle">1</text>
@@ -46,10 +46,10 @@
   <text x="530" y="326" class="m">Bấm nút copy cạnh token</text>
   <text x="420" y="410" class="w">Token chỉ hiện một lần. Không gửi</text>
   <text x="420" y="432" class="w">cho ai, không dán vào khung chat AI.</text>
-  <text x="780" y="176">Chạy lệnh setup trong terminal, dán</text>
+  <text x="780" y="176">Quay lại cửa sổ đang cài, dán</text>
   <text x="780" y="198">token rồi nhấn Enter.</text>
   <rect x="780" y="216" width="290" height="164" rx="12" fill="#0b0e14" stroke="#30363d"/>
-  <text x="796" y="244" class="c">$ node bin/the-assistant.ts setup</text>
+  <text x="796" y="244" class="c">Discord bot token:</text>
   <text x="796" y="272" class="m">Khi dán sẽ không thấy chữ hiện ra</text>
   <text x="796" y="300" class="m">Mở link mời bot:</text>
   <text x="796" y="322" class="c">https://discord.com/oauth2/...</text>

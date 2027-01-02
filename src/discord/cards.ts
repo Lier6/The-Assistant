@@ -2403,7 +2403,7 @@ export function buildHelpEmbed(topic?: string, brandLabel = 'the Assistant'): Re
   }
 
   return {
-    title: `🧭 15 Lệnh Slash (/) Tối ưu — ${brandLabel}`,
+    title: `🧭 Các lệnh Slash (/) — ${brandLabel}`,
     description:
       'Gõ `/` trên Discord để chọn nhanh (có mô tả tiếng Việt & subcommand chuẩn). Xem sâu bằng `/help topic:<chuyên-mục>`:',
     color: COLOR_RUNNING,
@@ -2417,7 +2417,7 @@ export function buildHelpEmbed(topic?: string, brandLabel = 'the Assistant'): Re
         value: '`/model` _(Bảng dropdown chọn nhanh + `test`)_ • `/project` _(config/bind/forum/kanban)_ • `/worktree`',
       },
       {
-        name: '🎓 Học & Bộ nhớ (2 lệnh)',
+        name: '🎓 Học & Bộ nhớ (3 lệnh)',
         value: '`/learn` _(rút trích bài học có thẻ duyệt)_ • `/improve` _(bot tự sửa code của nó, bạn triển khai)_ • `/memory` _(view/add/edit/find/profile/maintain)_',
       },
       {

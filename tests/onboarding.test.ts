@@ -123,6 +123,38 @@ test('setup looks up every Discord ID from the token and turns on message conten
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+test('setup resumes from a saved token and replaces one that stopped working', async () => {
+  const dir = tmp();
+  const envPath = path.join(dir, 'a.env');
+  const discord = fakeDiscord();
+  discord.state.invited = true;
+  const base = { envPath, coreDir: path.join(dir, 'no-core'), workdir: dir, detectedClis: ['claude'] as const, log: () => {}, fetchImpl: discord.fetchImpl };
+  const edit = (key: string, value: string) =>
+    fs.writeFileSync(envPath, fillEnvTemplate(fs.readFileSync(envPath, 'utf8'), { [key]: value }));
+  await runSetup(base);
+
+  // The token is on file but the IDs are not: no second token prompt.
+  edit('DISCORD_BOT_TOKEN', 'good.token');
+  edit('DISCORD_ALLOWED_USER_IDS', '700000000000000007');
+  assert.deepEqual((await runSetup(base)).missing, ['DISCORD_APPLICATION_ID', 'DISCORD_GUILD_ID', 'DISCORD_CHANNEL_ID']);
+  const resumed = await runSetup({ ...base, ask: async (_q, secret) => { assert.equal(secret, false); return ''; } });
+  assert.deepEqual(resumed.missing, []);
+  assert.match(fs.readFileSync(envPath, 'utf8'), new RegExp(`^DISCORD_GUILD_ID=${GUILD}$`, 'm'));
+
+  // After "Reset Token" only the token changes; values the person set by hand stay.
+  edit('DISCORD_BOT_TOKEN', 'old.token');
+  edit('DISCORD_CHANNEL_ID', '800000000000000008');
+  await runSetup({ ...base, replaceToken: true, ask: async (_q, secret) => (secret ? 'good.token' : '') });
+  const text = fs.readFileSync(envPath, 'utf8');
+  for (const line of ['DISCORD_BOT_TOKEN=good.token', 'DISCORD_CHANNEL_ID=800000000000000008', 'DISCORD_ALLOWED_USER_IDS=700000000000000007']) {
+    assert.ok(text.includes(`${line}\n`), line);
+  }
+  // Enter at the token question changes nothing.
+  await runSetup({ ...base, replaceToken: true, ask: async () => '' });
+  assert.equal(fs.readFileSync(envPath, 'utf8'), text);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test('setup explains the manual switch when Discord refuses to turn on message content', async () => {
   const dir = tmp();
   const discord = fakeDiscord({ patchStatus: 403 });

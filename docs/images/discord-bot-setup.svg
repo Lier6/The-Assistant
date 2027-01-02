@@ -7,7 +7,7 @@
   </style>
   <rect width="1130" height="516" rx="16" fill="#0d1117"/>
   <text x="40" y="48" class="t">Create the Discord bot: only 3 things to do</text>
-  <text x="40" y="74" class="m">No IDs to copy and no permissions to pick: the setup command does that.</text>
+  <text x="40" y="74" class="m">No IDs to copy and no permissions to pick: the installer does that.</text>
   <rect x="40" y="100" width="330" height="360" rx="12" fill="#161b22" stroke="#30363d"/>
   <circle cx="72" cy="132" r="15" fill="#5865f2"/>
   <text x="72" y="137" class="b" text-anchor="middle">1</text>
@@ -46,10 +46,10 @@
   <text x="530" y="326" class="m">Copy the token shown</text>
   <text x="420" y="410" class="w">It is shown only once. Never share it</text>
   <text x="420" y="432" class="w">or paste it into an AI chat.</text>
-  <text x="780" y="176">Run setup in a terminal, paste the</text>
+  <text x="780" y="176">Back in the install window, paste the</text>
   <text x="780" y="198">token and press Enter.</text>
   <rect x="780" y="216" width="290" height="164" rx="12" fill="#0b0e14" stroke="#30363d"/>
-  <text x="796" y="244" class="c">$ node bin/the-assistant.ts setup</text>
+  <text x="796" y="244" class="c">Discord bot token:</text>
   <text x="796" y="272" class="m">Pasted text stays hidden</text>
   <text x="796" y="300" class="m">Open the invite link:</text>
   <text x="796" y="322" class="c">https://discord.com/oauth2/...</text>

@@ -187,7 +187,7 @@ const WORKFLOW_CHOICES: readonly DiscordSlashCommandOptionChoice[] = [
 ];
 
 /**
- * Guild-scoped Discord Slash Command definitions (15 clean commands with native subcommands)
+ * Guild-scoped Discord Slash Command definitions (with native subcommands)
  * and bilingual EN + VI localizations.
  */
 export const SLASH_COMMAND_DEFINITIONS: readonly DiscordSlashCommandDefinition[] = [
@@ -195,7 +195,7 @@ export const SLASH_COMMAND_DEFINITIONS: readonly DiscordSlashCommandDefinition[]
     name: 'help',
     description: 'Command guide, interactive /model overview, and workflow tips.',
     description_localizations: {
-      vi: 'Hướng dẫn nhanh 15 lệnh /, bảng /model tương tác và mẹo dùng trên Discord.',
+      vi: 'Hướng dẫn nhanh các lệnh /, bảng /model tương tác và mẹo dùng trên Discord.',
     },
     type: 1,
     options: [
@@ -207,8 +207,8 @@ export const SLASH_COMMAND_DEFINITIONS: readonly DiscordSlashCommandDefinition[]
         required: false,
         choices: [
           {
-            name: 'overview — Quick start & all 15 commands',
-            name_localizations: { vi: 'overview — Tổng quan & danh sách 15 lệnh /' },
+            name: 'overview — Quick start & all commands',
+            name_localizations: { vi: 'overview — Tổng quan & danh sách lệnh /' },
             value: 'overview',
           },
           {
