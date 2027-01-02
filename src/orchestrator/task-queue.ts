@@ -455,6 +455,36 @@ function holdsGitRepos(dir: string): boolean {
 /** A video message is picked up again after at most this many restarts. */
 const MAX_VIDEO_RESUMES = 3;
 
+export function formatTaskNotificationRef(input: {
+  taskId: string;
+  threadId?: string | null;
+  channelId?: string | null;
+  progressMessageId?: string | null;
+  hasFollowup?: boolean;
+  defaultChannelId?: string | null;
+  guildId?: string | null;
+}): string {
+  const threadId = input.threadId?.trim() || null;
+  const channelId = input.channelId?.trim() || null;
+  const defaultChannelId = input.defaultChannelId?.trim() || null;
+  const progressMessageId = input.progressMessageId?.trim() || null;
+  const guildId = input.guildId?.trim() || null;
+
+  if (threadId) {
+    return `<#${threadId}>`;
+  }
+  if (!input.hasFollowup && channelId && channelId !== defaultChannelId) {
+    const taskRef = guildId && progressMessageId
+      ? `[${input.taskId}](https://discord.com/channels/${guildId}/${channelId}/${progressMessageId})`
+      : `\`${input.taskId}\``;
+    return `<#${channelId}> (${taskRef})`;
+  }
+  if (guildId && channelId && progressMessageId) {
+    return `[${input.taskId}](https://discord.com/channels/${guildId}/${channelId}/${progressMessageId})`;
+  }
+  return `\`${input.taskId}\``;
+}
+
 export class SingleFlightTaskQueue {
   private readonly store: AssistantStore;
   private readonly engine: TaskExecutionEngine;
@@ -1029,7 +1059,11 @@ export class SingleFlightTaskQueue {
           ...(active.worktreeLabel ? { worktreeLabel: active.worktreeLabel } : {}),
         }));
       }
-      await this.notifyResult(followup, task.threadId, `Task \`${task.id}\`: ${detail}`);
+      await this.notifyResult(
+        followup,
+        task.threadId,
+        `Task ${this.taskNotificationRef(task, followup, active.progressMessageId)}: ${detail}`,
+      );
     } catch (err) {
       const safeMsg = redactSecrets(err instanceof Error ? err.message : String(err));
       this.onLog('warn', 'task_parked_notify_failed', `Could not announce parked task ${task.id}: ${safeMsg}`);
@@ -6192,7 +6226,11 @@ export class SingleFlightTaskQueue {
           this.store.updateTaskStatus(task.id, 'failed', { lastError: errMsg });
           this.store.updateKanbanTaskStatusByQueueId(task.id, 'blocked');
           await this.finalizeProgressCard(active, 'failed', errMsg, undefined, worktreeCard);
-          await this.notifyResult(followup, task.threadId, `Task \`${task.id}\` failed: no execution outcome.`);
+          await this.notifyResult(
+            followup,
+            task.threadId,
+            `Task ${this.taskNotificationRef(task, followup, active.progressMessageId)} failed: no execution outcome.`,
+          );
           return;
         }
 
@@ -6608,7 +6646,11 @@ export class SingleFlightTaskQueue {
                   `[Bước 1A/2 — Sandbox 1] Đã trích xuất **${repoFullName}**. Đang tự động chạy bước 1B (\`${compareTask.id}\`) để đối chiếu với mã nguồn project nội bộ...`,
                   targets.primaryWorkdir,
                 );
-                await this.notifyResult(followup, task.threadId, `Task \`${task.id}\` **completed**: ${summary}`);
+                await this.notifyResult(
+                  followup,
+                  task.threadId,
+                  `Task ${this.taskNotificationRef(task, followup, active.progressMessageId)} **completed**: ${summary}`,
+                );
                 return;
               }
               this.store.updateTaskStatus(compareTask.id, 'cancelled', {
@@ -6877,7 +6919,11 @@ export class SingleFlightTaskQueue {
               await this.sendMarkdownToChannel(task.channelId, `⚠️ Không kiểm tra được bản tự sửa (task \`${task.id}\`): ${safeMsg}`);
             });
           }
-          await this.notifyResult(followup, task.threadId, `Task \`${task.id}\` **completed**: ${summary}`);
+          await this.notifyResult(
+            followup,
+            task.threadId,
+            `Task ${this.taskNotificationRef(task, followup, active.progressMessageId)} **completed**: ${summary}`,
+          );
         } else if (outcome.outcome === 'hitl_required') {
           const currentHitl = this.store.getHitlItem(outcome.hitlId);
           if (currentHitl && currentHitl.status !== 'pending') {
@@ -6893,7 +6939,7 @@ export class SingleFlightTaskQueue {
               await this.notifyResult(
                 followup,
                 task.threadId,
-                `Task \`${task.id}\` HITL \`${outcome.hitlId}\` approved; re-queued for execution.`,
+                `Task ${this.taskNotificationRef(task, followup, active.progressMessageId)} HITL \`${outcome.hitlId}\` approved; re-queued for execution.`,
               );
             }
             // Decided before the reply went out: still deliver it, unless the task runs again.
@@ -6928,7 +6974,7 @@ export class SingleFlightTaskQueue {
           await this.notifyResult(
             followup,
             task.threadId,
-            `Task \`${task.id}\` **paused for HITL** (\`${outcome.hitlId}\`). Approve/Reject/Pause on the card in this channel.`,
+            `Task ${this.taskNotificationRef(task, followup, active.progressMessageId)} **paused for HITL** (\`${outcome.hitlId}\`). Approve/Reject/Pause on the card in this channel.`,
           );
           // The dispatcher stops claiming while a HITL gate is open.
           return;
@@ -6940,7 +6986,11 @@ export class SingleFlightTaskQueue {
           if (task.source === 'hot_repo_compare') {
             await this.postHotRepoCompareFallback(task, targetChannelId, reason);
           }
-          await this.notifyResult(followup, task.threadId, `Task \`${task.id}\` **cancelled**: ${reason}`);
+          await this.notifyResult(
+            followup,
+            task.threadId,
+            `Task ${this.taskNotificationRef(task, followup, active.progressMessageId)} **cancelled**: ${reason}`,
+          );
         } else if (
           this.store.getActiveCooldownGroups(this.nowFn()).some((c) => c.groupId === result?.routeDecision.groupId)
           && await this.parkForQuota(task, active, effectiveHarness, editStepStarted, outcome.error, followup)
@@ -6956,7 +7006,7 @@ export class SingleFlightTaskQueue {
           await this.notifyResult(
             followup,
             task.threadId,
-            `Task \`${task.id}\` **failed** (${outcome.consecutiveErrors} error(s)): ${outcome.error}`,
+            `Task ${this.taskNotificationRef(task, followup, active.progressMessageId)} **failed** (${outcome.consecutiveErrors} error(s)): ${outcome.error}`,
           );
         }
       } catch (err) {
@@ -6968,7 +7018,11 @@ export class SingleFlightTaskQueue {
           if (task.source === 'hot_repo_compare') {
             await this.postHotRepoCompareFallback(task, targetChannelId, reason);
           }
-          await this.notifyResult(followup, task.threadId, `Task \`${task.id}\` **cancelled**: ${reason}`);
+          await this.notifyResult(
+            followup,
+            task.threadId,
+            `Task ${this.taskNotificationRef(task, followup, active.progressMessageId)} **cancelled**: ${reason}`,
+          );
         } else if (
           err instanceof AdapterError
           && err.code === 'QUOTA_EXHAUSTED'
@@ -6984,7 +7038,11 @@ export class SingleFlightTaskQueue {
           if (task.source === 'hot_repo_compare') {
             await this.postHotRepoCompareFallback(task, targetChannelId, safeMsg);
           }
-          await this.notifyResult(followup, task.threadId, `Task \`${task.id}\` **failed**: ${safeMsg}`);
+          await this.notifyResult(
+            followup,
+            task.threadId,
+            `Task ${this.taskNotificationRef(task, followup, active.progressMessageId)} **failed**: ${safeMsg}`,
+          );
         }
       } finally {
         active.finalized = true;
@@ -8493,6 +8551,22 @@ export class SingleFlightTaskQueue {
       repoNames,
       warnings,
     };
+  }
+
+  private taskNotificationRef(
+    task: Pick<TaskQueueRecord, 'id' | 'threadId' | 'channelId' | 'progressMessageId'>,
+    followup: PendingFollowupTarget | undefined,
+    progressMessageId?: string | null,
+  ): string {
+    return formatTaskNotificationRef({
+      taskId: task.id,
+      threadId: task.threadId,
+      channelId: task.channelId,
+      progressMessageId: progressMessageId ?? task.progressMessageId,
+      hasFollowup: Boolean(followup),
+      defaultChannelId: this.defaultChannelId,
+      guildId: this.guildId,
+    });
   }
 
   private async notifyResult(
