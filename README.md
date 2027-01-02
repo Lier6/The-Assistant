@@ -51,7 +51,7 @@ In `turbo`, git repos are edited on a separate branch (a git worktree). You look
 - **Remember past work:** notes and lessons stay separate per project, and new skills wait for your approval.
 - **Run in parallel:** split a big task into 2–6 parts, each on its own branch.
 - **Review changes:** a diff page with line comments, a second model's review, and CI failures and PR comments sent back to the right thread *(optional)*.
-- **Watch videos:** files or YouTube, Facebook and TikTok links *(optional, Linux)*.
+- **Watch videos:** files or YouTube, Facebook and TikTok links, with optional secondary-account cookies for login-required Facebook links (`THE_ASSISTANT_FACEBOOK_COOKIES`, off by default) *(optional, Linux)*.
 - **Find useful repos** for each project, and **fix its own bugs** on a separate branch *(optional)*.
 
 Every feature in detail: [Reference](./docs/REFERENCE.md).

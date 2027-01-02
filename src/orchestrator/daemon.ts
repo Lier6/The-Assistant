@@ -418,6 +418,7 @@ export function createDaemonRuntime(options: DaemonRuntimeOptions): DaemonRuntim
           ...(features.driveRemote ? { driveRemote: features.driveRemote } : {}),
           ...(features.videoTools ? { videoTools: features.videoTools } : {}),
           ...(features.videoLibraryDir ? { videoLibraryDir: features.videoLibraryDir } : {}),
+          ...(features.facebookCookiesPath ? { facebookCookiesPath: features.facebookCookiesPath } : {}),
         }
       : {}),
     ...(worktreeFollowup ? { onWorktreeResult: worktreeFollowup } : {}),

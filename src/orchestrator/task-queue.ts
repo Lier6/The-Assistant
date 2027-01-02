@@ -341,6 +341,8 @@ export interface SingleFlightTaskQueueOptions {
   videoReader?: typeof readVideo;
   /** Where read videos are kept (default: next to the attachments). */
   videoLibraryDir?: string;
+  /** Optional absolute path to a Netscape cookies.txt file for login-required Facebook videos. */
+  facebookCookiesPath?: string;
   /** Run turbo tasks in a worktree whenever their workdir is a git repository. */
   turboRequiresWorktree?: boolean | 'auto';
   /** Called after a successful worktree run that left changes (auto-review, review link). */
@@ -514,6 +516,7 @@ export class SingleFlightTaskQueue {
   private readonly videoTools?: VideoTools;
   private readonly videoReader: typeof readVideo;
   private readonly videoLibrary: VideoLibrary;
+  private readonly facebookCookiesPath?: string;
   /** CPU-heavy steps of all videos run one at a time; a short video gets its turn between the steps of a long one. */
   private videoStep: Promise<unknown> = Promise.resolve();
   /** Set by `stop()`: a tool that dies now was killed with the bot and its message must be kept. */
@@ -561,6 +564,7 @@ export class SingleFlightTaskQueue {
     this.videoTools = options.videoTools;
     this.videoReader = options.videoReader ?? readVideo;
     this.videoLibrary = new VideoLibrary(options.videoLibraryDir ?? path.join(path.dirname(this.attachmentsDir), 'videos'));
+    this.facebookCookiesPath = options.facebookCookiesPath;
     this.rcloneRunner = options.rcloneRunner;
     this.maxConcurrentTasks = Number.isInteger(slots) && slots >= 1 ? Math.min(slots, 8) : 1;
     this.skillProposals = new SkillProposals({
@@ -1317,6 +1321,7 @@ export class SingleFlightTaskQueue {
         readings.push(await this.videoLibrary.open(source, (input, outDir) => this.videoReader(input, {
           tools: this.videoTools!,
           outDir,
+          ...(this.facebookCookiesPath ? { facebookCookiesPath: this.facebookCookiesPath } : {}),
           takeTurn: (step) => this.takeVideoTurn(step),
           onProgress,
         })));
@@ -1392,8 +1397,11 @@ export class SingleFlightTaskQueue {
     const untold = [...res.skipped];
     if (sources.length > 0) {
       const { readings, readIds, failed, told } = await this.readVideos(event, sources, replyChannelId, letOthersPass);
-      videoBlock = formatVideoPromptBlock(readings, this.videoTools!);
-      res.skipped.push(...failed);
+      videoBlock = formatVideoPromptBlock(
+        readings,
+        this.videoTools!,
+        failed.map((f) => ({ name: f.filename, reason: f.reason })),
+      );
       if (!told) untold.push(...failed);
       const readFiles = new Set(videoFiles.filter((_, i) => readIds.has(i)));
       res.attachments = res.attachments.filter((a) => a.kind !== 'video' || readFiles.has(a));

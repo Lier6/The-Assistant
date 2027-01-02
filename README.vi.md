@@ -51,7 +51,7 @@ Lệnh này không cần `sudo`. Nó tải Node.js nếu máy chưa có, tải h
 - **Nhớ việc cũ:** ghi chú và bài học tách riêng từng dự án; skill mới phải chờ bạn duyệt.
 - **Chạy song song:** chia việc lớn thành 2–6 phần, mỗi phần một nhánh riêng.
 - **Xem lại thay đổi:** trang diff có comment theo dòng, model thứ hai review, đưa lỗi CI và comment PR về đúng thread *(tùy chọn)*.
-- **Đọc video:** file hoặc link YouTube, Facebook, TikTok *(tùy chọn, Linux)*.
+- **Đọc video:** file hoặc link YouTube, Facebook, TikTok, hỗ trợ cookie tài khoản phụ cho link Facebook cần đăng nhập (`THE_ASSISTANT_FACEBOOK_COOKIES`, mặc định tắt) *(tùy chọn, Linux)*.
 - **Tìm repo hữu ích** cho từng dự án, và **tự sửa lỗi của chính bot** trên nhánh riêng *(tùy chọn)*.
 
 Chi tiết từng tính năng: [Tham khảo](./docs/REFERENCE.vi.md).
