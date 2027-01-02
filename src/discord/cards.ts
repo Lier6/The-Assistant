@@ -621,9 +621,13 @@ function findNumberedTitles(
 
 const STEP_CARD_COLOR = 0x5865f2;
 export const COPY_COMMAND_CUSTOM_ID = 'reply:copy';
+export const WORKTREE_RAN_CUSTOM_ID = 'panel:worktree:ran';
 
 /** What to send to Discord for one part of a reply: text, a step card, or a framed command. */
-export function buildReplyMessagePayload(message: DiscordReplyMessage): string | Record<string, unknown> {
+export function buildReplyMessagePayload(
+  message: DiscordReplyMessage,
+  opts?: { worktreeConfirm?: 'ready' | 'done' },
+): string | Record<string, unknown> {
   if (message.step !== undefined) {
     return {
       embeds: [{
@@ -640,12 +644,31 @@ export function buildReplyMessagePayload(message: DiscordReplyMessage): string |
   if (message.content.includes('```') || framed.length > DISCORD_MESSAGE_CONTENT_MAX_LEN) {
     return { content: message.content, flags: 4, allowed_mentions: { parse: [] } };
   }
+  const buttons: DiscordButtonComponent[] = [
+    { type: 2, style: 2, label: '📋 Copy', custom_id: COPY_COMMAND_CUSTOM_ID },
+  ];
+  if (opts?.worktreeConfirm === 'ready') {
+    buttons.push({
+      type: 2,
+      style: 3,
+      label: '✅ Đã chạy — Xóa worktree',
+      custom_id: WORKTREE_RAN_CUSTOM_ID,
+    });
+  } else if (opts?.worktreeConfirm === 'done') {
+    buttons.push({
+      type: 2,
+      style: 3,
+      label: '✅ Đã xóa worktree',
+      custom_id: WORKTREE_RAN_CUSTOM_ID,
+      disabled: true,
+    });
+  }
   return {
     content: framed,
     allowed_mentions: { parse: [] },
     components: [{
       type: 1,
-      components: [{ type: 2, style: 2, label: '📋 Copy', custom_id: COPY_COMMAND_CUSTOM_ID }],
+      components: buttons,
     }],
   };
 }
@@ -3399,6 +3422,30 @@ export function buildWorktreeDetailPayload(input: {
     allowed_mentions: { parse: [] },
     embeds: [],
     components: [{ type: 1, components: buttons }],
+  };
+}
+
+export function buildWorktreeRanConfirmCard(input: {
+  lines: readonly string[];
+  confirmKey?: string;
+  blocked?: boolean;
+}): DiscordMessagePayload {
+  const components: DiscordMessagePayload['components'] = input.confirmKey && !input.blocked
+    ? [{
+        type: 1,
+        components: [{
+          type: 2,
+          style: 4,
+          label: '⚠️ Vẫn xóa worktree',
+          custom_id: buildPanelCustomId('worktree', 'ran_force', input.confirmKey),
+        }],
+      }]
+    : [];
+  return {
+    content: truncate(redactSecrets(input.lines.join('\n')), DISCORD_MESSAGE_CONTENT_MAX_LEN),
+    allowed_mentions: { parse: [] },
+    embeds: [],
+    components,
   };
 }
 

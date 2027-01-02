@@ -85,6 +85,7 @@ export interface PanelActionEvent {
   values?: string[];
   channelId: string;
   messageId?: string;
+  messageContent?: string;
   userId: string;
   username?: string;
   interactionId: string;
@@ -95,6 +96,7 @@ export interface PanelActionOutcome {
   accepted: boolean;
   message?: string;
   updatedCard?: DiscordMessagePayload | Record<string, unknown>;
+  ephemeralCard?: DiscordMessagePayload;
 }
 
 export interface SlashCommandEvent {
@@ -1710,8 +1712,9 @@ export class DiscordGatewayClient implements HitlNotifier {
         return;
       }
 
-      const msgObj = interaction.message as { id?: unknown } | undefined;
+      const msgObj = interaction.message as { id?: unknown; content?: unknown } | undefined;
       const messageId = typeof msgObj?.id === 'string' && msgObj.id ? msgObj.id : undefined;
+      const messageContent = typeof msgObj?.content === 'string' ? msgObj.content : undefined;
       const rawValues = (interaction.data as { values?: unknown } | undefined)?.values;
       const values = Array.isArray(rawValues)
         ? rawValues.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
@@ -1725,6 +1728,7 @@ export class DiscordGatewayClient implements HitlNotifier {
         ...(values && values.length > 0 ? { values } : {}),
         channelId,
         ...(messageId ? { messageId } : {}),
+        ...(messageContent !== undefined ? { messageContent } : {}),
         userId: actorId,
         ...(username ? { username } : {}),
         interactionId,
@@ -1756,12 +1760,26 @@ export class DiscordGatewayClient implements HitlNotifier {
         outcome = await actionPromise;
       }
 
+      const sendEphemeralCardFollowup = (card: DiscordMessagePayload) =>
+        this.sendFollowupMessage(interactionToken, card.content ?? '', {
+          ephemeral: true,
+          ...(card.embeds ? { embeds: card.embeds as Record<string, unknown>[] } : {}),
+          ...(card.components ? { components: card.components as Array<Record<string, unknown>> } : {}),
+        });
+
       if (deferred) {
         if (outcome.accepted && outcome.updatedCard) {
           await this.editOriginalInteractionMessage(
             interactionToken,
             outcome.updatedCard as Record<string, unknown>,
           );
+          if (outcome.ephemeralCard) {
+            await sendEphemeralCardFollowup(outcome.ephemeralCard);
+          } else if (outcome.message) {
+            await this.sendFollowupMessage(interactionToken, outcome.message, { ephemeral: true });
+          }
+        } else if (outcome.ephemeralCard) {
+          await sendEphemeralCardFollowup(outcome.ephemeralCard);
         } else if (outcome.message) {
           await this.sendFollowupMessage(interactionToken, outcome.message, { ephemeral: true });
         }
@@ -1772,6 +1790,22 @@ export class DiscordGatewayClient implements HitlNotifier {
         await this.respondInteraction(interactionId, interactionToken, {
           type: 7,
           data: outcome.updatedCard,
+        });
+        if (outcome.ephemeralCard) {
+          await sendEphemeralCardFollowup(outcome.ephemeralCard);
+        } else if (outcome.message) {
+          await this.sendFollowupMessage(interactionToken, outcome.message, { ephemeral: true });
+        }
+        return;
+      }
+
+      if (outcome.ephemeralCard) {
+        await this.respondInteraction(interactionId, interactionToken, {
+          type: 4,
+          data: {
+            ...outcome.ephemeralCard,
+            flags: 64,
+          },
         });
         return;
       }
