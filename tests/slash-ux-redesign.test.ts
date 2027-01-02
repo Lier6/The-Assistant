@@ -21,6 +21,7 @@ import {
 import { TheAssistantOrchestrator } from '../src/orchestrator/orchestrator.ts';
 import { TaskExecutionEngine } from '../src/orchestrator/execution-engine.ts';
 import { resolveProjectMemoryPath } from '../src/context/index.ts';
+import { projectMemoryScope } from '../src/orchestrator/project-origin.ts';
 import { SingleFlightTaskQueue } from '../src/orchestrator/task-queue.ts';
 import { buildThreadHistory } from '../src/orchestrator/thread-history.ts';
 import { PolicyGate } from '../src/policy/policy-gate.ts';
@@ -660,6 +661,11 @@ test('/compact saves checkpoint & resets session, buildThreadHistory injects che
       JSON.stringify(m.payload).includes('panel:learn:approve_all:'),
     );
     assert.ok(learnCardMsg, 'Expected /learn review card to be posted');
+    const learnCardText = JSON.stringify(learnCardMsg.payload);
+    assert.match(learnCardText, /Bài học riêng của Demo \(1\)/);
+    assert.doesNotMatch(learnCardText, /Bài học Core/);
+    const learnTask = store.listTasks(10).find((t) => t.source === 'discord:learn')!;
+    assert.match(learnTask.prompt, /không lặp lại trong `lessonProposals`/);
     const approveBtn = (learnCardMsg.payload as DiscordMessagePayload).components[0].components[0] as { custom_id: string };
     const bundleId = parsePanelCustomId(approveBtn.custom_id)!.target!;
 
@@ -676,6 +682,8 @@ test('/compact saves checkpoint & resets session, buildThreadHistory injects che
     assert.equal(approveRes.accepted, true);
     assert.ok(fs.readFileSync(resolveProjectMemoryPath(store.listProjects()[0]!.id, memoryPath), 'utf8').includes('table tiếng Việt'));
     assert.equal(recordedLessons.length, 1);
+    assert.equal(recordedLessons[0]!.scope, projectMemoryScope(store.listProjects()[0]!));
+    assert.match(JSON.stringify(approveRes.updatedCard), /bài học riêng của Demo/);
 
     // 3. /run workflow:grill stays plan mode, /run workflow:goal uses bound project mode
     await queue.handleSlashCommand({

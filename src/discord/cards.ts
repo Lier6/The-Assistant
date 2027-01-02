@@ -3499,7 +3499,12 @@ export function buildLearnReviewCardPayload(input: LearnReviewCardInput): Discor
   }
   if (input.lessonItems.length > 0) {
     fields.push({
-      name: `📘 Bài học Core (${input.lessonItems.length})`,
+      name: truncate(
+        input.projectName
+          ? `📘 Bài học riêng của ${redactSecrets(input.projectName)} (${input.lessonItems.length})`
+          : `📘 Bài học dùng chung (${input.lessonItems.length})`,
+        250,
+      ),
       value: truncate(
         input.lessonItems
           .map((l) => `• **${redactSecrets(l.title)}**: ${truncate(redactSecrets(l.content), 220)}`)
@@ -3554,7 +3559,7 @@ export function buildLearnReviewCardPayload(input: LearnReviewCardInput): Discor
               {
                 type: 2,
                 style: 1,
-                label: '📘 Chỉ lưu Lesson',
+                label: '📘 Chỉ lưu bài học',
                 custom_id: buildPanelCustomId('learn', 'approve_lessons', input.bundleId),
                 disabled: lessonCount === 0,
               },

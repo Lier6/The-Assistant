@@ -3213,7 +3213,8 @@ export class SingleFlightTaskQueue {
         'Rà soát lại các lượt hội thoại gần đây trong `thread_history` của phiên này để rút trích các quy ước, sửa lỗi hoặc bài học tái sử dụng được:',
         '- Đặt quyết định kèm lý do, quy tắc, lệnh đã chạy được và cách đã thử nhưng hỏng của project (<= 280 chars, tối đa 3 mục, đọc riêng vẫn hiểu) vào `memoryProposals`; quy tắc phải luôn tuân theo thì bắt đầu bằng `[rule] `, mục chủ máy nói áp dụng cho mọi project thì bắt đầu bằng `[global] `.',
         '- Đặt các thói quen lâu dài của chủ máy (nếu có rõ ràng) vào `habitProposals`.',
-        '- Đặt các bài học kỹ thuật / engineering patterns đã kiểm chứng (tối đa 2 mục gồm `title`, `content`, `tags`, `verified`) vào `lessonProposals`.',
+        '- Đặt các bài học kỹ thuật / engineering patterns đã kiểm chứng (tối đa 2 mục gồm `title`, `content`, `tags`, `verified`) vào `lessonProposals`; bài học chỉ dùng trong project này.',
+        '- Mỗi ý chỉ nằm ở một chỗ: điều đã có trong `memoryProposals` thì không lặp lại trong `lessonProposals`. Không còn bài học nào khác thì để `lessonProposals` rỗng.',
         ...(focus ? [`Tập trung rút trích về: ${focus}`] : []),
         'Không sửa file, không tự ghi nhớ — hệ thống sẽ gửi thẻ duyệt lên Discord. Nếu không có gì mới đáng lưu, trả mảng rỗng và giải thích ngắn trong `reply`.',
       ].join('\n');
@@ -7816,7 +7817,7 @@ export class SingleFlightTaskQueue {
       }
 
       const summaryNote = [
-        `Đã lưu: **${savedMem}** MEMORY.md • **${savedUser}** USER.md • **${savedLessons}** bài học Core.`,
+        `Đã lưu: **${savedMem}** MEMORY.md • **${savedUser}** USER.md • **${savedLessons}** bài học ${projectName ? `riêng của ${redactSecrets(projectName)}` : 'dùng chung'}.`,
         ...notes.slice(0, 3),
       ].join('\n');
       this.store.updateLearnBundleStatus(bundleId, 'applied', {

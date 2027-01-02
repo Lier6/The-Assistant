@@ -58,7 +58,7 @@ Removing a worktree with uncommitted files, ignored files (such as `.env`) or un
 
 | Command | What it does |
 | --- | --- |
-| `/learn [focus]` | pull helpful personal notes, habits, and technical lessons from the thread into an approval card before saving. |
+| `/learn [focus]` | pull helpful personal notes, habits, and technical lessons from the thread into an approval card before saving. Lessons are reused only in that thread's project. |
 | `/improve [run\|status\|auto-on\|auto-off] [focus]` | the bot finds and fixes one problem in its own code on a separate branch; you review and release it. |
 | `/memory <view\|add\|edit\|find\|profile\|maintain>` | manage personal `MEMORY.md`, search past chats (`find`), edit `USER.md` (`profile`), or tidy **the Core** lessons (`maintain`). |
 | `/skills <list\|audit\|candidates\|propose\|review\|preview\|decide>` | review and approve reusable AI skill guides. `audit` lists duplicate or misplaced skills (read-only); `decide` takes `scope:project\|shared`. |
